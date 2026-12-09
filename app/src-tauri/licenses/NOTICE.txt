@@ -1,7 +1,7 @@
 BHAI — third-party software bundled inside BHAI.app
 ====================================================
 
-BHAI itself is MIT-licensed (Copyright (c) 2026 Benjamin Biswas (BiswasHost)).
+BHAI itself is MIT-licensed (Copyright (c) 2026 BiswasHost).
 
 BHAI.app/Contents/MacOS contains three engines, built unchanged from their pinned upstream sources:
 
