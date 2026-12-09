@@ -271,8 +271,10 @@ pub async fn fetch_latest(current: &str) -> crate::Result<Option<Available>> {
 /// The newest version, from the page's redirect. Any other answer (a 404 included) is an error, so
 /// the API is asked instead: never "up to date" from a page that did not answer.
 async fn latest_by_redirect() -> crate::Result<String> {
+    // A throwaway query makes GitHub's cache answer fresh: right after a release its plain address kept
+    // pointing at the old (even deleted) tag for minutes (seen 2026-12-10).
     let resp = https_client_with(reqwest::redirect::Policy::none())?
-        .head(RELEASES_PAGE)
+        .head(format!("{RELEASES_PAGE}?t={}", crate::new_id()))
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
