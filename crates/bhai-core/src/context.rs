@@ -49,7 +49,9 @@ pub struct BrowserInfo {
 fn browser_text(b: &BrowserInfo) -> String {
     let mut s = String::from("
 You have a web browser: browser_open, browser_read, browser_click, browser_type, browser_back, browser_screenshot, \
-browser_click_at, browser_scroll, browser_key, browser_console, browser_eval.\n");
+browser_click_at, browser_scroll, browser_key, browser_console, browser_eval.\n\
+To look something up or read a public page, use web_search and web_fetch FIRST (fast, no browser); open a browser only when the \
+user asks for one, or the page needs clicking, signing in, JavaScript, or a local dev server.\n");
     if b.chrome {
         s.push_str(&format!(
             "There are TWO browsers; choose one with the `browser` argument, following the user's words:\n\

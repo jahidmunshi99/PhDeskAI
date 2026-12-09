@@ -50,24 +50,127 @@ pub struct ImageRequest {
     /// None = random.
     #[serde(default)]
     pub seed: Option<u32>,
+    /// Words to put on the picture. The image model draws none (it can't spell, least of all Bangla):
+    /// BHAI writes them over the finished picture with a real font.
+    #[serde(default)]
+    pub text: String,
 }
 
 pub const SIZES: &[(&str, u32, u32)] = &[("1024x1024", 1024, 1024), ("1344x768", 1344, 768), ("768x1344", 768, 1344), ("768x768", 768, 768)];
 pub const MAX_PROMPT: usize = 2000;
+pub const MAX_TEXT: usize = 300;
+
+/// A picture asked for directly (`/image …` or a picture chat): words in quotes become the text BHAI writes on it,
+/// and leave the description. "a sunset poster with “শুভ সকাল”" → prompt "a sunset poster", text "শুভ সকাল".
+pub fn from_user(input: &str, size: &str) -> ImageRequest {
+    let mut texts: Vec<String> = Vec::new();
+    let mut p = input.trim().to_string();
+    // Every quoted span, in order: the earliest opening quote of any kind each time.
+    loop {
+        let next = [('“', '”'), ('"', '"'), ('«', '»'), ('「', '」'), ('‘', '’')]
+            .iter()
+            .filter_map(|&(open, close)| {
+                let a = p.find(open)?;
+                let from = a + open.len_utf8();
+                let b = p[from..].find(close)? + from;
+                Some((a, from, b, b + close.len_utf8()))
+            })
+            .min_by_key(|t| t.0);
+        let Some((a, from, b, end)) = next else { break };
+        let inner = p[from..b].trim();
+        if !inner.is_empty() {
+            texts.push(inner.to_string());
+        }
+        let (before, after) = (p[..a].trim_end().to_string(), p[end..].trim_start().to_string());
+        p = if after.is_empty() { before } else if before.is_empty() { after } else { format!("{before} {after}") };
+    }
+    let text = texts.join("\n");
+    // "… with the words" / "… saying … and" left dangling at the end reads as a request for text: drop it.
+    if !text.is_empty() {
+        loop {
+            let t = p.trim_end_matches([',', ':', ';', '-', ' ']).to_string();
+            let cut = [" with the text", " with the words", " with text", " that says", " saying", " with", " and", " লেখা", " লিখে"].iter().find_map(|tail| t.strip_suffix(tail).map(str::to_string));
+            match cut {
+                Some(c) => p = c,
+                None => {
+                    p = t;
+                    break;
+                }
+            }
+        }
+    }
+    let mut prompt = p;
+    if prompt.trim().is_empty() {
+        prompt = "a clean, simple background with space for a title".into();
+    }
+    ImageRequest { prompt, size: size.to_string(), seed: None, text }
+}
+
+/// In a picture chat, a message that asks something ("but why is it not Bengali?", "কেন এটা বাংলা না?") goes to
+/// the chat model instead of becoming a new picture. `/image …` always draws.
+pub fn is_question(message: &str) -> bool {
+    let t = message.trim();
+    if t.starts_with("/image") {
+        return false;
+    }
+    if t.ends_with(['?', '？']) {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    let first = lower.split(|c: char| c.is_whitespace() || c == ',').find(|w| !w.is_empty()).unwrap_or("");
+    // Words that open a question and practically never open a picture description.
+    const ASK: &[&str] = &["why", "how", "explain", "কেন", "কিভাবে", "কীভাবে", "কেমন", "বুঝিয়ে", "ব্যাখ্যা"];
+    if ASK.contains(&first) {
+        return true;
+    }
+    // About the picture already drawn: "is it …", "can you …", "what is in it".
+    ["what is", "what's", "is it", "is this", "can you", "could you", "does it", "did you", "এটা কি", "এটা কী", "এখানে কি", "তুমি কি"].iter().any(|p| lower.starts_with(p))
+}
+
+/// What the image model is told: the description, and when BHAI writes words on top, that it must draw none.
+pub fn drawn_prompt(req: &ImageRequest) -> String {
+    let mut p = req.prompt.trim().to_string();
+    if req.text.trim().is_empty() {
+        p
+    } else {
+        // The words never reach the image model, even when the description repeats them ("a sign reading OPEN").
+        for line in req.text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            // Whole words only ("Hi" must not cut "chips"); ASCII case folding keeps byte offsets the same.
+            let needle = line.to_ascii_lowercase();
+            let mut from = 0;
+            while let Some(i) = p.to_ascii_lowercase()[from..].find(&needle).map(|i| i + from) {
+                let end = i + needle.len();
+                let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+                if edge(p[..i].chars().next_back()) && edge(p[end..].chars().next()) {
+                    p.replace_range(i..end, "");
+                    from = i;
+                } else {
+                    from = end;
+                }
+            }
+        }
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("{p}. No text, no letters, no words, no writing, no signs with writing, no watermark anywhere; leave a calm, uncluttered area for a title.")
+    }
+}
 
 /// The tool the chat model can call.
 pub fn definition() -> serde_json::Value {
     serde_json::json!({"type":"function","function":{
         "name":"make_image",
-        "description":"Draw a picture from a description with BHAI's image model (Z-Image-Turbo, on this computer). Write the description in English, concrete and visual: subject, setting, style, lighting, colours, composition. Any text that must appear in the picture goes in quotes. The picture is drawn after your answer ends.",
+        "description":"Draw a picture from a description with BHAI's image model (Z-Image-Turbo, on this computer). Write the description in English, concrete and visual: subject, setting, style, lighting, colours, composition. The image model cannot write letters: never put words to show in `prompt`; put them in `text` instead, exactly as the user wants them (any language, e.g. Bangla), and BHAI writes them on the picture with a real font. The picture is drawn after your answer ends.",
         "parameters":{"type":"object","properties":{
-            "prompt":{"type":"string","description":"The picture, described in detail (at most 2000 characters)."},
+            "prompt":{"type":"string","description":"The picture, described in detail, with no words or letters in it (at most 2000 characters)."},
+            "text":{"type":"string","description":"Optional: the exact words to write on the picture (a title, a greeting, a name). Leave out when the picture needs no words."},
             "size":{"type":"string","enum":["1024x1024","1344x768","768x1344","768x768"],"description":"Square (default), wide, tall, or small square."}},
             "required":["prompt"]}}})
 }
 
 /// Checks a request before it is queued.
 pub fn check(req: &ImageRequest) -> Result<()> {
+    if req.text.chars().count() > MAX_TEXT {
+        return Err(Error::msg(format!("the text for the picture is too long (at most {MAX_TEXT} characters)")));
+    }
     let p = req.prompt.trim();
     if p.is_empty() {
         return Err(Error::msg("describe the image first"));
@@ -86,7 +189,7 @@ pub fn size_of(s: &str) -> Result<(u32, u32)> {
 /// The arguments for one image (no shell is involved).
 pub fn args(m: &ImageModel, req: &ImageRequest, out: &Path, seed: u32) -> Result<Vec<String>> {
     check(req)?;
-    let prompt = req.prompt.trim();
+    let prompt = drawn_prompt(req);
     let (w, h) = size_of(&req.size)?;
     let p = |x: &Path| x.to_string_lossy().into_owned();
     Ok(vec![
@@ -97,7 +200,7 @@ pub fn args(m: &ImageModel, req: &ImageRequest, out: &Path, seed: u32) -> Result
         "--vae".into(),
         p(&m.vae),
         "-p".into(),
-        prompt.to_string(),
+        prompt,
         "--cfg-scale".into(),
         "1.0".into(),
         "--steps".into(),
@@ -259,14 +362,48 @@ mod tests {
 
     #[test]
     fn prompt_is_one_argument_and_checked() {
-        let r = ImageRequest { prompt: "a cat; rm -rf ~ $(x) --vae /etc/passwd".into(), size: String::new(), seed: Some(7) };
+        let r = ImageRequest { prompt: "a cat; rm -rf ~ $(x) --vae /etc/passwd".into(), size: String::new(), seed: Some(7), text: String::new() };
         let a = args(&model(), &r, Path::new("/o/x.png"), 7).unwrap();
         let i = a.iter().position(|x| x == "-p").unwrap();
         assert_eq!(a[i + 1], "a cat; rm -rf ~ $(x) --vae /etc/passwd");
         assert_eq!(a.iter().filter(|x| *x == "--vae").count(), 1);
-        assert!(args(&model(), &ImageRequest { prompt: "  ".into(), size: String::new(), seed: None }, Path::new("/o"), 1).is_err());
-        assert!(args(&model(), &ImageRequest { prompt: "x".repeat(MAX_PROMPT + 1), size: String::new(), seed: None }, Path::new("/o"), 1).is_err());
-        assert!(args(&model(), &ImageRequest { prompt: "x".into(), size: "9999x9999".into(), seed: None }, Path::new("/o"), 1).is_err());
+        assert!(args(&model(), &ImageRequest { prompt: "  ".into(), size: String::new(), seed: None, text: String::new() }, Path::new("/o"), 1).is_err());
+        assert!(args(&model(), &ImageRequest { prompt: "x".repeat(MAX_PROMPT + 1), size: String::new(), seed: None, text: String::new() }, Path::new("/o"), 1).is_err());
+        assert!(args(&model(), &ImageRequest { prompt: "x".into(), size: "9999x9999".into(), seed: None, text: String::new() }, Path::new("/o"), 1).is_err());
+    }
+
+    #[test]
+    fn quoted_words_go_on_top_not_into_the_drawing() {
+        let r = from_user("a sunset poster with “শুভ সকাল” in the middle", "");
+        assert_eq!(r.text, "শুভ সকাল");
+        assert_eq!(r.prompt, "a sunset poster with in the middle");
+        let r = from_user("birthday card, pastel colours, with the text \"Happy Birthday Mou\"", "768x768");
+        assert_eq!((r.text.as_str(), r.prompt.as_str(), r.size.as_str()), ("Happy Birthday Mou", "birthday card, pastel colours", "768x768"));
+        let r = from_user("a red fox in snow", "");
+        assert!(r.text.is_empty());
+        assert_eq!(drawn_prompt(&r), "a red fox in snow");
+        let r = from_user("“কাস্টম এ্যাপস”", "");
+        assert_eq!(r.text, "কাস্টম এ্যাপস");
+        assert!(drawn_prompt(&r).contains("No text"));
+        let a = args(&model(), &r, Path::new("/o/x.png"), 1).unwrap();
+        assert!(!a.iter().any(|x| x.contains("কাস্টম")), "the words never reach the image model");
+        let two = from_user("two shop signs saying “OPEN” and \"Closed\"", "");
+        assert_eq!((two.text.as_str(), two.prompt.as_str()), ("OPEN\nClosed", "two shop signs"));
+        let echo = ImageRequest { prompt: "a neon sign reading Open, at night".into(), size: String::new(), seed: None, text: "OPEN".into() };
+        assert!(!drawn_prompt(&echo).to_lowercase().contains("open"));
+        let hi = ImageRequest { prompt: "a bowl of chips".into(), size: String::new(), seed: None, text: "Hi".into() };
+        assert!(drawn_prompt(&hi).starts_with("a bowl of chips."));
+        assert!(check(&ImageRequest { text: "x".repeat(MAX_TEXT + 1), ..r }).is_err());
+    }
+
+    #[test]
+    fn picture_chat_questions_go_to_the_chat_model() {
+        for q in ["but why its not Bengali?", "কেন এটা বাংলা না", "why is the sky green", "Is it 1024 wide", "এটা কি AI দিয়ে বানানো", "can you make the text bigger", "what is in the corner"] {
+            assert!(is_question(q), "{q}");
+        }
+        for p in ["a red fox in snow", "sunset over Dhaka, “শুভ সকাল”", "/image why not a cat?", "what a lovely garden, watercolour", "সুন্দর একটা গ্রামের ছবি"] {
+            assert!(!is_question(p), "{p}");
+        }
     }
 
     #[test]

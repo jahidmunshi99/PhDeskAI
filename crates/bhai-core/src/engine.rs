@@ -32,6 +32,10 @@ pub struct EngineSpec {
     pub mtp: bool,
     /// Prompt tokens processed per GPU pass (llama.cpp `-ub`); 0 = llama.cpp's default (512).
     pub ubatch: u32,
+    /// The KV cache in 8-bit (half the memory per token; measured 2026-12-10: same answers, ~5% slower reading).
+    pub kv_q8: bool,
+    /// `ctx` is the automatic size: at start it is lowered when other apps hold the memory it needs.
+    pub ctx_auto: bool,
     /// Size + modification time of the model file: a file replaced in place is a different model.
     pub stamp: u64,
 }
@@ -379,7 +383,7 @@ impl Engine {
         match self.start(spec).await {
             Ok(r) => {
                 let ep = r.endpoint.clone();
-                self.set_status(EngineStatus::Ready { model: spec.alias.clone(), ctx: spec.ctx });
+                self.set_status(EngineStatus::Ready { model: spec.alias.clone(), ctx: ep.ctx });
                 Self::attach(&r, attach);
                 *slot = Some(r);
                 Ok(ep)
@@ -413,6 +417,12 @@ impl Engine {
             l.local_addr()?.port()
         };
         let api_key = format!("{}{}", crate::new_id(), crate::new_id());
+        let ctx = if spec.ctx_auto {
+            let main = std::fs::metadata(&spec.model).map(|m| m.len()).unwrap_or(0);
+            fit_ctx(spec.ctx, main, available_ram_bytes(), spec.kv_q8)
+        } else {
+            spec.ctx
+        };
         let mut args: Vec<String> = vec![
             "-m".into(),
             spec.model.to_string_lossy().into_owned(),
@@ -421,7 +431,7 @@ impl Engine {
             "--port".into(),
             port.to_string(),
             "-c".into(),
-            spec.ctx.to_string(),
+            ctx.to_string(),
             "-ngl".into(),
             "99".into(),
             "-np".into(),
@@ -430,6 +440,10 @@ impl Engine {
             "-a".into(),
             spec.alias.clone(),
         ];
+        if spec.kv_q8 {
+            // 8-bit V cache needs flash attention.
+            args.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"].map(String::from));
+        }
         if spec.mtp {
             args.push("--spec-type".into());
             args.push("draft-mtp".into());
@@ -470,7 +484,7 @@ impl Engine {
                 }
             });
         }
-        let endpoint = Endpoint { base_url: format!("http://127.0.0.1:{port}/v1"), api_key, model: spec.alias.clone(), ctx: spec.ctx };
+        let endpoint = Endpoint { base_url: format!("http://127.0.0.1:{port}/v1"), api_key, model: spec.alias.clone(), ctx };
         let mut r = Running { spec: spec.clone(), endpoint, child, guard_pipe, users: Arc::new(AtomicUsize::new(0)), fresh: AtomicBool::new(true), broken: Arc::new(AtomicBool::new(false)) };
         let t0 = Instant::now();
         loop {
@@ -1093,6 +1107,49 @@ pub fn total_ram_bytes() -> u64 {
     }
 }
 
+/// Memory other apps are not using now: macOS's own "free" percentage (`memory_pressure`), Linux MemAvailable.
+pub fn available_ram_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut v: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        let name = b"kern.memorystatus_level\0";
+        if libc::sysctlbyname(name.as_ptr() as *const _, &mut v as *mut i32 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0 && (1..=100).contains(&v) {
+            return total_ram_bytes() / 100 * v as u64;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+            .map(|kb| kb * 1024)
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
+}
+
+/// The automatic context, lowered (halved, never under 32K… or 8K for tiny Macs) until the model, its KV cache
+/// and 1.5 GB of breathing room fit in what is free right now. Per token ~40 KB with the 8-bit cache, ~80 KB
+/// without (measured on Qwen4-35B-A3B; most models need less). 0 available = unknown: the size stays.
+pub fn fit_ctx(max: u32, main_bytes: u64, available: u64, kv_q8: bool) -> u32 {
+    const GB: u64 = 1 << 30;
+    if available == 0 {
+        return max;
+    }
+    let per_token: u64 = if kv_q8 { 40 << 10 } else { 80 << 10 };
+    let floor = max.min(32768);
+    let mut ctx = max;
+    while ctx > floor && available < main_bytes + ctx as u64 * per_token + GB * 3 / 2 {
+        ctx /= 2;
+    }
+    ctx.max(floor)
+}
+
 /// A context size that leaves the system room to breathe: what is left after the model's GPU part and
 /// ~4 GB for macOS and other apps decides it.
 pub fn auto_ctx(ram: u64, model_main_bytes: u64) -> u32 {
@@ -1100,13 +1157,15 @@ pub fn auto_ctx(ram: u64, model_main_bytes: u64) -> u32 {
     if ram == 0 {
         return 16384;
     }
+    // Sized for the 8-bit KV cache (half the memory per token): twice what the same memory held before.
     let left = ram.saturating_sub(model_main_bytes).saturating_sub(4 * GB);
     match left {
-        x if x < 2 * GB => 8192,
-        x if x < 4 * GB => 16384,
-        x if x < 8 * GB => 32768,
-        x if x < 16 * GB => 65536,
-        _ => 131072,
+        x if x < GB => 8192,
+        x if x < 2 * GB => 16384,
+        x if x < 4 * GB => 32768,
+        x if x < 8 * GB => 65536,
+        x if x < 16 * GB => 131072,
+        _ => 262144,
     }
 }
 
@@ -1211,9 +1270,14 @@ mod tests {
     #[test]
     fn context_follows_free_memory() {
         const GB: u64 = 1 << 30;
-        assert_eq!(auto_ctx(24 * GB, 15 * GB), 32768); // this Mac + the Qwen4 IQ3_XXS
+        assert_eq!(auto_ctx(24 * GB, 15 * GB), 65536); // this Mac + the Qwen4 IQ3_XXS (8-bit cache)
         assert_eq!(auto_ctx(16 * GB, 15 * GB), 8192);
-        assert_eq!(auto_ctx(64 * GB, 15 * GB), 131072);
+        assert_eq!(auto_ctx(64 * GB, 15 * GB), 262144);
+        // At start: 64K when the Mac is idle (measured: 83% of 24 GB free), 32K when other apps hold the memory.
+        assert_eq!(fit_ctx(65536, 15_500_000_000, 24 * GB * 83 / 100, true), 65536);
+        assert_eq!(fit_ctx(65536, 15_500_000_000, 24 * GB * 70 / 100, true), 32768);
+        assert_eq!(fit_ctx(65536, 15_500_000_000, 0, true), 65536);
+        assert_eq!(fit_ctx(8192, 15_500_000_000, GB, true), 8192);
     }
 
     /// A fake "server" that ignores its arguments, so the guard and stop logic can be tested without a model.

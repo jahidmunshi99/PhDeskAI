@@ -1,6 +1,7 @@
 import { memo, useState } from "react";
-import { BookOpen, Bot, Braces, Brain, Server, Camera, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
-import type { Message, PendingApproval, ToolCall } from "../lib/types";
+import { BookOpen, Bot, Braces, Brain, Server, Camera, ChevronDown, Download, Type, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
+import type { Message, PendingApproval, TextOverlay, ToolCall } from "../lib/types";
+import { useComposed } from "../lib/overlay";
 import { Markdown } from "./Markdown";
 
 export function DiffView({ diff }: { diff: string }) {
@@ -249,6 +250,30 @@ export const UserMessage = memo(function UserMessage({ m, onImage }: { m: Messag
   );
 });
 
+/** A drawn picture, with its words composed on (the same drawing Open and Save use). */
+function MadeImage({ url, overlay, onImage, onSaveImage, onEditText }: { url: string; overlay?: TextOverlay | null; onImage?: (u: string) => void; onSaveImage?: (u: string) => void; onEditText?: () => void }) {
+  const shown = useComposed(url, overlay);
+  return (
+    <div className="made-image-wrap">
+      <button className="made-image" onClick={() => onImage?.(shown)} aria-label="Open picture">
+        <img src={shown} alt={overlay?.text ?? ""} />
+      </button>
+      <div className="made-image-actions">
+        {onSaveImage && (
+          <button className="btn sm ghost" onClick={() => onSaveImage(shown)}>
+            <Download size={14} /> Save…
+          </button>
+        )}
+        {onEditText && (
+          <button className="btn sm ghost" onClick={onEditText} title="Write words on the picture with a real font (Bangla works)">
+            <Type size={14} /> {overlay ? "Edit text" : "Add text"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const AssistantMessage = memo(function AssistantMessage({
   m,
   live,
@@ -256,6 +281,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   showPending,
   onImage,
   onSaveImage,
+  onEditText,
 }: {
   m: Message;
   live: boolean;
@@ -263,6 +289,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   showPending: boolean;
   onImage?: (u: string) => void;
   onSaveImage?: (u: string) => void;
+  /** The picture's "Text" button (main chat only). */
+  onEditText?: (m: Message) => void;
 }) {
   const stats = m.stats;
   return (
@@ -271,16 +299,7 @@ export const AssistantMessage = memo(function AssistantMessage({
       {!!m.images?.length && (
         <div className="made-images">
           {m.images.map((u, i) => (
-            <div key={i} className="made-image-wrap">
-              <button className="made-image" onClick={() => onImage?.(u)} aria-label="Open picture">
-                <img src={u} alt="" />
-              </button>
-              {onSaveImage && (
-                <button className="btn sm ghost made-image-save" onClick={() => onSaveImage(u)}>
-                  <Download size={14} /> Save…
-                </button>
-              )}
-            </div>
+            <MadeImage key={i} url={u} overlay={i === 0 ? m.overlay : null} onImage={onImage} onSaveImage={onSaveImage} onEditText={i === 0 && onEditText ? () => onEditText(m) : undefined} />
           ))}
         </div>
       )}
@@ -298,8 +317,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?" };
-const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?" };
+const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", fetch: "Read", click: "Click", type: "Type", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits" };
 
 export function ApprovalCard({
   a,
@@ -358,6 +377,11 @@ export function ApprovalCard({
           </button>
           {(a.kind === "browse" || a.kind === "click") && (
             <button className="btn" onClick={() => onAnswer("allow_site")} title="Clicking and opening links shown on this site will not ask again in this chat. Typing, and addresses BHAI makes up itself, still ask.">
+              Allow this site in this chat
+            </button>
+          )}
+          {a.kind === "fetch" && (
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="Pages on this site will be read without asking again in this chat.">
               Allow this site in this chat
             </button>
           )}

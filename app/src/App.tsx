@@ -17,6 +17,7 @@ import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ImageModelInfo,
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
 import { ActivityGroup, ApprovalCard, AssistantMessage, MemoryNote, ToolCard, UserMessage } from "./components/Messages";
+import { ImageText } from "./components/ImageText";
 import { Composer, type Outgoing } from "./components/Composer";
 import { ComposerBar, modeOf, type Permission } from "./components/ComposerBar";
 import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/Dialogs";
@@ -30,6 +31,7 @@ type Dialog =
   | { kind: "confirm"; title: string; text: string; action: string; danger?: boolean; onYes: () => void }
   | { kind: "rename"; chat: ChatMeta }
   | { kind: "move"; chat: ChatMeta }
+  | { kind: "imagetext"; chatId: string; message: Message }
   | { kind: "image"; url: string }
   | { kind: "search" }
   | { kind: "memory" }
@@ -574,9 +576,9 @@ export default function App() {
   async function switchModel(value: string) {
     if (!settings) return;
     try {
-      const { has_api_key: _k, ...rest } = settings;
+      const { has_api_key: _k, has_brave_key: _b, ...rest } = settings;
       const builtin = settings.engine !== "external";
-      const saved = await api.saveSettings({ ...rest, api_key: null, ...(builtin ? { local_model: value } : { model: value }) });
+      const saved = await api.saveSettings({ ...rest, api_key: null, brave_key: null, ...(builtin ? { local_model: value } : { model: value }) });
       setSettings(saved);
       refreshModels();
     } catch (e) {
@@ -914,7 +916,7 @@ export default function App() {
                     {m.role === "user" ? (
                       <UserMessage m={m} onImage={(url) => setDialog({ kind: "image", url })} />
                     ) : m.role === "assistant" ? (
-                      <AssistantMessage m={m} live={false} answeredCalls={answered} showPending={running && m.id === lastAssistantId && !run?.approvals.length} onImage={(url) => setDialog({ kind: "image", url })} onSaveImage={(url) => void saveImage(url)} />
+                      <AssistantMessage m={m} live={false} answeredCalls={answered} showPending={running && m.id === lastAssistantId && !run?.approvals.length} onImage={(url) => setDialog({ kind: "image", url })} onSaveImage={(url) => void saveImage(url)} onEditText={chat ? (msg) => setDialog({ kind: "imagetext", chatId: chat.id, message: msg }) : undefined} />
                     ) : (
                       <ToolCard m={m} />
                     )}
@@ -1145,6 +1147,22 @@ export default function App() {
         />
       )}
       {dialog?.kind === "confirm" && <Confirm {...dialog} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "imagetext" && dialog.message.images?.[0] && (
+        <ImageText
+          url={dialog.message.images[0]}
+          initial={dialog.message.overlay ?? null}
+          onClose={() => setDialog(null)}
+          onSave={(o) => {
+            const { chatId, message } = dialog;
+            api
+              .setImageOverlay(chatId, message.id, o)
+              .then((c) => {
+                if (currentId.current === c.id) setChat(c);
+              })
+              .catch((e) => showError(errText(e)));
+          }}
+        />
+      )}
       {dialog?.kind === "move" && (
         <MoveChat
           chat={dialog.chat}

@@ -993,6 +993,31 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
     Ok(c)
 }
 
+/// The text on a drawn picture: changed in the picture's text editor (None = no text on it).
+#[tauri::command]
+fn set_image_overlay(state: State<'_, AppState>, chat_id: String, message_id: String, overlay: Option<bhai_core::model::TextOverlay>) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &chat_id, "Wait for the answer to finish (or press Stop) first.")?;
+    if let Some(o) = &overlay {
+        o.check()?;
+    }
+    let mut c = state.store.load_chat(&chat_id).map_err(e2s)?;
+    let m = c.messages.iter_mut().find(|m| m.id == message_id && m.role == Role::Assistant && !m.images.is_empty()).ok_or("That picture is gone.")?;
+    // The chat model reads the message text: keep its note about the words in step with the picture.
+    // Only BHAI's own note is cut: the last one, and only when it added one (a description may say anything).
+    const NOTE: &str = "\n\nText on the picture: ";
+    let base = match (m.overlay.is_some(), m.content.rfind(NOTE)) {
+        (true, Some(i)) => m.content[..i].to_string(),
+        _ => m.content.clone(),
+    };
+    m.content = match &overlay {
+        Some(o) => format!("{base}\n\nText on the picture: “{}”", o.text.trim()),
+        None => base,
+    };
+    m.overlay = overlay;
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
+}
+
 /// ⋯ menu: Pin / Unpin, Archive / Unarchive (a None leaves that flag as it is).
 #[tauri::command]
 fn set_chat_flags(state: State<'_, AppState>, id: String, pinned: Option<bool>, archived: Option<bool>) -> CmdResult<Chat> {
@@ -1060,6 +1085,24 @@ async fn export_chat(app: tauri::AppHandle, state: State<'_, AppState>, id: Stri
     let path = fp.into_path().map_err(e2s)?;
     std::fs::write(&path, md.as_bytes()).map_err(|e| format!("Could not save: {e}"))?;
     Ok(true)
+}
+
+/// The prompt caches of versions before the 8-bit cache (agreed with him 2026-12-10): only BHAI's own cache files
+/// (`<hex>-<chat id>.bin`, regular files, not links) go, one by one; the folder only if that left it empty.
+fn remove_old_kv_cache(dir: &std::path::Path) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let ours = name.ends_with(".bin") && name.split_once('-').is_some_and(|(h, _)| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir); // fails (and keeps it) when anything else is inside
 }
 
 fn dirs_documents() -> Option<PathBuf> {
@@ -1340,6 +1383,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         memory: Some(state.memory.clone()),
         tainted: Default::default(),
         servers: Some(state.servers.clone()),
+        web: true,
     };
     slot.armed = false;
     let done_channel = channel.clone();
@@ -1470,6 +1514,11 @@ async fn draw_image(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bh
     let mut msg = Message::new(Role::Assistant);
     let (w, h) = bhai_core::image::size_of(&req.size).unwrap_or((1024, 1024));
     msg.content = format!("**Picture** ({w}×{h}, {}, {:.0}s): {}", model.name, t0.elapsed().as_secs_f64(), req.prompt.trim());
+    if !req.text.trim().is_empty() {
+        // The words go on top with a real font (the model drew none); the user can move, resize and recolour them.
+        msg.content.push_str(&format!("\n\nText on the picture: “{}”", req.text.trim()));
+        msg.overlay = Some(bhai_core::model::TextOverlay::new(&req.text));
+    }
     msg.images = vec![format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))];
     chat.messages.push(msg.clone());
     chat.updated = now_ms();
@@ -1536,8 +1585,10 @@ async fn send_message(
     }
     // Image mode, or "/image <description>": draws right away, without the chat model. Checked before
     // anything is saved, so a refused request leaves no unanswered message.
-    let prompt = if chat.image_mode { Some(msg.content.as_str()) } else { msg.content.strip_prefix("/image").filter(|r| r.starts_with(char::is_whitespace)) };
-    let direct = prompt.map(|r| bhai_core::image::ImageRequest { prompt: r.trim().to_string(), size: chat.image_size.clone(), seed: None });
+    // In a picture chat a question ("but why is it not Bengali?") goes to the chat model, not to the drawer.
+    let slash = msg.content.strip_prefix("/image").filter(|r| r.starts_with(char::is_whitespace));
+    let prompt = if chat.image_mode && !bhai_core::image::is_question(&msg.content) { Some(slash.unwrap_or(msg.content.as_str())) } else { slash };
+    let direct = prompt.map(|r| bhai_core::image::from_user(r, &chat.image_size));
     if let Some(d) = &direct {
         if bhai_core::image::find_model(&engine_host::image_models_dir(&data_root())).is_none() {
             return Err("No image model is installed yet.".into());
@@ -1592,7 +1643,7 @@ async fn regenerate(state: State<'_, AppState>, chat_id: String, on_event: Chann
     let project = project_by_id(&state, &chat.project_id)?;
     // Image mode: draw the last request again (a new seed gives a new picture).
     let direct = if chat.image_mode {
-        chat.messages.iter().rev().find(|m| m.role == Role::User).map(|m| bhai_core::image::ImageRequest { prompt: m.content.trim().to_string(), size: chat.image_size.clone(), seed: None }).filter(|r| bhai_core::image::check(r).is_ok())
+        chat.messages.iter().rev().find(|m| m.role == Role::User).filter(|m| !bhai_core::image::is_question(&m.content)).map(|m| bhai_core::image::from_user(m.content.strip_prefix("/image").unwrap_or(&m.content), &chat.image_size)).filter(|r| bhai_core::image::check(r).is_ok())
     } else {
         None
     };
@@ -1949,7 +2000,8 @@ pub fn run() {
         web: llm::web_client(),
         engine: {
             let e = Engine::new(engine_status_changed);
-            e.set_kv_dir(data_root().join("kvcache"));
+            e.set_kv_dir(data_root().join("kvcache-q8")); // 8-bit cache: never mix with old saves
+            remove_old_kv_cache(&data_root().join("kvcache"));
             e
         },
         models: engine_host::models_dir(&data_root()),
@@ -2090,6 +2142,7 @@ pub fn run() {
             set_chat_effort,
             rename_chat,
             set_chat_flags,
+            set_image_overlay,
             move_chat,
             export_chat,
             delete_chat,

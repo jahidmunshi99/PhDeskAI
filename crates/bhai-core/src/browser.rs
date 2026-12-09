@@ -129,6 +129,11 @@ pub struct SiteState {
     /// Project files this chat wrote or changed (kept while BHAI runs): running one of them asks, even in Auto,
     /// because Auto's command check cannot see what is inside a script the model wrote itself.
     pub written: HashSet<String>,
+    /// Sites (origins) web_fetch may read in this chat without asking ("Allow this site in this chat").
+    pub web: HashSet<String>,
+    /// Addresses shown to the model by search results and pages it read (web_fetch): on an allowed site they
+    /// open without asking even with a query part, since the model did not compose them.
+    pub web_links: HashSet<String>,
     /// The last screenshot of this browser in this chat.
     pub shot: Option<Shot>,
     /// SSH servers the user allowed in this chat (Server::fingerprint: name + user + host + port + key) ("Allow this server in this chat"): their safe commands run

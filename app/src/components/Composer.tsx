@@ -285,7 +285,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           aria-label="Message"
           rows={1}
           value={text}
-          placeholder={imageMode ? "Describe the picture…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Write a message…"}
+          placeholder={imageMode ? "Describe the picture (“words in quotes” go on it), or ask a question…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Write a message…"}
           onChange={(e) => {
             setText(e.target.value);
             void updateSuggest(e.target.value, e.target.selectionStart);

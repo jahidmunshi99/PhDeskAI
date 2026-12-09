@@ -104,6 +104,9 @@ pub struct Message {
     /// Set when the answer was cut short (stopped, error, length).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Words BHAI writes over a drawn picture (the picture itself stays as drawn; the window composes them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<TextOverlay>,
     #[serde(default)]
     pub created: i64,
 }
@@ -122,6 +125,7 @@ impl Message {
             tool: None,
             stats: None,
             note: None,
+            overlay: None,
             created: crate::now_ms(),
         }
     }
@@ -224,6 +228,44 @@ impl From<&Chat> for ChatMeta {
     }
 }
 
+/// Text on a picture: where (centre, as fractions of the picture), how big (font height as a fraction of the
+/// picture's width), colour (#rrggbb) and an outline/shadow so it reads on any background.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextOverlay {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub color: String,
+    #[serde(default = "yes")]
+    pub shadow: bool,
+}
+
+
+impl TextOverlay {
+    /// A first placement: near the top, sized so the longest line fits.
+    pub fn new(text: &str) -> Self {
+        let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+        TextOverlay { text: text.trim().to_string(), x: 0.5, y: 0.16, size: (1.5 / longest).clamp(0.04, 0.12), color: "#ffffff".into(), shadow: true }
+    }
+
+    /// Refuses anything the window could not draw sensibly.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        if self.text.trim().is_empty() || self.text.chars().count() > crate::image::MAX_TEXT {
+            return Err(format!("The text must be 1–{} characters.", crate::image::MAX_TEXT));
+        }
+        let ok = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
+        if !ok(self.x, 0.0, 1.0) || !ok(self.y, 0.0, 1.0) || !ok(self.size, 0.02, 0.3) {
+            return Err("That position or size is outside the picture.".into());
+        }
+        let c = self.color.as_bytes();
+        if c.len() != 7 || c[0] != b'#' || !c[1..].iter().all(u8::is_ascii_hexdigit) {
+            return Err("The colour must look like #ffcc00.".into());
+        }
+        Ok(())
+    }
+}
+
 /// A chat as Markdown (the ⋯ menu's Export): the conversation, with each tool step as one quoted line.
 pub fn chat_markdown(c: &Chat) -> String {
     let mut out = format!("# {}\n\n", c.title.trim());
@@ -313,6 +355,9 @@ pub struct Settings {
     /// The browser the AI uses: "builtin" (BHAI's own panel) or "chrome" (the user's Chrome, via the BHAI extension).
     #[serde(default = "builtin")]
     pub ai_browser: String,
+    /// Brave Search API key for web_search; empty = DuckDuckGo. Never sent to the UI.
+    #[serde(default)]
+    pub brave_key: String,
 }
 
 fn auto() -> String {
@@ -348,6 +393,7 @@ impl Default for Settings {
             idle_unload_mins: 5,
             engine_mtp: auto(),
             ai_browser: builtin(),
+            brave_key: String::new(),
         }
     }
 }
@@ -376,6 +422,7 @@ pub struct SettingsView {
     pub idle_unload_mins: u32,
     pub engine_mtp: String,
     pub ai_browser: String,
+    pub has_brave_key: bool,
 }
 
 /// What the UI sends back. `api_key`: None = keep the stored one; Some("") = delete it; Some(k) = replace.
@@ -407,6 +454,9 @@ pub struct SettingsUpdate {
     /// The browser the AI uses: "builtin" (BHAI's own panel) or "chrome" (the user's Chrome, via the BHAI extension).
     #[serde(default = "builtin")]
     pub ai_browser: String,
+    /// None = keep the stored Brave key; Some("") = delete it; Some(k) = replace.
+    #[serde(default)]
+    pub brave_key: Option<String>,
 }
 
 /// scheme://host:port, lowercased ("http://127.0.0.1:8000/v1" → "http://127.0.0.1:8000").
@@ -439,6 +489,7 @@ impl Settings {
             idle_unload_mins: self.idle_unload_mins,
             engine_mtp: self.engine_mtp.clone(),
             ai_browser: self.ai_browser.clone(),
+            has_brave_key: !self.brave_key.is_empty(),
         }
     }
 
@@ -490,6 +541,13 @@ impl Settings {
         self.idle_unload_mins = u.idle_unload_mins.clamp(1, 240);
         self.engine_mtp = u.engine_mtp;
         self.ai_browser = if u.ai_browser == "chrome" { "chrome".into() } else { "builtin".into() };
+        if let Some(k) = u.brave_key {
+            let k = k.trim();
+            if k.len() > 200 || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err(crate::Error::msg("That does not look like a Brave Search API key"));
+            }
+            self.brave_key = k.to_string();
+        }
         Ok(())
     }
 }
@@ -532,6 +590,7 @@ mod tests {
             idle_unload_mins: 5,
             engine_mtp: "auto".into(),
             ai_browser: "builtin".into(),
+            brave_key: None,
         }
     }
 

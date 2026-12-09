@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, AgentUsage } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, AgentUsage, TextOverlay } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -106,6 +106,7 @@ export const api = {
   browserNav: (action: "back" | "forward" | "reload") => invoke<void>("browser_nav", { action }),
   browserClose: () => invoke<void>("browser_close"),
   saveImage: (url: string) => invoke<boolean>("save_image", { url }),
+  setImageOverlay: (chatId: string, messageId: string, overlay: TextOverlay | null) => invoke<Chat>("set_image_overlay", { chatId, messageId, overlay }),
   imageModel: () => invoke<ImageModelInfo | null>("image_model"),
   setChatImage: (id: string, on: boolean, size: string) => invoke<Chat>("set_chat_image", { id, on, size }),
   usageSummary: () => invoke<UsageSummary>("usage_summary"),

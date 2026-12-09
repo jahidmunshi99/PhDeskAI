@@ -454,7 +454,18 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .app.narrow .browser-pane { position: fixed; inset: 0; width: auto; z-index: 50; border-left: 0; }
 .made-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .made-image-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: min(100%, 512px); }
-.made-image-save { min-height: 36px; }
+.made-image-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.made-image-actions .btn { min-height: 36px; }
+.danger-text { color: var(--bad); }
+.itext-preview { position: relative; display: flex; justify-content: center; background: var(--bg-3); border-radius: 10px; overflow: hidden; cursor: crosshair; touch-action: none; user-select: none; -webkit-user-select: none; }
+.itext-preview img { display: block; max-width: 100%; max-height: min(52vh, 520px); object-fit: contain; pointer-events: none; }
+.itext-text { width: 100%; resize: vertical; margin: 8px 0; font-size: 16px; }
+.itext-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 6px 0; min-width: 0; }
+.itext-row input[type=range] { flex: 1; min-width: 120px; }
+.itext-label { width: 56px; color: var(--fg-2); font-size: 13px; flex-shrink: 0; }
+.itext-swatch { width: 28px; height: 28px; border-radius: 50%; border: 2px solid var(--line); cursor: pointer; padding: 0; }
+.itext-swatch.on { outline: 2px solid var(--accent); outline-offset: 2px; }
+.itext-pick { width: 36px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; cursor: pointer; }
 .made-image { padding: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--bg-3); cursor: zoom-in; max-width: min(100%, 512px); }
 .made-image img { display: block; width: 100%; height: auto; }
 .notice.progress-line { display: flex; align-items: center; gap: 8px; background: none; color: var(--fg-2); padding: 4px 2px; }

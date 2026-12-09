@@ -148,6 +148,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
   const [s, setS] = useState(initial);
   const [key, setKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
+  const [brave, setBrave] = useState("");
+  const [clearBrave, setClearBrave] = useState(false);
   const [models, setModels] = useState<ModelInfo[] | null>(null);
   const [probe, setProbe] = useState<string>("");
   const [error, setError] = useState("");
@@ -174,6 +176,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     idle_unload_mins: s.idle_unload_mins,
     engine_mtp: s.engine_mtp,
     ai_browser: s.ai_browser,
+    brave_key: !keyToo ? null : clearBrave ? "" : brave.trim() ? brave.trim() : null,
   };
   };
 
@@ -457,6 +460,20 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         </div>
         <h3>Other AIs (Claude Code, Codex, Gemini)</h3>
         <AgentsSection onSignIn={onAgentSignIn} />
+        <h3>Internet</h3>
+        <p className="muted small">
+          The AI searches the web and reads pages directly, without a browser. Each new site asks once per chat. Searches use DuckDuckGo
+          (no account); for more reliable search, add a free Brave Search API key from api-dashboard.search.brave.com.
+        </p>
+        <label className="field">
+          <span>Brave Search API key {s.has_brave_key && !clearBrave ? <em className="muted">(one is stored, Brave is used)</em> : null}</span>
+          <input className="input" type="password" autoComplete="off" value={brave} placeholder={s.has_brave_key ? "Leave empty to keep the stored key" : "Optional"} onChange={(e) => setBrave(e.target.value)} />
+          {s.has_brave_key && (
+            <label className="check">
+              <input type="checkbox" checked={clearBrave} onChange={(e) => setClearBrave(e.target.checked)} /> Delete the stored key (back to DuckDuckGo)
+            </label>
+          )}
+        </label>
         <h3>AI browser</h3>
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
         <h3>Updates</h3>

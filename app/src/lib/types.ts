@@ -15,6 +15,9 @@ export interface ToolRecord {
 export interface Attachment { name: string; text: string }
 export interface Stats { output_tokens: number; prompt_tokens: number; tokens_per_second: number; ms: number }
 
+/** Words BHAI writes over a drawn picture: centre x/y and font height as fractions of the picture, colour #rrggbb. */
+export interface TextOverlay { text: string; x: number; y: number; size: number; color: string; shadow: boolean }
+
 export interface Message {
   id: string;
   role: Role;
@@ -27,6 +30,7 @@ export interface Message {
   tool?: ToolRecord;
   stats?: Stats;
   note?: string;
+  overlay?: TextOverlay | null;
   created: number;
 }
 
@@ -72,6 +76,7 @@ export interface SettingsView {
   idle_unload_mins: number;
   engine_mtp: "auto" | "on" | "off";
   ai_browser: "builtin" | "chrome";
+  has_brave_key: boolean;
 }
 
 export interface Tune {
@@ -99,7 +104,7 @@ export interface LocalModel {
   parts: number;
   mmproj: string | null;
 }
-export interface SettingsUpdate extends Omit<SettingsView, "has_api_key"> { api_key: string | null }
+export interface SettingsUpdate extends Omit<SettingsView, "has_api_key" | "has_brave_key"> { api_key: string | null; brave_key: string | null }
 
 export interface ModelInfo {
   id: string;
@@ -126,7 +131,7 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit";
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch";
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 

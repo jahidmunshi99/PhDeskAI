@@ -141,6 +141,8 @@ pub struct RunCtx {
     pub tainted: Arc<AtomicBool>,
     /// The user's SSH servers, when the app keeps them.
     pub servers: Option<Arc<crate::servers::Servers>>,
+    /// The direct internet tools (web_search, web_fetch) are offered.
+    pub web: bool,
 }
 
 /// What the system prompt says about the browsers.
@@ -251,6 +253,9 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         let mut defs: Vec<Value> = root.as_ref().map(|_| tools::definitions(&chat.mode)).and_then(|v| v.as_array().cloned()).unwrap_or_default();
         if rc.browser.is_some() || rc.chrome.is_some() {
             defs.extend(crate::browser::definitions(rc.chrome.is_some(), rc.chrome_default));
+        }
+        if rc.web {
+            defs.extend(crate::web::definitions(!s.brave_key.is_empty()));
         }
         if rc.image.is_some() {
             defs.push(crate::image::definition());
@@ -368,6 +373,8 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 }
             } else if crate::browser::is_browser_tool(&call.name) {
                 run_browser(host, &call.name, &call.arguments, rc).await
+            } else if crate::web::is_web_tool(&call.name) {
+                web_call(host, &call.name, &call.arguments, s, rc).await
             } else if crate::memory::is_memory_tool(&call.name) {
                 memory_call(host, &call.name, &call.arguments, pid.as_deref(), rc).await
             } else if call.name == "task_output" || call.name == "task_stop" {
@@ -1325,6 +1332,90 @@ async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&s
                 Some(sk) => ToolOutcome::ok(name, format!("Loaded skill: {}", sk.name), format!("Skill {} — follow these instructions:\n{}", sk.name, sk.body), String::new()),
                 None => ToolOutcome::err(name, format!("Load skill: {n}"), "no skill with that name".into()),
             }
+        }
+    }
+}
+
+/// `web_search` / `web_fetch`: the internet without a browser. Searches never ask (the query goes to the search
+/// service); reading a page asks once per site per chat, because an address can carry data out to that site.
+/// Asks even in Bypass, like the browser.
+async fn web_call(host: &dyn Host, name: &str, args: &str, s: &Settings, rc: &RunCtx) -> ToolOutcome {
+    let v: Value = serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }).unwrap_or(Value::Null);
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let int = |k: &str| v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|t| t.trim().parse().ok())));
+    if name == "web_search" {
+        let q = text("query");
+        let engine = if s.brave_key.is_empty() { "DuckDuckGo" } else { "Brave Search" };
+        let summary = format!("Search the web: {}", q.chars().take(120).collect::<String>());
+        let r = tokio::select! {
+            r = crate::web::search(&q, int("count").unwrap_or(8) as usize, &s.brave_key) => r,
+            _ = rc.cancel.cancelled() => return ToolOutcome::err(name, summary, "stopped".into()),
+        };
+        return match r {
+            Ok(hits) => {
+                remember_links(rc, hits.iter().map(|h| h.url.clone()));
+                let shown = hits.iter().map(|h| format!("{}\n{}", h.title, h.url)).collect::<Vec<_>>().join("\n\n");
+                ToolOutcome::ok(name, format!("{summary} ({} results)", hits.len()), crate::web::hits_for_model(&q, &hits, engine), shown)
+            }
+            Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+        };
+    }
+    let raw = text("url");
+    let url = match crate::web::check_url(&raw) {
+        Ok(u) => u,
+        Err(e) => return ToolOutcome::err(name, format!("Read {raw}"), e.to_string()),
+    };
+    let origin = crate::web::origin(&url);
+    let start = int("start").unwrap_or(0) as usize;
+    let summary = if start > 0 { format!("Read {url} (from character {start})") } else { format!("Read {url}") };
+    // An allowed site reads without asking, except an address with a query part that the model composed itself
+    // (not shown by a search or a page): a query is the usual way to carry data out (agreed 2026-12-10, 2/a).
+    let free = web_free(&rc.sites.lock().unwrap(), &url);
+    if !free {
+        match ask(host, rc, "fetch", &format!("Read a page on {origin}"), None, Some(url.to_string()), &|| false).await {
+            Decision::Allow => {}
+            Decision::AllowSite => {
+                rc.sites.lock().unwrap().web.insert(origin.clone());
+            }
+            Decision::AllowAllEdits => return ToolOutcome::denied(name, summary, "Reading sites needs its own approval."),
+            Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
+        }
+    }
+    let r = tokio::select! {
+        r = crate::web::fetch(url.as_str()) => r,
+        _ = rc.cancel.cancelled() => return ToolOutcome::err(name, summary, "stopped".into()),
+    };
+    match r {
+        Ok(p) => {
+            if start == 0 {
+                // Only the links the model was actually shown (the list comes with the first part of the page).
+                remember_links(rc, p.links.iter().take(crate::web::MAX_LINKS).map(|(_, h)| h.clone()));
+            }
+            let shown = format!("{}\n{}", p.title, p.text.chars().take(3000).collect::<String>());
+            ToolOutcome::ok(name, summary, crate::web::page_for_model(&p, start), shown)
+        }
+        Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+    }
+}
+
+/// web_fetch reads without asking: the site is allowed in this chat and the address has no query part, or was shown.
+pub(crate) fn web_free(st: &crate::browser::SiteState, url: &reqwest::Url) -> bool {
+    let mut bare = url.clone();
+    bare.set_fragment(None);
+    st.web.contains(&crate::web::origin(url)) && (bare.query().is_none() || st.web_links.contains(bare.as_str()))
+}
+
+/// Addresses the model was shown (kept per chat while BHAI runs, at most 5,000).
+fn remember_links(rc: &RunCtx, urls: impl Iterator<Item = String>) {
+    let mut st = rc.sites.lock().unwrap();
+    for u in urls {
+        if st.web_links.len() >= 5000 {
+            break;
+        }
+        // Stored in the same form web_free compares (parsed, no fragment).
+        if let Ok(mut p) = reqwest::Url::parse(&u) {
+            p.set_fragment(None);
+            st.web_links.insert(p.to_string());
         }
     }
 }
