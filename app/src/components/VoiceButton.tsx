@@ -1,0 +1,125 @@
+import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { Download, Loader2, Mic, Square, X } from "lucide-react";
+import { api, errText } from "../lib/api";
+import { startRecording, type Recorder } from "../lib/voice";
+
+type Phase = "idle" | "recording" | "transcribing";
+
+/** Microphone button: click to talk, click again to turn the speech into text in the message box. */
+export function VoiceButton({ onText, onError }: { onText: (t: string) => void; onError: (msg: string) => void }) {
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [secs, setSecs] = useState(0);
+  const [offer, setOffer] = useState<{ size: number } | null>(null);
+  const [dl, setDl] = useState<[number, number] | null>(null);
+  const rec = useRef<Recorder | null>(null);
+
+  useEffect(() => {
+    const un = listen<[number, number]>("voice-download", (e) => setDl(e.payload));
+    return () => {
+      void un.then((f) => f());
+      rec.current?.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (phase !== "recording") return;
+    setSecs(0);
+    const t = setInterval(() => setSecs((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [phase]);
+
+  async function click() {
+    if (phase === "recording") {
+      const r = rec.current;
+      rec.current = null;
+      if (!r) return;
+      setPhase("transcribing");
+      try {
+        const wav = await r.stop();
+        const text = (await api.transcribe(wav)).trim();
+        if (text) onText(text);
+        else onError("No speech was heard. Check the microphone and try again.");
+      } catch (e) {
+        onError(errText(e));
+      } finally {
+        setPhase("idle");
+      }
+      return;
+    }
+    if (phase !== "idle") return;
+    try {
+      const st = await api.voiceStatus();
+      if (!st.ready) {
+        setOffer({ size: st.size });
+        if (st.downloading) setDl([0, st.size]);
+        return;
+      }
+      rec.current = await startRecording();
+      setPhase("recording");
+    } catch (e) {
+      onError(/denied|not allowed|permission/i.test(errText(e)) ? "BHAI may not use the microphone. Allow it in System Settings › Privacy & Security › Microphone." : errText(e));
+    }
+  }
+
+  async function download() {
+    setDl([0, offer?.size ?? 1]);
+    try {
+      await api.downloadVoiceModel();
+      setOffer(null);
+      setDl(null);
+      void click();
+    } catch (e) {
+      setDl(null);
+      // Stopped on purpose: not an error (it resumes on the next Download).
+      if (!/download stopped/.test(errText(e))) onError(errText(e));
+    }
+  }
+
+  const mb = (n: number) => `${Math.round(n / 1e6)} MB`;
+  return (
+    <>
+      <button
+        className={`icon-btn ${phase === "recording" ? "mic-live" : ""}`}
+        title={phase === "recording" ? "Stop and turn into text" : phase === "transcribing" ? "Turning speech into text…" : "Voice input"}
+        aria-label={phase === "recording" ? "Stop recording" : "Voice input"}
+        disabled={phase === "transcribing"}
+        onClick={() => void click()}
+      >
+        {phase === "recording" ? <Square size={13} fill="currentColor" /> : phase === "transcribing" ? <Loader2 size={17} className="spin" /> : <Mic size={17} />}
+      </button>
+      {phase === "recording" && (
+        <span className="small mic-time" aria-live="polite">
+          {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}
+        </span>
+      )}
+      {offer && (
+        <div className="voice-offer" role="dialog" aria-label="Voice input setup">
+          <div className="row">
+            <Mic size={16} />
+            <strong className="grow">Voice input</strong>
+            <button className="icon-btn sm" aria-label="Close" onClick={() => (dl ? void api.cancelVoiceDownload() : setOffer(null))}>
+              <X size={14} />
+            </button>
+          </div>
+          {dl ? (
+            <>
+              <p className="small muted">Downloading the speech model… {mb(dl[0])} of {mb(dl[1])}</p>
+              <progress max={dl[1]} value={dl[0]} />
+              <button className="btn sm" onClick={() => void api.cancelVoiceDownload()}>
+                Stop (resumes later)
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="small muted">Voice works offline on this computer. It needs a one-time download of the speech model ({mb(offer.size)}).</p>
+              <button className="btn primary sm" onClick={() => void download()}>
+                <Download size={14} /> Download
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </>
+  );
+}

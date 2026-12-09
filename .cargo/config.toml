@@ -1,0 +1,3 @@
+[build]
+# ".noindex" keeps Spotlight from listing dev bundles as a second BHAI.
+target-dir = "target.noindex"

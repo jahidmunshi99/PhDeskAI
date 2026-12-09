@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+#
+# Builds the macOS release on THIS Mac: BHAI.app for Apple silicon (the engines use Metal; Intel Macs are
+# not supported), signed with the persistent "BHTerminal Dev" identity so the Microphone permission
+# survives updates, wrapped as a branded .pkg and a .dmg.
+#
+# Needs the engines first: scripts/build-engine.sh (llama-server, whisper-cli, sd-cli, bhai-chrome-bridge).
+# Usage: scripts/release-macos.sh [out-dir]      (default: dist/)
+
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${1:-"$HERE/dist"}
+IDENTITY="BHTerminal Dev"
+BUNDLE_ID=com.biswashost.bhai
+TRIPLE=aarch64-apple-darwin
+
+for b in llama-server whisper-cli sd-cli bhai-chrome-bridge; do
+  [ -x "$HERE/app/src-tauri/binaries/$b-$TRIPLE" ] || { echo "missing engine $b: run scripts/build-engine.sh" >&2; exit 1; }
+done
+
+# Few parallel jobs, low priority: an unlimited build froze a 24 GB Mac (2026-12-09).
+export CARGO_BUILD_JOBS="${BHAI_BUILD_JOBS:-4}"
+cd "$HERE/app"
+nice -n 10 npx tauri build --target "$TRIPLE" --bundles app
+APP="$HERE/target.noindex/$TRIPLE/release/bundle/macos/BHAI.app"
+[ -d "$APP" ] || { echo "no app bundle at $APP" >&2; exit 1; }
+
+for b in bhai llama-server whisper-cli sd-cli bhai-chrome-bridge; do
+  [ -x "$APP/Contents/MacOS/$b" ] || { echo "bundle lacks $b" >&2; exit 1; }
+done
+[ -f "$APP/Contents/Resources/chrome-extension/manifest.json" ] || { echo "bundle lacks the Chrome extension" >&2; exit 1; }
+[ -f "$APP/Contents/Resources/licenses/NOTICE.txt" ] || { echo "bundle lacks the licences" >&2; exit 1; }
+
+# Hardened runtime (no injected libraries, no debugger attach), each binary signed on its own, the app last.
+ENT="$HERE/app/src-tauri/Entitlements.plist"
+for b in llama-server whisper-cli sd-cli bhai-chrome-bridge; do
+  codesign --force --options runtime --sign "$IDENTITY" --identifier "com.biswashost.bhai.$b" --timestamp=none "$APP/Contents/MacOS/$b"
+done
+codesign --force --options runtime --entitlements "$ENT" --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
+codesign --verify --deep --strict "$APP"
+# (Read into a variable first: "grep -q" closing a pipe early fails the pipeline under pipefail.)
+SIGINFO=$(codesign -d --verbose=2 "$APP" 2>&1)
+case "$SIGINFO" in *"flags=0x10000(runtime)"*) ;; *) echo "hardened runtime missing" >&2; exit 1 ;; esac
+REQ=$(codesign -d -r- "$APP" 2>&1)
+echo "$REQ" | grep -q 'certificate leaf' || { echo "signature does not use the certificate:"; echo "$REQ"; exit 1; } >&2
+echo "$REQ" | grep -q 'cdhash' && { echo "ad-hoc signature (cdhash) -- refusing to ship" >&2; exit 1; }
+
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
+echo "==> BHAI $VERSION (Apple silicon), signed with $IDENTITY"
+mkdir -p "$OUT"
+
+# .pkg -- quits a running copy first and reopens it after (app/packaging/pkg-scripts).
+PKGROOT=$(mktemp -d); PKGTMP=$(mktemp -d); DMGSRC=$(mktemp -d)
+trap 'rm -rf "$PKGROOT" "$PKGTMP" "$DMGSRC"' EXIT
+mkdir -p "$PKGROOT/Applications" "$PKGTMP/res"
+cp -R "$APP" "$PKGROOT/Applications/"
+sed "s/__VERSION__/$VERSION/g" "$HERE/app/packaging/welcome.html"    > "$PKGTMP/res/welcome.html"
+sed "s/__VERSION__/$VERSION/g" "$HERE/app/packaging/conclusion.html" > "$PKGTMP/res/conclusion.html"
+# Not relocatable: an update always lands in /Applications, never in some other copy of BHAI.app.
+pkgbuild --analyze --root "$PKGROOT" "$PKGTMP/component.plist"
+# The key may be missing (missing = relocatable): set it, or add it.
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$PKGTMP/component.plist" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c 'Add :0:BundleIsRelocatable bool false' "$PKGTMP/component.plist"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :0:BundleIsRelocatable' "$PKGTMP/component.plist")" = false ] || { echo "pkg still relocatable" >&2; exit 1; }
+pkgbuild --root "$PKGROOT" --component-plist "$PKGTMP/component.plist" --install-location / --identifier "$BUNDLE_ID" --version "$VERSION" \
+  --scripts "$HERE/app/packaging/pkg-scripts" --ownership recommended "$PKGTMP/component.pkg"
+cat > "$PKGTMP/distribution.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+  <title>BHAI</title>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <volume-check><allowed-os-versions><os-version min="13.3"/></allowed-os-versions></volume-check>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <choices-outline><line choice="default"/></choices-outline>
+  <choice id="default"><pkg-ref id="$BUNDLE_ID"/></choice>
+  <pkg-ref id="$BUNDLE_ID" version="$VERSION">component.pkg</pkg-ref>
+</installer-gui-script>
+XML
+PKG="$OUT/BHAI-$VERSION.pkg"
+rm -f "$PKG"
+productbuild --distribution "$PKGTMP/distribution.xml" --resources "$PKGTMP/res" --package-path "$PKGTMP" "$PKG"
+
+# .dmg -- the app and an Applications shortcut to drag it onto.
+cp -R "$APP" "$DMGSRC/"
+ln -s /Applications "$DMGSRC/Applications"
+DMG="$OUT/BHAI-$VERSION.dmg"
+rm -f "$DMG"
+hdiutil create -quiet -volname "BHAI $VERSION" -srcfolder "$DMGSRC" -fs HFS+ -format UDZO "$DMG"
+
+# Update signatures (the app refuses an installer without one). BiswasHost's family update key: one
+# 32-byte Ed25519 key for every BH app, kept on this Mac only (never in a repository).
+KEY="${BH_UPDATE_KEY:-$HOME/.bh-release/update-signing.key}"
+[ -f "$KEY" ] || { echo "missing $KEY (the update signing key)" >&2; exit 1; }
+(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- sign "$KEY" "$PKG" "$DMG")
+(cd "$OUT" && shasum -a 256 "BHAI-$VERSION.pkg" "BHAI-$VERSION.dmg" > "BHAI-$VERSION.sha256")
+ls -lh "$PKG" "$PKG.sig" "$DMG" "$DMG.sig"

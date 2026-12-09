@@ -1,0 +1,318 @@
+import { memo, useState } from "react";
+import { Brain, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
+import type { Message, PendingApproval, ToolCall } from "../lib/types";
+import { Markdown } from "./Markdown";
+
+export function DiffView({ diff }: { diff: string }) {
+  const lines = diff.split("\n");
+  return (
+    <div className="diff">
+      {lines.map((l, i) => {
+        const cls = l.startsWith("+++") || l.startsWith("---") ? "d-head" : l.startsWith("@@") ? "d-hunk" : l.startsWith("+") ? "d-add" : l.startsWith("-") ? "d-del" : "";
+        return (
+          <div key={i} className={`d-line ${cls}`}>
+            {l || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const ICON: Record<string, LucideIcon> = {
+  list_files: FolderTree,
+  read_file: FileText,
+  search: Search,
+  edit_file: FilePen,
+  write_file: FilePlus2,
+  run_command: SquareTerminal,
+  browser_open: Globe,
+  browser_read: Globe,
+  browser_back: Undo2,
+  browser_click: MousePointerClick,
+  browser_type: Keyboard,
+};
+
+function ToolIcon({ name }: { name: string }) {
+  const I = ICON[name] ?? Wrench;
+  return <I size={15} />;
+}
+
+export function ToolCard({ m }: { m: Message }) {
+  const t = m.tool;
+  const [open, setOpen] = useState(false);
+  if (!t) return null;
+  const hasBody = !!(t.diff || t.output);
+  return (
+    <div className={`tool tool-${t.status}`}>
+      <button className="tool-head" onClick={() => hasBody && setOpen(!open)} aria-expanded={open} disabled={!hasBody}>
+        <span className="tool-icon" aria-hidden>
+          <ToolIcon name={t.name} />
+        </span>
+        <span className="tool-summary">{t.summary}</span>
+        <span className={`badge badge-${t.status}`}>{t.status === "ok" ? "done" : t.status === "denied" ? "declined" : "error"}</span>
+        {hasBody && <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>}
+      </button>
+      {open && (
+        <div className="tool-body">
+          {t.diff && <DiffView diff={t.diff} />}
+          {t.output && <pre className="tool-output">{t.output}</pre>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const KIND: Record<string, [string, string]> = {
+  read_file: ["Read", "file"],
+  list_files: ["Listed", "folder"],
+  search: ["Searched", "time"],
+  edit_file: ["Edited", "file"],
+  write_file: ["Wrote", "file"],
+  run_command: ["Ran", "command"],
+  browser_open: ["Opened", "page"],
+  browser_read: ["Read", "page"],
+  browser_back: ["Went back", "time"],
+  browser_click: ["Clicked", "time"],
+  browser_type: ["Typed", "time"],
+};
+
+/** "Read 3 files, ran 2 commands" — what a run of steps did, in words. */
+export function activityTitle(tools: Message[]): string {
+  const counts = new Map<string, number>();
+  for (const m of tools) {
+    const k = m.tool?.name ?? "tool";
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const parts = [...counts].map(([k, n]) => {
+    const [verb, noun] = KIND[k] ?? ["Used", "tool"];
+    if (noun === "time") return n === 1 ? verb : `${verb} ${n} times`;
+    return `${verb} ${n} ${noun}${n === 1 ? "" : "s"}`;
+  });
+  const t = parts.join(", ").toLowerCase();
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+function StepRow({ m }: { m: Message }) {
+  const t = m.tool!;
+  const [open, setOpen] = useState(false);
+  const hasBody = !!(t.diff || t.output);
+  const raw = t.summary.startsWith("$ ");
+  return (
+    <div className="step">
+      <button className="step-head" onClick={() => hasBody && setOpen(!open)} aria-expanded={open} disabled={!hasBody}>
+        <span className="tool-icon" aria-hidden>
+          <ToolIcon name={t.name} />
+        </span>
+        <span className={`step-text${raw ? " mono" : ""}`}>{t.summary}</span>
+        {t.status !== "ok" && <span className={`badge badge-${t.status}`}>{t.status === "denied" ? "declined" : "failed"}</span>}
+        {hasBody && <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>}
+      </button>
+      {open && (
+        <div className="tool-body">
+          {t.diff && <DiffView diff={t.diff} />}
+          {t.output && <pre className="tool-output">{t.output}</pre>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A run of tool steps shown as one readable line ("Ran 2 commands ›"); opens to the steps, each opens to its detail. */
+export const ActivityGroup = memo(function ActivityGroup({ tools, thoughts, live }: { tools: Message[]; thoughts: string; live: boolean }) {
+  const [open, setOpen] = useState(false);
+  const failed = tools.filter((m) => m.tool?.status === "error").length;
+  const declined = tools.filter((m) => m.tool?.status === "denied").length;
+  // One step: its own description is the clearest title.
+  const title = tools.length === 1 ? tools[0]!.tool!.summary : activityTitle(tools);
+  return (
+    <div className={`activity${open ? " open" : ""}`}>
+      <button className="activity-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        {live ? <span className="spinner" aria-hidden /> : null}
+        <span className={`activity-title${tools.length === 1 && title.startsWith("$ ") ? " mono" : ""}`}>{title}</span>
+        {failed > 0 && <span className="activity-flag err">{failed} failed</span>}
+        {declined > 0 && <span className="activity-flag">{declined} declined</span>}
+        <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+      </button>
+      {open && (
+        <div className="activity-body">
+          {thoughts.trim() && <Thinking text={thoughts} live={false} />}
+          {tools.map((m) => (
+            <StepRow key={m.id} m={m} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+function Thinking({ text, live }: { text: string; live: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (!text.trim()) return null;
+  return (
+    <div className="thinking">
+      <button className="link-btn" onClick={() => setOpen(!open)}>
+        <Brain size={13} /> {live ? "Thinking…" : "Thought"} <span className="muted">· {Math.round(text.length / 4)} tokens</span>
+      </button>
+      {open && <div className="thinking-body">{text}</div>}
+    </div>
+  );
+}
+
+function PendingCall({ call }: { call: ToolCall }) {
+  let label = call.name;
+  try {
+    const a = JSON.parse(call.arguments || "{}");
+    label = a.path ? `${call.name} ${a.path}` : a.command ? `$ ${String(a.command).split("\n")[0]}` : a.pattern ? `search “${a.pattern}”` : call.name;
+  } catch {
+    /* partial JSON */
+  }
+  return (
+    <div className="tool tool-pending">
+      <div className="tool-head">
+        <span className="spinner" aria-hidden />
+        <span className="tool-summary">{label}</span>
+      </div>
+    </div>
+  );
+}
+
+export const UserMessage = memo(function UserMessage({ m, onImage }: { m: Message; onImage: (u: string) => void }) {
+  return (
+    <div className="msg msg-user">
+      <div className="bubble">
+        {!!m.images?.length && (
+          <div className="thumbs">
+            {m.images.map((u, i) => (
+              <button key={i} className="thumb" onClick={() => onImage(u)} aria-label="Open image">
+                <img src={u} alt="" />
+              </button>
+            ))}
+          </div>
+        )}
+        {!!m.attachments?.length && (
+          <div className="chips">
+            {m.attachments.map((a, i) => (
+              <span key={i} className="chip" title={`${a.text.length.toLocaleString()} characters`}>
+                <FileText size={13} /> {a.name}
+              </span>
+            ))}
+          </div>
+        )}
+        {m.content && <div className="user-text">{m.content}</div>}
+      </div>
+    </div>
+  );
+});
+
+export const AssistantMessage = memo(function AssistantMessage({
+  m,
+  live,
+  answeredCalls,
+  showPending,
+  onImage,
+  onSaveImage,
+}: {
+  m: Message;
+  live: boolean;
+  answeredCalls: Set<string>;
+  showPending: boolean;
+  onImage?: (u: string) => void;
+  onSaveImage?: (u: string) => void;
+}) {
+  const stats = m.stats;
+  return (
+    <div className="msg msg-assistant">
+      <Thinking text={m.reasoning ?? ""} live={live && !m.content} />
+      {!!m.images?.length && (
+        <div className="made-images">
+          {m.images.map((u, i) => (
+            <div key={i} className="made-image-wrap">
+              <button className="made-image" onClick={() => onImage?.(u)} aria-label="Open picture">
+                <img src={u} alt="" />
+              </button>
+              {onSaveImage && (
+                <button className="btn sm ghost made-image-save" onClick={() => onSaveImage(u)}>
+                  <Download size={14} /> Save…
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {m.content ? <Markdown text={m.content} /> : live && !m.reasoning ? <div className="typing"><span /><span /><span /></div> : null}
+      {showPending && m.tool_calls?.filter((c) => !answeredCalls.has(c.id)).map((c) => <PendingCall key={c.id} call={c} />)}
+      {m.note && <div className="note">{m.note}</div>}
+      {!live && stats && stats.output_tokens > 0 && !!m.content.trim() && !m.tool_calls?.length && (
+        <div className="stats muted">
+          {stats.output_tokens.toLocaleString()} tokens
+          {stats.tokens_per_second > 0 && ` · ${stats.tokens_per_second.toFixed(0)} tok/s`}
+          {stats.ms > 0 && ` · ${(stats.ms / 1000).toFixed(1)}s`}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?" };
+const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type" };
+
+export function ApprovalCard({
+  a,
+  onAnswer,
+}: {
+  a: PendingApproval;
+  onAnswer: (decision: "allow" | "allow_all" | "allow_site" | "deny", reason?: string) => void;
+}) {
+  const [denying, setDenying] = useState(false);
+  const [reason, setReason] = useState("");
+  return (
+    <div className="approval" role="group" aria-label="Approval needed">
+      <div className="approval-title">
+        {TITLE[a.kind]} <span className="muted">{a.summary}</span>
+      </div>
+      {a.diff && <DiffView diff={a.diff} />}
+      {a.command && <pre className={a.kind === "command" ? "cmd" : "cmd soft"}>{a.command}</pre>}
+      {denying ? (
+        <div className="approval-actions">
+          <input
+            autoFocus
+            className="input grow"
+            placeholder="Tell the AI what to do instead (optional)"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") onAnswer("deny", reason);
+              if (e.key === "Escape") setDenying(false);
+            }}
+          />
+          <button className="btn danger" onClick={() => onAnswer("deny", reason)}>
+            Decline
+          </button>
+          <button className="btn" onClick={() => setDenying(false)}>
+            Back
+          </button>
+        </div>
+      ) : (
+        <div className="approval-actions">
+          <button className="btn primary" onClick={() => onAnswer("allow")}>
+            {VERB[a.kind]}
+          </button>
+          {(a.kind === "browse" || a.kind === "click") && (
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="Clicking and opening links shown on this site will not ask again in this chat. Typing, and addresses BHAI makes up itself, still ask.">
+              Allow this site in this chat
+            </button>
+          )}
+          {a.kind === "edit" && (
+            <button className="btn" onClick={() => onAnswer("allow_all")} title="Edits in this chat will no longer ask (until you turn it off or restart BHAI). Commands still ask.">
+              Allow all edits in this chat
+            </button>
+          )}
+          <button className="btn" onClick={() => setDenying(true)}>
+            Decline…
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

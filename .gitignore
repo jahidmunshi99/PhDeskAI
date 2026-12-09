@@ -1,0 +1,15 @@
+target.noindex/
+target/
+node_modules/
+dist/
+dist.noindex/
+.DS_Store
+*.p12
+*.cer
+# Internal working notes stay on this Mac, like every BH repo (never published).
+CLAUDE.md
+third_party/
+app/src-tauri/binaries/
+
+# Signing key of the Chrome extension (fixes its ID); never published.
+secrets/

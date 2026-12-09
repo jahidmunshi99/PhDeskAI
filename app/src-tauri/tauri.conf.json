@@ -1,0 +1,75 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BHAI",
+  "version": "0.1.0",
+  "identifier": "com.biswashost.bhai",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5284",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "BHAI",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 420,
+        "minHeight": 420,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg",
+      "nsis",
+      "deb",
+      "rpm"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/llama-server",
+      "binaries/whisper-cli",
+      "binaries/sd-cli",
+      "binaries/bhai-chrome-bridge"
+    ],
+    "resources": {
+      "../../extension/": "chrome-extension/",
+      "licenses/": "licenses/"
+    },
+    "category": "DeveloperTool",
+    "shortDescription": "Chat and code with a local AI model.",
+    "longDescription": "BHAI is a desktop chat and coding agent for local AI models: it runs GGUF models itself (llama.cpp built in), or talks to LM Studio, Ollama or any OpenAI-compatible server. Open a project folder, attach screenshots and files, and let the model read, search, edit and run commands \u2014 each change and command asks first, unless you choose a looser permission mode for that chat.",
+    "copyright": "Copyright (c) 2026 Benjamin Biswas (BiswasHost)",
+    "macOS": {
+      "minimumSystemVersion": "13.3"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English"
+        ]
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": []
+      }
+    }
+  }
+}

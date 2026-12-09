@@ -1,0 +1,10 @@
+[package]
+name = "bhai-bridge"
+description = "Chrome native-messaging host for BHAI: passes the BHAI extension's messages to the running app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bhai-chrome-bridge"
+path = "src/main.rs"

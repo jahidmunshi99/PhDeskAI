@@ -1,0 +1,342 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowUp, AtSign, FileText, FolderOpen, Paperclip, Plus, ScanLine, ListPlus, Square, X } from "lucide-react";
+import { VoiceButton } from "./VoiceButton";
+import { PopMenu } from "./PopMenu";
+import { api, errText } from "../lib/api";
+import { dataUrlToScaled, fileToText, imageToDataUrl, isImage, uid } from "../lib/files";
+import type { DraftFile, DraftImage } from "../lib/types";
+
+export interface Outgoing {
+  text: string;
+  images: string[];
+  files: { name: string; text: string }[];
+  mentions: string[];
+}
+
+interface Props {
+  /** While answering: a message sent now waits here and goes out when the answer ends. */
+  onQueue: (o: Outgoing) => void;
+  queued: Outgoing[];
+  onUnqueue: (index: number) => void;
+  projectId: string | null;
+  running: boolean;
+  canCapture: boolean;
+  visionOff: boolean;
+  onSend: (o: Outgoing) => Promise<boolean>;
+  onStop: () => void;
+  onError: (msg: string) => void;
+  onAddFolder: () => void;
+  focusKey: string;
+  /** The chat draws pictures: the message is the picture's description. */
+  imageMode?: boolean;
+}
+
+/** The @word being typed at the caret, if any. */
+function mentionAt(text: string, caret: number): { start: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const m = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (!m) return null;
+  return { start: caret - m[2].length - 1, query: m[2] };
+}
+
+export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue }: Props) {
+  const [text, setText] = useState("");
+  const [images, setImages] = useState<DraftImage[]>([]);
+  const [files, setFiles] = useState<DraftFile[]>([]);
+  const [mentioned, setMentioned] = useState<Set<string>>(new Set());
+  const [suggest, setSuggest] = useState<{ start: number; items: string[]; index: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const ta = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const suggestSeq = useRef(0);
+
+  useEffect(() => {
+    ta.current?.focus();
+  }, [focusKey]);
+
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 260) + "px";
+    el.style.overflowY = el.scrollHeight > 260 ? "auto" : "hidden"; // no scrollbar until it is needed
+  }, [text]);
+
+  async function addBlobs(list: File[]) {
+    for (const f of list) {
+      try {
+        if (isImage(f)) {
+          const url = await imageToDataUrl(f);
+          setImages((x) => [...x, { id: uid(), url, name: f.name || "image" }]);
+        } else {
+          const t = await fileToText(f);
+          setFiles((x) => [...x, { id: uid(), name: f.name, text: t }]);
+        }
+      } catch (e) {
+        onError(errText(e));
+      }
+    }
+  }
+
+  async function capture() {
+    try {
+      const shot = await api.captureScreenshot();
+      if (shot) {
+        const url = await dataUrlToScaled(shot);
+        setImages((x) => [...x, { id: uid(), url, name: "Screenshot" }]);
+      }
+      ta.current?.focus();
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  async function updateSuggest(value: string, caret: number) {
+    if (!projectId) return setSuggest(null);
+    const m = mentionAt(value, caret);
+    if (!m) return setSuggest(null);
+    const seq = ++suggestSeq.current;
+    try {
+      const items = await api.findFiles(projectId, m.query);
+      if (seq === suggestSeq.current) setSuggest(items.length ? { start: m.start, items, index: 0 } : null);
+    } catch {
+      setSuggest(null);
+    }
+  }
+
+  function pick(path: string) {
+    const el = ta.current;
+    if (!el || !suggest) return;
+    const caret = el.selectionStart;
+    const next = text.slice(0, suggest.start) + "@" + path + " " + text.slice(caret);
+    setText(next);
+    setMentioned((s) => new Set(s).add(path));
+    setSuggest(null);
+    const pos = suggest.start + path.length + 2;
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  }
+
+  /** Types an @ at the caret and opens the file suggestions. */
+  function startMention() {
+    const el = ta.current;
+    if (!el) return;
+    const pos = el.selectionStart;
+    const pre = text.slice(0, pos);
+    const next = pre + (pre && !/\s$/.test(pre) ? " @" : "@") + text.slice(pos);
+    setText(next);
+    const caret = next.length - (text.length - pos);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(caret, caret);
+      void updateSuggest(next, caret);
+    });
+  }
+
+  async function send() {
+    if (busy) return;
+    const t = text.trim();
+    if (!t && !images.length && !files.length) return;
+    const mentions = [...mentioned].filter((p) => text.includes("@" + p));
+    if (running) {
+      onQueue({ text: t, images: images.map((i) => i.url), files: files.map((f) => ({ name: f.name, text: f.text })), mentions });
+      setText("");
+      setImages([]);
+      setFiles([]);
+      setMentioned(new Set());
+      return;
+    }
+    setBusy(true);
+    const ok = await onSend({ text: t, images: images.map((i) => i.url), files: files.map((f) => ({ name: f.name, text: f.text })), mentions });
+    setBusy(false);
+    if (ok) {
+      setText("");
+      setImages([]);
+      setFiles([]);
+      setMentioned(new Set());
+    }
+  }
+
+  return (
+    <div
+      className={`composer ${dragging ? "dragging" : ""}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setDragging(true);
+        }
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        void addBlobs([...e.dataTransfer.files]);
+      }}
+    >
+      {queued.length > 0 && (
+        <div className="queued" aria-label="Queued messages">
+          {queued.map((q, i) => (
+            <div key={i} className="queued-item">
+              <ListPlus size={14} className="muted" />
+              <span className="grow ellipsis small">{q.text || `${q.images.length + q.files.length} attachment(s)`}</span>
+              <span className="muted small">sends after this answer</span>
+              <button className="icon-btn sm" aria-label="Remove queued message" title="Remove" onClick={() => onUnqueue(i)}>
+                <X size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {suggest && (
+        <div className="suggest" role="listbox">
+          {suggest.items.map((p, i) => (
+            <button
+              key={p}
+              role="option"
+              aria-selected={i === suggest.index}
+              className={i === suggest.index ? "active" : ""}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                pick(p);
+              }}
+            >
+              {p}
+            </button>
+          ))}
+        </div>
+      )}
+      {(images.length > 0 || files.length > 0) && (
+        <div className="drafts">
+          {images.map((i) => (
+            <div key={i.id} className="draft-img">
+              <img src={i.url} alt={i.name} />
+              <button className="x" aria-label="Remove image" onClick={() => setImages((x) => x.filter((y) => y.id !== i.id))}>
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+          {files.map((f) => (
+            <span key={f.id} className="chip">
+              <FileText size={13} /> {f.name}
+              <button className="x-inline" aria-label={`Remove ${f.name}`} onClick={() => setFiles((x) => x.filter((y) => y.id !== f.id))}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {visionOff && images.length > 0 && <div className="warn small">This model is text-only and cannot see images.</div>}
+      <div className="composer-row">
+        <PopMenu
+          label="Add"
+          title="Add files, a screenshot or a folder"
+          triggerClass="icon-btn plus-btn"
+          trigger={<Plus size={18} />}
+          items={() => [
+            { key: "files", label: "Add files or photos", icon: <Paperclip size={16} />, kbd: "⌘U", onPick: () => fileInput.current?.click() },
+            ...(canCapture ? [{ key: "shot", label: "Take a screenshot", icon: <ScanLine size={16} />, onPick: () => void capture() }] : []),
+            ...(projectId ? [{ key: "mention", label: "Mention a project file", icon: <AtSign size={16} />, kbd: "@", onPick: startMention }] : []),
+            { key: "folder", label: projectId ? "Open another folder" : "Add folder", desc: "Work on a project folder in a new chat", icon: <FolderOpen size={16} />, onPick: onAddFolder },
+          ]}
+        />
+        <textarea
+          ref={ta}
+          className="composer-input"
+          aria-label="Message"
+          rows={1}
+          value={text}
+          placeholder={imageMode ? "Describe the picture…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Message BHAI…"}
+          onChange={(e) => {
+            setText(e.target.value);
+            void updateSuggest(e.target.value, e.target.selectionStart);
+          }}
+          onPaste={(e) => {
+            const blobs = [...e.clipboardData.files];
+            if (blobs.length) {
+              e.preventDefault();
+              void addBlobs(blobs);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (suggest) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSuggest({ ...suggest, index: (suggest.index + 1) % suggest.items.length });
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSuggest({ ...suggest, index: (suggest.index - 1 + suggest.items.length) % suggest.items.length });
+                return;
+              }
+              if (e.key === "Enter" || e.key === "Tab") {
+                e.preventDefault();
+                pick(suggest.items[suggest.index]!);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setSuggest(null);
+                return;
+              }
+            }
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "u") {
+              e.preventDefault();
+              fileInput.current?.click();
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+        />
+        {running && (text.trim() || images.length > 0 || files.length > 0) && (
+          <button className="btn send-btn" aria-label="Queue message" title="Send when this answer ends (Enter)" onClick={() => void send()}>
+            <ListPlus size={16} />
+          </button>
+        )}
+        {running ? (
+          <button className="icon-btn stop-sq" aria-label="Stop" title="Stop (Esc)" onClick={onStop}>
+            <Square size={12} fill="currentColor" />
+          </button>
+        ) : (
+          (text.trim() || images.length > 0 || files.length > 0) && (
+            <button className="btn primary send-btn" aria-label="Send" title="Send (Enter)" onClick={() => void send()} disabled={busy}>
+              <ArrowUp size={16} />
+            </button>
+          )
+        )}
+        <VoiceButton
+          onError={onError}
+          onText={(t) => {
+            const el = ta.current;
+            const pos = el ? el.selectionStart : text.length;
+            const pre = text.slice(0, pos);
+            const glue = pre && !/\s$/.test(pre) ? " " : "";
+            const next = pre + glue + t + text.slice(pos);
+            setText(next);
+            requestAnimationFrame(() => {
+              el?.focus();
+              const caret = (pre + glue + t).length;
+              el?.setSelectionRange(caret, caret);
+            });
+          }}
+        />
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            void addBlobs([...(e.target.files ?? [])]);
+            e.target.value = "";
+          }}
+        />
+      </div>
+    </div>
+  );
+}

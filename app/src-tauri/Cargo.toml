@@ -1,0 +1,42 @@
+[package]
+name = "bhai"
+description = "BHAI desktop shell."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "bhai_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# Unconditional: build.rs must compile on every OS, even though it only uses cc for macOS.
+cc = "1"
+
+[dependencies]
+bhai-core = { path = "../../crates/bhai-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png", "unstable"] }
+# Native folder picker: project roots only ever come from the user's own choice in this dialog.
+tauri-plugin-dialog = "2"
+# Opening http(s) links from answers in the user's browser (checked in Rust first).
+tauri-plugin-opener = "2"
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+base64 = "0.22"
+
+# cfg(desktop) is not a Cargo predicate; list the platforms.
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
+tauri-plugin-single-instance = "2"
+
+# Browser "Save screenshot": WKWebView's own snapshot (no screen-recording permission needed).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSImage", "NSImageRep", "NSBitmapImageRep"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "objc2-app-kit", "block2"] }

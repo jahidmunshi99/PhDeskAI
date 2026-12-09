@@ -1,0 +1,324 @@
+//! The link to the user's Chrome (the "BHAI for Chrome" extension).
+//!
+//! Chrome → native messaging → `bhai-chrome-bridge` (inside BHAI.app; Chrome starts it only for the extension
+//! named in the host manifest) → this Unix socket in BHAI's private data folder (folder 0700, socket 0600, and a
+//! peer must be this same user). No network port is opened, so no website can reach it.
+//!
+//! The extension drives one tab of its own (blue "BHAI" tab group) through Chrome's debugger API and implements
+//! the same small `Browser` interface as BHAI's own panel, so every approval rule (sites, clicks, typing,
+//! untrusted page text, password fields) is the same code for both.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bhai_core::browser::{BoxFut, Browser};
+use bhai_core::{Error, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+/// The extension's fixed ID (from the public key in extension/manifest.json).
+pub const EXTENSION_ID: &str = "cjipknbnfjfeeogdeidoolohjhcgcknp";
+pub const HOST_NAME: &str = "com.biswashost.bhai";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+/// Lines from the extension above this are dropped (page text is capped far lower by the read script).
+const MAX_LINE: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Default)]
+pub struct ChromeState {
+    pub connected: bool,
+    pub browser: String,
+    pub version: String,
+    pub url: String,
+}
+
+struct Conn {
+    serial: u64,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+pub struct ChromeLink {
+    app: AppHandle,
+    conn: Mutex<Option<Conn>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
+    next: AtomicU64,
+    state: Mutex<ChromeState>,
+}
+
+/// Where the bridge looks for BHAI: always the real data folder (Chrome starts the bridge without our env).
+pub fn socket_path() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("BHAI").join("chrome.sock")
+}
+
+impl ChromeLink {
+    pub fn start(app: AppHandle) -> Arc<Self> {
+        let link = Arc::new(ChromeLink { app, conn: Mutex::new(None), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), state: Mutex::new(ChromeState::default()) });
+        let l = link.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = l.listen().await {
+                eprintln!("chrome link: {e}");
+            }
+        });
+        link
+    }
+
+    pub fn state(&self) -> ChromeState {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn emit(&self) {
+        let _ = self.app.emit("chrome-state", self.state());
+    }
+
+    #[cfg(unix)]
+    async fn listen(self: Arc<Self>) -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let path = socket_path();
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        // A socket left by a crash: remove it (only a socket, never a file or link of something else).
+        if let Ok(m) = std::fs::symlink_metadata(&path) {
+            use std::os::unix::fs::FileTypeExt;
+            if m.file_type().is_socket() {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                return Err(std::io::Error::other("chrome.sock exists and is not a socket"));
+            }
+        }
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let me = std::fs::metadata(dir)?.uid();
+        let mut serial = 0u64;
+        loop {
+            let (stream, _) = listener.accept().await?;
+            // Only this user's processes (the folder already allows no one else).
+            match stream.peer_cred() {
+                Ok(c) if c.uid() == me => {}
+                _ => continue,
+            }
+            serial += 1;
+            let (rd, mut wr) = stream.into_split();
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            // One link at a time: a second connection never takes over a live one (a Chrome restart closes the
+            // old one first).
+            {
+                let mut c = self.conn.lock().unwrap();
+                if c.is_some() {
+                    continue;
+                }
+                *c = Some(Conn { serial, tx: tx.clone() });
+            }
+            tauri::async_runtime::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    if wr.write_all(line.as_bytes()).await.is_err() || wr.write_all(b"\n").await.is_err() {
+                        break;
+                    }
+                }
+            });
+            // BHAI's page guard runs in every page of the BHAI tab before the page's own scripts.
+            let _ = tx.send(json!({ "op": "init", "js": bhai_core::browser::INIT_JS }).to_string());
+            let me2 = self.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut lines = BufReader::new(rd);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    // Never buffer more than MAX_LINE: a longer line ends the link.
+                    use tokio::io::AsyncReadExt;
+                    match (&mut lines).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if buf.len() > MAX_LINE || buf.last() != Some(&b'\n') => break,
+                        Ok(_) => {}
+                    }
+                    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                        me2.on_message(v);
+                    }
+                }
+                me2.disconnected(serial);
+            });
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn listen(self: Arc<Self>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn on_message(&self, v: Value) {
+        if let Some(url) = v.get("url").and_then(Value::as_str) {
+            self.state.lock().unwrap().url = url.to_string();
+        }
+        match v.get("ev").and_then(Value::as_str) {
+            Some("hello") => {
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.connected = true;
+                    s.browser = v.get("browser").and_then(Value::as_str).unwrap_or("Chrome").chars().take(40).collect();
+                    s.version = v.get("version").and_then(Value::as_str).unwrap_or("").chars().take(20).collect();
+                }
+                self.emit();
+                return;
+            }
+            Some("state") => {
+                self.emit();
+                return;
+            }
+            _ => {}
+        }
+        let Some(id) = v.get("id").and_then(Value::as_u64) else { return };
+        let Some(tx) = self.pending.lock().unwrap().remove(&id) else { return };
+        let r = if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(v.get("result").cloned().unwrap_or(Value::Null))
+        } else {
+            Err(v.get("error").and_then(Value::as_str).unwrap_or("Chrome could not do that").chars().take(500).collect())
+        };
+        let _ = tx.send(r);
+    }
+
+    fn disconnected(&self, serial: u64) {
+        {
+            let mut c = self.conn.lock().unwrap();
+            if c.as_ref().map(|c| c.serial) != Some(serial) {
+                return;
+            }
+            *c = None;
+        }
+        self.fail_all("Chrome disconnected.");
+        {
+            let mut s = self.state.lock().unwrap();
+            s.connected = false;
+        }
+        self.emit();
+    }
+
+    fn fail_all(&self, why: &str) {
+        for (_, tx) in self.pending.lock().unwrap().drain() {
+            let _ = tx.send(Err(why.into()));
+        }
+    }
+
+    async fn request(&self, mut msg: Value) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        msg["id"] = json!(id);
+        let (tx, rx) = oneshot::channel();
+        {
+            let conn = self.conn.lock().unwrap();
+            let Some(c) = conn.as_ref() else {
+                return Err(Error::msg("Chrome is not connected. Open Chrome with the BHAI for Chrome extension (Settings › Chrome), or switch Settings › AI browser to BHAI's own browser."));
+            };
+            self.pending.lock().unwrap().insert(id, tx);
+            if c.tx.send(msg.to_string()).is_err() {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(Error::msg("Chrome disconnected."));
+            }
+        }
+        // Stop (the agent drops this future) or a timeout: withdraw the request if Chrome has not started it.
+        struct Withdraw<'a> {
+            link: &'a ChromeLink,
+            id: u64,
+            done: bool,
+        }
+        impl Drop for Withdraw<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.link.pending.lock().unwrap().remove(&self.id);
+                    if let Some(c) = self.link.conn.lock().unwrap().as_ref() {
+                        let _ = c.tx.send(json!({ "op": "cancel", "id": self.id }).to_string());
+                    }
+                }
+            }
+        }
+        let mut guard = Withdraw { link: self, id, done: false };
+        let out = tokio::time::timeout(REQUEST_TIMEOUT, rx).await;
+        guard.done = !matches!(out, Err(_));
+        drop(guard);
+        match out {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(e))) => Err(Error::msg(e)),
+            Ok(Err(_)) => Err(Error::msg("Chrome disconnected.")),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(Error::msg("Chrome did not answer in time."))
+            }
+        }
+    }
+}
+
+impl Browser for ChromeLink {
+    fn navigate<'a>(&'a self, url: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let (url, _) = bhai_core::browser::check_url(url)?;
+            self.request(json!({ "op": "navigate", "url": url })).await.map(|_| ())
+        })
+    }
+
+    fn back(&self) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.request(json!({ "op": "back" })).await.map(|_| ()) })
+    }
+
+    fn eval<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
+        // Same shape as the built-in browser: the script's value as JSON text.
+        Box::pin(async move { self.request(json!({ "op": "eval", "js": js })).await.map(|v| v.to_string()) })
+    }
+
+    fn current_url(&self) -> String {
+        self.state.lock().unwrap().url.clone()
+    }
+
+    fn user_opened(&self, _origin: &str) -> bool {
+        // We cannot tell the user's own navigation from a page's redirect in Chrome: always ask.
+        false
+    }
+    fn is_users_chrome(&self) -> bool {
+        true
+    }
+}
+
+/// Browsers whose native-messaging folder we write to (only when the browser is installed).
+const BROWSER_DIRS: &[(&str, &str)] = &[
+    ("Google Chrome", "Google/Chrome"),
+    ("Google Chrome Beta", "Google/Chrome Beta"),
+    ("Google Chrome Canary", "Google/Chrome Canary"),
+    ("Chromium", "Chromium"),
+    ("Brave", "BraveSoftware/Brave-Browser"),
+    ("Microsoft Edge", "Microsoft Edge"),
+];
+
+/// Registers the bridge for the extension in each installed Chromium browser. Returns the browsers set up.
+pub fn install_host(bridge: &Path) -> Result<Vec<String>> {
+    if !bridge.is_file() {
+        return Err(Error::msg(format!("the Chrome helper is missing from BHAI ({})", bridge.display())));
+    }
+    let manifest = json!({
+        "name": HOST_NAME,
+        "description": "BHAI for Chrome",
+        "path": bridge.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
+    });
+    let base = dirs::data_dir().ok_or_else(|| Error::msg("no Application Support folder"))?;
+    let mut done = Vec::new();
+    for (name, rel) in BROWSER_DIRS {
+        let root = base.join(rel);
+        if !root.is_dir() {
+            continue;
+        }
+        let dir = root.join("NativeMessagingHosts");
+        std::fs::create_dir_all(&dir).map_err(|e| Error::msg(e.to_string()))?;
+        let file = dir.join(format!("{HOST_NAME}.json"));
+        let tmp = dir.join(format!(".{HOST_NAME}.json.new"));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest).unwrap_or_default()).map_err(|e| Error::msg(e.to_string()))?;
+        std::fs::rename(&tmp, &file).map_err(|e| Error::msg(e.to_string()))?;
+        done.push((*name).to_string());
+    }
+    if done.is_empty() {
+        return Err(Error::msg("No Chrome, Brave, Edge or Chromium found on this Mac."));
+    }
+    Ok(done)
+}

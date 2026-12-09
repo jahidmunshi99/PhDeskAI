@@ -1,0 +1,156 @@
+// Mirrors bhai-core/src/model.rs and agent::Event (serde field names).
+
+export type Mode = "chat" | "work" | "plan";
+export type Role = "user" | "assistant" | "tool";
+
+export interface ToolCall { id: string; name: string; arguments: string }
+export interface ToolRecord {
+  name: string;
+  summary: string;
+  status: "ok" | "error" | "denied";
+  diff?: string;
+  output: string;
+}
+export interface Attachment { name: string; text: string }
+export interface Stats { output_tokens: number; prompt_tokens: number; tokens_per_second: number; ms: number }
+
+export interface Message {
+  id: string;
+  role: Role;
+  content: string;
+  reasoning?: string;
+  images?: string[];
+  attachments?: Attachment[];
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+  tool?: ToolRecord;
+  stats?: Stats;
+  note?: string;
+  created: number;
+}
+
+export interface Chat {
+  image_mode?: boolean;
+  image_size?: string;
+  id: string;
+  project_id: string | null;
+  title: string;
+  mode: Mode;
+  effort: string | null;
+  created: number;
+  updated: number;
+  messages: Message[];
+  summary: { upto: number; text: string } | null;
+}
+
+export interface ChatMeta { id: string; project_id: string | null; title: string; mode: Mode; updated: number }
+export interface Project { id: string; name: string; path: string; added: number }
+
+export interface SettingsView {
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  context_override: number;
+  max_output_tokens: number;
+  temperature: number | null;
+  max_steps: number;
+  command_timeout_secs: number;
+  theme: "system" | "light" | "dark";
+  default_mode: Mode;
+  auto_compact: boolean;
+  engine: "builtin" | "external";
+  local_model: string;
+  engine_ctx: number;
+  idle_unload_mins: number;
+  engine_mtp: "auto" | "on" | "off";
+  ai_browser: "builtin" | "chrome";
+}
+
+export interface Tune {
+  ctx: number;
+  mtp: boolean;
+  tps: number;
+  base_tps: number;
+  ubatch?: number;
+  prompt_tps?: number;
+  base_prompt_tps?: number;
+  at: number;
+}
+
+export type EngineStatus =
+  | { state: "stopped" }
+  | { state: "loading"; model: string }
+  | { state: "ready"; model: string; ctx: number }
+  | { state: "failed"; error: string };
+
+export interface LocalModel {
+  path: string;
+  name: string;
+  size_bytes: number;
+  main_bytes: number;
+  parts: number;
+  mmproj: string | null;
+}
+export interface SettingsUpdate extends Omit<SettingsView, "has_api_key"> { api_key: string | null }
+
+export interface ModelInfo {
+  id: string;
+  context_length: number | null;
+  vision: boolean | null;
+  efforts: string[];
+  default_effort: string | null;
+}
+
+export interface AppInfo { version: string; os: string; data_dir: string; can_capture: boolean }
+
+export type AgentEvent =
+  | { type: "started"; message_id: string }
+  | { type: "reasoning"; message_id: string; text: string }
+  | { type: "content"; message_id: string; text: string }
+  | { type: "tool_name"; message_id: string; name: string }
+  | { type: "message"; message: Message }
+  | { type: "approval"; approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null }
+  | { type: "approval_cleared"; approval_id: string }
+  | { type: "usage"; estimated: number; limit: number; model: string; vision: boolean | null }
+  | { type: "notice"; text: string }
+  | { type: "progress"; text: string }
+  | { type: "compacted"; upto: number }
+  | { type: "error"; text: string }
+  | { type: "done" };
+
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type";
+export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null }
+
+export interface ImageModelInfo { name: string; size_bytes: number }
+export interface UsageTotals { answers: number; messages: number; prompt_tokens: number; output_tokens: number; cached_tokens: number; ms: number; images: number }
+export interface UsageSummary {
+  today: UsageTotals; week: UsageTotals; month: UsageTotals; year: UsageTotals; all: UsageTotals;
+  daily: [string, UsageTotals][]; monthly: [string, UsageTotals][]; yearly: [string, UsageTotals][]; first_day: string | null;
+}
+export interface BrowserTab { id: number; title: string; url: string }
+export interface BrowserState { open: boolean; url: string; title: string; loading: boolean; tabs: BrowserTab[]; active: number | null }
+
+/** Live state of a chat that is answering (kept per chat, so switching chats loses nothing). */
+export interface LiveRun {
+  streaming: Message | null;
+  toolName: string | null;
+  approvals: PendingApproval[];
+  usage: { estimated: number; limit: number; model: string; vision: boolean | null } | null;
+  notices: string[];
+  progress?: string;
+  error: string | null;
+  running: boolean;
+}
+
+export interface DraftImage { id: string; url: string; name: string }
+export interface DraftFile { id: string; name: string; text: string }
+
+export interface HubModel { id: string; downloads: number; likes: number; gated: boolean }
+export interface HubFile { path: string; size: number; sha256: string; save_as: string }
+export interface HubChoice { key: string; name: string; note: string | null; files: HubFile[]; size: number; main_size: number }
+export interface HubRepo { id: string; choices: HubChoice[]; projectors: HubFile[]; installed: string[]; ram_bytes: number; free_disk_bytes: number | null }
+export interface ModelDownload { id: string; file: string; done: number; total: number }
+export interface UpdateAvailable { version: string; asset_name: string | null; asset_url: string | null; asset_size: number; page_url: string }
+export interface UpdateView { current: string; auto: boolean; status: "idle" | "checking" | "uptodate" | "available" | "downloading" | "ready" | "failed"; available: UpdateAvailable | null; error: string | null }
+
+export interface ChromeState { connected: boolean; browser: string; version: string; url: string }

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/bhai-core", "crates/bhai-bridge", "app/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Benjamin Biswas (BiswasHost)"]
+repository = "https://github.com/wpexpertinbd/BHAI"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+dirs = "6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
+tokio-util = "0.7"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+# panic stays "unwind": a panic inside one command must not take the app (and an unsaved answer) down.
+
+# Proc-macros and build scripts are built with this profile. Stripping them removes the symbols rustc
+# needs to LOAD a proc-macro ("can't find crate for `serde_derive`" with Homebrew's cargo 1.97).
+[profile.release.build-override]
+strip = false

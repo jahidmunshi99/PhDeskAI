@@ -1,0 +1,234 @@
+import { useEffect, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { PopMenu, type MenuItem } from "./PopMenu";
+import { api } from "../lib/api";
+import type { ImageModelInfo, LocalModel, ModelInfo } from "../lib/types";
+
+export type Permission = "read" | "plan" | "ask" | "accept" | "auto" | "bypass";
+
+interface Props {
+  running: boolean;
+  /** Builtin engine: the local model files; external: the server's model ids. */
+  builtin: boolean;
+  modelId: string;
+  localModel: string;
+  serverModels: ModelInfo[];
+  onModel: (value: string) => void;
+  efforts: string[];
+  defaultEffort: string | null;
+  effort: string | null;
+  onEffort: (e: string | null) => void;
+  /** null = plain chat (no tools, nothing to permit). */
+  permission: Permission | null;
+  onPermission: (p: Permission) => void;
+  used: number | null;
+  limit: number;
+  canCompact: boolean;
+  compacting: boolean;
+  onCompact: () => void;
+  onModelSettings: () => void;
+  onManageModels: () => void;
+  /** The installed image model (null = none): picking it makes this chat draw pictures. */
+  imageModel: ImageModelInfo | null;
+  imageMode: boolean;
+  imageSize: string;
+  onImage: (on: boolean, size: string) => void;
+}
+
+const SIZES: { key: string; label: string; desc: string }[] = [
+  { key: "1024x1024", label: "Square", desc: "1024 × 1024" },
+  { key: "1344x768", label: "Wide", desc: "1344 × 768" },
+  { key: "768x1344", label: "Tall", desc: "768 × 1344" },
+  { key: "768x768", label: "Small", desc: "768 × 768 · fastest" },
+];
+
+/** "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS" → "Qwen4 35B": the family and size, as Claude shows "Opus 5.5". */
+export function shortModel(name: string): string {
+  const base = name.replace(/\.gguf$/i, "").split("/").pop() ?? name;
+  const parts = base.split(/[-_ ]+/).filter(Boolean);
+  const size = parts.findIndex((p) => /^\d+(\.\d+)?[bm]$/i.test(p));
+  const pick = size >= 0 ? parts.slice(0, size + 1) : parts.slice(0, 2);
+  return pick.join(" ") || name;
+}
+
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const EFFORT_DESC: Record<string, string> = {
+  off: "Answers straight away",
+  low: "Quick answers, little thinking",
+  medium: "Balanced",
+  high: "Thinks it through",
+  xhigh: "Thinks longest; slowest",
+};
+
+const PERMS: { key: Permission; label: string; desc: string }[] = [
+  { key: "read", label: "Read only", desc: "Looks at the project, never changes it" },
+  { key: "plan", label: "Plan", desc: "Looks around and writes a plan first; you start the work" },
+  { key: "ask", label: "Ask first", desc: "Asks before every edit and command" },
+  { key: "accept", label: "Accept edits", desc: "Edits files without asking; commands still ask" },
+  { key: "auto", label: "Auto", desc: "Edits and everyday commands run without asking; risky ones (delete, sudo, git push, uploads, database drops…) still ask" },
+  { key: "bypass", label: "Bypass permissions", desc: "Runs every edit and command without asking, even risky ones" },
+];
+
+/** The chat mode a permission needs: changing it changes the model's tools, so only between answers. */
+export function modeOf(p: Permission | null): "chat" | "plan" | "work" {
+  return p === "read" ? "chat" : p === "plan" ? "plan" : "work";
+}
+
+export function ComposerBar(p: Props) {
+  const [local, setLocal] = useState<LocalModel[] | null>(null);
+  // Loaded up front, so the button names the model in use even before the menu is opened.
+  useEffect(() => {
+    if (p.builtin && !p.localModel) api.listLocalModels().then(setLocal).catch(() => setLocal([]));
+  }, [p.builtin, p.localModel]);
+  // No model chosen in Settings = the first model found (what the engine loads): show and tick that one.
+  const activeLocal = p.localModel || local?.[0]?.path || "";
+  const chatModel = p.builtin ? (activeLocal ? shortModel(local?.find((m) => m.path === activeLocal)?.name ?? activeLocal) : "No model") : shortModel(p.modelId || "Model");
+  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : chatModel;
+
+  const modelItems = (): MenuItem[] => {
+    const list: MenuItem[] = p.builtin
+      ? (local ?? []).map((m) => ({
+          key: m.path,
+          label: shortModel(m.name),
+          desc: `${m.name} · ${(m.size_bytes / 1e9).toFixed(1)} GB`,
+          checked: !p.imageMode && m.path === activeLocal,
+          // Leaving picture mode changes the chat itself: after the answer. A model change counts from the next message.
+          disabled: p.running && p.imageMode,
+          onPick: () => {
+            if (p.imageMode) p.onImage(false, p.imageSize);
+            if (m.path !== activeLocal) p.onModel(m.path);
+          },
+        }))
+      : p.serverModels.map((m) => ({
+          key: m.id,
+          label: shortModel(m.id),
+          desc: m.id,
+          checked: !p.imageMode && m.id === p.modelId,
+          disabled: p.running && p.imageMode,
+          onPick: () => {
+            if (p.imageMode) p.onImage(false, p.imageSize);
+            if (m.id !== p.modelId) p.onModel(m.id);
+          },
+        }));
+    if (p.imageModel) {
+      list.push({
+        key: "__image",
+        label: p.imageModel.name.replace(/-/g, " "),
+        desc: `Makes pictures from your text · ${(p.imageModel.size_bytes / 1e9).toFixed(1)} GB`,
+        checked: p.imageMode,
+        disabled: p.running && !p.imageMode,
+        onPick: () => !p.imageMode && p.onImage(true, p.imageSize),
+      });
+    }
+    if (p.builtin) list.push({ key: "__models", label: "Download or manage models…", onPick: p.onManageModels });
+    list.push({ key: "__settings", label: "Model settings…", onPick: p.onModelSettings });
+    return list;
+  };
+
+  const effortLabel = p.effort ? cap(p.effort) : p.defaultEffort ? cap(p.defaultEffort) : "Default";
+  const pct = p.used !== null && p.limit ? Math.min(100, Math.round((p.used / p.limit) * 100)) : null;
+  const r = 7;
+  const circ = 2 * Math.PI * r;
+
+  return (
+    <div className="composer-status">
+      <PopMenu
+        label="Model"
+        title="Change model"
+        heading="Model"
+        align="right"
+        onOpen={() => {
+          if (p.builtin) api.listLocalModels().then(setLocal).catch(() => setLocal([]));
+        }}
+        trigger={
+<span className="status-strong">{current}</span>
+        }
+        items={modelItems}
+      />
+      {p.imageMode && (
+        <PopMenu
+          label="Picture size"
+          title="Picture size"
+          heading="Size"
+          disabled={p.running}
+          align="right"
+          trigger={
+            <>
+              <span className="status-soft">{(SIZES.find((s) => s.key === (p.imageSize || "1024x1024")) ?? SIZES[0]).label}</span>
+              <ChevronDown size={13} />
+            </>
+          }
+          items={() => SIZES.map((s) => ({ key: s.key, label: s.label, desc: s.desc, checked: (p.imageSize || "1024x1024") === s.key, onPick: () => p.onImage(true, s.key === "1024x1024" ? "" : s.key) }))}
+        />
+      )}
+      {!p.imageMode && p.efforts.length > 0 && (
+        <PopMenu
+          label="Thinking level"
+          title="Thinking level"
+          heading="Thinking"
+          align="right"
+          trigger={
+            <>
+              <span className="status-soft">{effortLabel}</span>
+              <ChevronDown size={13} />
+            </>
+          }
+          items={() => [
+            { key: "", label: `Default${p.defaultEffort ? ` (${cap(p.defaultEffort)})` : ""}`, desc: "What this model uses unless told otherwise", checked: !p.effort, onPick: () => p.onEffort(null) },
+            ...p.efforts.map((e) => ({ key: e, label: cap(e), desc: EFFORT_DESC[e], checked: p.effort === e, onPick: () => p.onEffort(e) })),
+          ]}
+        />
+      )}
+      {!p.imageMode && p.permission && (
+        <PopMenu
+          label="Permissions"
+          title="What BHAI may do in this project"
+          heading="Permissions"
+          align="right"
+          triggerClass={`pill-btn ${p.permission === "accept" ? "pill-on" : ""}`}
+          trigger={<span>{PERMS.find((x) => x.key === p.permission)!.label}</span>}
+          items={() =>
+            PERMS.map((x, i) => ({
+              key: x.key,
+              label: x.label,
+              // Read only changes which tools the model has: that waits for the answer to end.
+              desc: p.running && modeOf(x.key) !== modeOf(p.permission) ? "After this answer" : x.desc,
+              kbd: String(i + 1),
+              checked: p.permission === x.key,
+              disabled: p.running && modeOf(x.key) !== modeOf(p.permission),
+              onPick: () => p.onPermission(x.key),
+            }))
+          }
+        />
+      )}
+      {!p.imageMode && pct !== null && (
+        <PopMenu
+          label="Context"
+          title={`${pct}% of the context in use`}
+          heading="Context"
+          align="right"
+          triggerClass="pill-btn ring-btn"
+          trigger={
+            <svg width="18" height="18" viewBox="0 0 18 18" className={pct > 90 ? "hot" : pct > 70 ? "warm" : ""}>
+              <circle cx="9" cy="9" r={r} className="ring-bg" />
+              <circle cx="9" cy="9" r={r} className="ring-fg" strokeDasharray={circ} strokeDashoffset={circ * (1 - pct / 100)} transform="rotate(-90 9 9)" />
+            </svg>
+          }
+          items={() =>
+            p.canCompact
+              ? [{ key: "compact", label: p.compacting ? "Compacting…" : "Compact now", desc: "Summarise the conversation so far to free up room", disabled: p.running || p.compacting, onPick: p.onCompact }]
+              : []
+          }
+          footer={
+            <div className="pop-foot">
+              ~{p.used!.toLocaleString()} of {p.limit.toLocaleString()} tokens ({pct}%)
+              <div className="pop-bar">
+                <div style={{ width: `${pct}%` }} className={pct > 90 ? "hot" : pct > 70 ? "warm" : ""} />
+              </div>
+            </div>
+          }
+        />
+      )}
+    </div>
+  );
+}

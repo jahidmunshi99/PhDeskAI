@@ -1,0 +1,465 @@
+//! Data shared with the UI. Field names are the wire format (serde), mirrored in `app/src/lib/types.ts`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Questions only: the model may look at the project but never change it.
+    Chat,
+    /// Agent: may also edit files and run commands, each with the user's approval.
+    Work,
+    /// Plan first: looks around read-only and writes a plan; the user then starts the work.
+    Plan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON text exactly as the model produced it.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    Ok,
+    Error,
+    Denied,
+}
+
+/// What the UI shows for a finished tool call. The model gets `Message::content` instead.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolRecord {
+    pub name: String,
+    /// One line: "Read src/app.ts (lines 1-120)", "$ npm test".
+    pub summary: String,
+    pub status: ToolStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Output for display (already capped).
+    #[serde(default)]
+    pub output: String,
+}
+
+/// A file the user attached. `text` goes to the model; the UI shows only the name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Stats {
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub tokens_per_second: f64,
+    #[serde(default)]
+    pub ms: u64,
+    /// Prompt tokens the server reused from its cache (llama-server `timings.cache_n`).
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// Time the server spent reading the uncached part of the prompt.
+    #[serde(default)]
+    pub prompt_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub role: Role,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
+    /// data: URLs (PNG/JPEG).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Stats>,
+    /// Set when the answer was cut short (stopped, error, length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub created: i64,
+}
+
+impl Message {
+    pub fn new(role: Role) -> Self {
+        Message {
+            id: crate::new_id(),
+            role,
+            content: String::new(),
+            reasoning: String::new(),
+            images: vec![],
+            attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool: None,
+            stats: None,
+            note: None,
+            created: crate::now_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Summary {
+    /// Messages before this index are replaced by `text` when talking to the model.
+    pub upto: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chat {
+    pub id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub title: String,
+    pub mode: Mode,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub summary: Option<Summary>,
+    /// The project overview (file tree + AGENTS.md excerpt) this chat's system prompt was built
+    /// with. Kept so the prompt prefix stays byte-identical between turns and the model server can
+    /// reuse its cache; refreshed when the chat is compacted (the prefix changes then anyway).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    /// The chat draws pictures (the image model) instead of answering with the chat model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_mode: bool,
+    /// Picture size in image mode ("" = square 1024).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_size: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMeta {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub title: String,
+    pub mode: Mode,
+    pub updated: i64,
+}
+
+impl From<&Chat> for ChatMeta {
+    fn from(c: &Chat) -> Self {
+        ChatMeta {
+            id: c.id.clone(),
+            project_id: c.project_id.clone(),
+            title: c.title.clone(),
+            mode: c.mode.clone(),
+            updated: c.updated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// Canonical absolute path, chosen by the user in a native folder dialog. Never set from the webview.
+    pub path: String,
+    pub added: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// OpenAI-compatible base URL, ending in /v1.
+    pub base_url: String,
+    /// Model id; empty = first model the server lists.
+    pub model: String,
+    /// Never sent to the UI (see `SettingsView`).
+    pub api_key: String,
+    /// 0 = ask the server (`context_length`), else this many tokens.
+    pub context_override: u32,
+    /// 0 = let the app choose (a quarter of the context, max 8192).
+    pub max_output_tokens: u32,
+    /// None = model's default.
+    pub temperature: Option<f32>,
+    /// Tool steps per answer before BHAI pauses (default 200).
+    pub max_steps: u32,
+    /// The old default of 40 steps was raised to 200 once (2026-12-09).
+    #[serde(default)]
+    pub steps_v2: bool,
+    pub command_timeout_secs: u32,
+    /// "system" | "light" | "dark".
+    pub theme: String,
+    /// Default mode for new chats in a project.
+    pub default_mode: Mode,
+    /// Summarise older messages on its own when the chat nears the context limit.
+    #[serde(default = "yes")]
+    pub auto_compact: bool,
+    /// "builtin" = BHAI runs the model itself; "external" = use `base_url` (LM Studio, Ollama, …).
+    #[serde(default = "builtin")]
+    pub engine: String,
+    /// The built-in engine's model file (part 1 of a split model). Empty = the first model found.
+    #[serde(default)]
+    pub local_model: String,
+    /// Built-in engine context; 0 = sized from free memory.
+    #[serde(default)]
+    pub engine_ctx: u32,
+    /// Unload the built-in model after this many idle minutes.
+    #[serde(default = "five")]
+    pub idle_unload_mins: u32,
+    /// Speculative decoding with the model's MTP head: "auto" (what auto-tune measured), "on", "off".
+    #[serde(default = "auto")]
+    pub engine_mtp: String,
+    /// The browser the AI uses: "builtin" (BHAI's own panel) or "chrome" (the user's Chrome, via the BHAI extension).
+    #[serde(default = "builtin")]
+    pub ai_browser: String,
+}
+
+fn auto() -> String {
+    "auto".into()
+}
+
+fn builtin() -> String {
+    "builtin".into()
+}
+
+fn five() -> u32 {
+    5
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model: String::new(),
+            api_key: String::new(),
+            context_override: 0,
+            max_output_tokens: 0,
+            temperature: None,
+            max_steps: 200,
+            steps_v2: true,
+            command_timeout_secs: 120,
+            theme: "system".into(),
+            default_mode: Mode::Work,
+            auto_compact: true,
+            engine: builtin(),
+            local_model: String::new(),
+            engine_ctx: 0,
+            idle_unload_mins: 5,
+            engine_mtp: auto(),
+            ai_browser: builtin(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Settings as the webview sees them: the API key is reduced to "is one stored".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsView {
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub context_override: u32,
+    pub max_output_tokens: u32,
+    pub temperature: Option<f32>,
+    pub max_steps: u32,
+    pub command_timeout_secs: u32,
+    pub theme: String,
+    pub default_mode: Mode,
+    pub auto_compact: bool,
+    pub engine: String,
+    pub local_model: String,
+    pub engine_ctx: u32,
+    pub idle_unload_mins: u32,
+    pub engine_mtp: String,
+    pub ai_browser: String,
+}
+
+/// What the UI sends back. `api_key`: None = keep the stored one; Some("") = delete it; Some(k) = replace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsUpdate {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    pub context_override: u32,
+    pub max_output_tokens: u32,
+    pub temperature: Option<f32>,
+    pub max_steps: u32,
+    pub command_timeout_secs: u32,
+    pub theme: String,
+    pub default_mode: Mode,
+    #[serde(default = "yes")]
+    pub auto_compact: bool,
+    #[serde(default = "builtin")]
+    pub engine: String,
+    #[serde(default)]
+    pub local_model: String,
+    #[serde(default)]
+    pub engine_ctx: u32,
+    #[serde(default = "five")]
+    pub idle_unload_mins: u32,
+    #[serde(default = "auto")]
+    pub engine_mtp: String,
+    /// The browser the AI uses: "builtin" (BHAI's own panel) or "chrome" (the user's Chrome, via the BHAI extension).
+    #[serde(default = "builtin")]
+    pub ai_browser: String,
+}
+
+/// scheme://host:port, lowercased ("http://127.0.0.1:8000/v1" → "http://127.0.0.1:8000").
+/// Parsed with the same URL parser the HTTP client uses, so the two can never disagree about the host.
+/// An unparsable URL gets a unique value, so it never "matches" the stored origin.
+pub fn origin(url: &str) -> String {
+    match reqwest::Url::parse(url.trim()) {
+        Ok(u) => format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or(""), u.port_or_known_default().unwrap_or(0)),
+        Err(_) => format!("invalid:{}", crate::new_id()),
+    }
+}
+
+impl Settings {
+    pub fn view(&self) -> SettingsView {
+        SettingsView {
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            has_api_key: !self.api_key.is_empty(),
+            context_override: self.context_override,
+            max_output_tokens: self.max_output_tokens,
+            temperature: self.temperature,
+            max_steps: self.max_steps,
+            command_timeout_secs: self.command_timeout_secs,
+            theme: self.theme.clone(),
+            default_mode: self.default_mode.clone(),
+            auto_compact: self.auto_compact,
+            engine: self.engine.clone(),
+            local_model: self.local_model.clone(),
+            engine_ctx: self.engine_ctx,
+            idle_unload_mins: self.idle_unload_mins,
+            engine_mtp: self.engine_mtp.clone(),
+            ai_browser: self.ai_browser.clone(),
+        }
+    }
+
+    pub fn apply(&mut self, u: SettingsUpdate) -> crate::Result<()> {
+        let url = u.base_url.trim().trim_end_matches('/').to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() > 500 {
+            return Err(crate::Error::msg("Server address must start with http:// or https://"));
+        }
+        if !matches!(u.engine_mtp.as_str(), "auto" | "on" | "off") {
+            return Err(crate::Error::msg("Unknown speed-up setting"));
+        }
+        if !matches!(u.engine.as_str(), "builtin" | "external") {
+            return Err(crate::Error::msg("Unknown engine"));
+        }
+        let local_model = u.local_model.trim().to_string();
+        if !local_model.is_empty() {
+            crate::engine::describe_model(std::path::Path::new(&local_model)).map_err(|e| crate::Error::msg(format!("Model file: {e}")))?;
+        }
+        if !matches!(u.theme.as_str(), "system" | "light" | "dark") {
+            return Err(crate::Error::msg("Unknown theme"));
+        }
+        if let Some(t) = u.temperature {
+            if !(0.0..=2.0).contains(&t) {
+                return Err(crate::Error::msg("Temperature must be between 0 and 2"));
+            }
+        }
+        // A stored key belongs to its server: if the address moves to another origin and no new key is
+        // typed, forget the old key rather than send it to the new place.
+        let moved = origin(&url) != origin(&self.base_url);
+        self.base_url = url;
+        self.model = u.model.trim().chars().take(300).collect();
+        match u.api_key {
+            Some(k) => self.api_key = k.trim().to_string(),
+            None if moved => self.api_key.clear(),
+            None => {}
+        }
+        self.context_override = u.context_override.min(2_000_000);
+        self.max_output_tokens = u.max_output_tokens.min(200_000);
+        self.temperature = u.temperature;
+        self.max_steps = u.max_steps.clamp(1, 1000);
+        self.steps_v2 = true;
+        self.command_timeout_secs = u.command_timeout_secs.clamp(5, 3600);
+        self.theme = u.theme;
+        self.default_mode = u.default_mode;
+        self.auto_compact = u.auto_compact;
+        self.engine = u.engine;
+        self.local_model = local_model;
+        self.engine_ctx = if u.engine_ctx == 0 { 0 } else { u.engine_ctx.clamp(2048, 1_048_576) };
+        self.idle_unload_mins = u.idle_unload_mins.clamp(1, 240);
+        self.engine_mtp = u.engine_mtp;
+        self.ai_browser = if u.ai_browser == "chrome" { "chrome".into() } else { "builtin".into() };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upd(url: &str, key: Option<&str>) -> SettingsUpdate {
+        let s = Settings::default();
+        SettingsUpdate {
+            base_url: url.into(),
+            model: String::new(),
+            api_key: key.map(str::to_string),
+            context_override: 0,
+            max_output_tokens: 0,
+            temperature: None,
+            max_steps: s.max_steps,
+            command_timeout_secs: s.command_timeout_secs,
+            theme: "system".into(),
+            default_mode: Mode::Work,
+            auto_compact: true,
+            engine: "builtin".into(),
+            local_model: String::new(),
+            engine_ctx: 0,
+            idle_unload_mins: 5,
+            engine_mtp: "auto".into(),
+            ai_browser: "builtin".into(),
+        }
+    }
+
+    #[test]
+    fn key_stays_with_its_server() {
+        let mut s = Settings::default();
+        s.apply(upd("https://api.example.com/v1", Some("sk-1"))).unwrap();
+        s.apply(upd("https://api.example.com/v1/", None)).unwrap();
+        assert_eq!(s.api_key, "sk-1", "same origin keeps the key");
+        s.apply(upd("https://evil.example.net/v1", None)).unwrap();
+        assert_eq!(s.api_key, "", "a new origin must drop the stored key");
+        s.apply(upd("https://evil.example.net/v1", Some("sk-2"))).unwrap();
+        assert_eq!(s.api_key, "sk-2");
+        assert_eq!(origin("HTTP://Host:8000/v1"), origin("http://host:8000"));
+        assert_ne!(origin("http://host:8000/v1"), origin("http://host:8001/v1"));
+        // Codex re-review: a backslash/userinfo trick must not keep the key for another host.
+        assert_ne!(origin("http://evil.example/v1"), origin("http://good.example\\@evil.example/v1"));
+        let mut s = Settings::default();
+        s.apply(upd("http://evil.example/v1", Some("sk-1"))).unwrap();
+        s.apply(upd("http://good.example\\@evil.example/v1", None)).unwrap();
+        assert_eq!(s.api_key, "", "the key must not follow a URL whose real host differs");
+    }
+}
