@@ -5,8 +5,8 @@ every one of those powers is fenced in and asks you first by default.
 
 ## Reporting a vulnerability
 
-Please **do not** open a public issue for security problems. Email
-**benjamin dot biswas at gmail dot com** (or contact [BiswasHost](https://www.biswashost.com)) with
+Please **do not** open a public issue for security problems. Report them privately through
+GitHub's [private vulnerability reporting](https://github.com/wpexpertinbd/BHAI/security/advisories/new) (or contact [BiswasHost](https://www.biswashost.com)) with
 details and steps to reproduce. You'll get a response as soon as possible.
 
 ## How BHAI protects you
