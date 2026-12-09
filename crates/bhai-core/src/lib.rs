@@ -3,6 +3,8 @@
 //! directories: the shell injects the data directory.
 
 pub mod agent;
+pub mod agents;
+pub mod chat_agent;
 pub mod context;
 pub mod browser;
 pub mod hub;

@@ -30,8 +30,14 @@ export interface Message {
   created: number;
 }
 
+/** Claude Code / Codex as a chat's model (model "" = its default; effort null = the model's default). */
+export interface ChatAgent { id: string; model: string; effort: string | null; session?: string | null }
+
 export interface Chat {
+  agent?: ChatAgent | null;
   side_of?: string;
+  pinned?: boolean;
+  archived?: boolean;
   image_mode?: boolean;
   image_size?: string;
   id: string;
@@ -45,7 +51,7 @@ export interface Chat {
   summary: { upto: number; text: string } | null;
 }
 
-export interface ChatMeta { id: string; project_id: string | null; title: string; mode: Mode; updated: number; side_of?: string }
+export interface ChatMeta { id: string; project_id: string | null; title: string; mode: Mode; updated: number; side_of?: string; pinned?: boolean; archived?: boolean }
 export interface Project { id: string; name: string; path: string; added: number }
 
 export interface SettingsView {
@@ -120,7 +126,7 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger";
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit";
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
@@ -180,3 +186,34 @@ export interface SkillItem { scope: MemScope; name: string; description: string;
 
 export interface ServerItem { name: string; host: string; port: number; user: string; key: string | null; note: string }
 export interface SshKey { path: string; label: string; public: string | null; bhai: boolean }
+
+/** Claude Code / Codex on this computer (Settings › Other AIs; the model picker lists the signed-in ones). */
+export interface AgentModel { id: string; efforts: string[]; default_effort: string }
+export interface AgentStatus {
+  id: string;
+  name: string;
+  installed: boolean;
+  path: string | null;
+  version: string;
+  signed_in: boolean;
+  method: string;
+  expires: number | null;
+  models: AgentModel[];
+  default_model: string;
+  default_effort: string;
+  install: string;
+  login: string;
+  error: string | null;
+}
+export interface AgentsView { agents: AgentStatus[]; hidden: string[] }
+export interface AgentTotals { runs: number; input_tokens: number; output_tokens: number; cached_tokens: number; cost_usd: number; ms: number }
+export interface AgentUsage {
+  id: string;
+  today: AgentTotals;
+  week: AgentTotals;
+  month: AgentTotals;
+  year: AgentTotals;
+  all: AgentTotals;
+  daily: [string, AgentTotals][];
+  limit: { at: number; info: Record<string, unknown> } | null;
+}

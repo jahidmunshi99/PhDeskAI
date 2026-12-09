@@ -137,6 +137,7 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .side-label .link-btn { text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 500; }
 .side-foot { border-top: 1px solid var(--line); padding: 8px; display: flex; align-items: center; gap: 8px; }
 .project-row, .chat-row { display: flex; align-items: center; border-radius: 8px; min-width: 0; }
+.chat-row { -webkit-user-select: none; user-select: none; }
 .project-row:hover, .chat-row:hover { background: var(--row-hover); }
 .project-name { flex: 1; min-width: 0; text-align: left; border: none; background: none; padding: 6px 8px; font-weight: 600; white-space: nowrap; overflow: hidden; min-height: 36px; display: flex; align-items: center; gap: 6px; }
 .project-chats { margin-left: 14px; border-left: 1px solid var(--line); padding-left: 4px; }
@@ -290,6 +291,13 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .welcome { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 30px 20px; text-align: center; gap: 6px; overflow-y: auto; }
 .welcome h1 { margin: 0; }
 .welcome-actions { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; justify-content: center; }
+.start-pick { width: 100%; max-width: 420px; margin-top: 18px; padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); text-align: left; display: flex; flex-direction: column; min-width: 0; }
+.start-pick-label { font-size: 12px; color: var(--fg-2); padding: 8px 10px 4px; }
+.start-row { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg); font: inherit; font-size: 14px; cursor: pointer; text-align: left; min-width: 0; }
+.start-row:hover, .start-row:focus-visible { background: color-mix(in srgb, var(--fg) 7%, transparent); outline: none; }
+.start-row svg { flex: none; color: var(--fg-2); }
+.start-name { flex: none; white-space: nowrap; }
+.start-hint { flex: 1; min-width: 0; font-size: 12px; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 18px; margin-top: 14px; padding: 8px 14px; max-width: 100%; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2, var(--bg)); color: var(--fg); font: inherit; font-size: 13px; cursor: pointer; }
 .usage-strip:hover { border-color: color-mix(in srgb, var(--fg) 25%, transparent); }
 .usage-strip-item { white-space: nowrap; }
@@ -392,6 +400,17 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .pop-item { display: flex; align-items: center; gap: 10px; text-align: left; width: 100%; min-height: 36px; padding: 7px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg); font: inherit; cursor: pointer; }
 .pop-item:hover:not(:disabled), .pop-item:focus-visible { background: var(--bg-3); outline: none; }
 .pop-item:disabled { opacity: .5; cursor: default; }
+.pop-item.danger { color: var(--bad); }
+.pop-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+/* The chat ⋯ / right-click menu floats at the click, above everything (kept inside the window by Sidebar.tsx). */
+.pop-menu.chat-menu { position: fixed; bottom: auto; z-index: 90; min-width: 210px; }
+.chat-pin { color: var(--fg-2); flex-shrink: 0; }
+.move-list { display: flex; flex-direction: column; gap: 4px; max-height: min(50vh, 360px); overflow-y: auto; margin: 10px 0; }
+.move-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; text-align: left; min-height: 40px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--fg); font: inherit; cursor: pointer; min-width: 0; }
+.move-item:hover { background: var(--bg-3); }
+.move-item.on { border-color: var(--accent); background: var(--bg-3); }
+.move-name { font-weight: 500; }
+.move-path { overflow-wrap: anywhere; min-width: 0; flex-basis: 100%; }
 .pop-icon { display: inline-flex; color: var(--fg-2); }
 .pop-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .pop-label { font-size: 14px; }
@@ -568,6 +587,9 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .term-view { position: absolute; inset: 6px 0 0 8px; }
 .term-view .xterm { height: 100%; }
 .term-view .xterm-viewport { scrollbar-width: thin; }
+/* xterm paints its viewport #000: the sliver under the last whole row showed as a black strip. */
+.term-view .xterm, .term-view .xterm-viewport { background-color: var(--bg) !important; }
+.term-view .xterm { --vscode-scrollbar-shadow: transparent; }
 .side-thread { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .side-thread .bubble { max-width: 92%; }
 .side-composer { padding: 8px 10px 10px; }
@@ -676,3 +698,19 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .srv-test.bad { color: #d4553b; }
 .srv-h { margin: 16px 0 6px; }
 .error { color: #d4553b; }
+
+/* Settings › Other AIs */
+.agents-section { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.agent-row { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.agent-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.agent-state { overflow-wrap: anywhere; }
+.agent-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-install { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; max-width: 100%; }
+.agent-install code { overflow-wrap: anywhere; }
+.dot.warn { background: var(--warn); }
+
+/* Usage › tabs (This Mac + each paid AI) */
+.usage-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 12px; overflow-x: auto; }
+.usage-tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 12px; color: var(--fg-2); font: inherit; cursor: pointer; white-space: nowrap; min-height: 36px; }
+.usage-tabs button.on { color: var(--fg); border-bottom-color: var(--fg); font-weight: 600; }
+.usage-limit { margin: 8px 0 0; }

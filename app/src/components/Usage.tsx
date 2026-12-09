@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { BarChart3 } from "lucide-react";
 import { api } from "../lib/api";
-import type { UsageSummary, UsageTotals } from "../lib/types";
+import type { AgentTotals, AgentUsage, UsageSummary, UsageTotals } from "../lib/types";
 import { Modal } from "./Dialogs";
 
 type Range = "today" | "week" | "month" | "year" | "all";
@@ -95,13 +95,85 @@ function keyLabel(k: string) {
   return k;
 }
 
+const AGENT_NAME: Record<string, string> = { claude: "Claude Code", codex: "Codex", gemini: "Gemini" };
+
+/** As the bar chart counts: input (incl. cache) read, output written, runs as answers. */
+function asTotals(a: AgentTotals): UsageTotals {
+  return { answers: a.runs, messages: 0, prompt_tokens: a.input_tokens + a.cached_tokens, output_tokens: a.output_tokens, cached_tokens: a.cached_tokens, ms: a.ms, images: 0 };
+}
+
+/** The subscription-limit state as the AI reported it (Claude: status, rateLimitType, resetsAt in seconds). */
+function limitLine(l: AgentUsage["limit"]): string | null {
+  if (!l) return null;
+  const i = l.info as { status?: string; rateLimitType?: string; resetsAt?: number };
+  const kind = i.rateLimitType ? i.rateLimitType.replace(/_/g, "-").replace("seven-day", "7-day").replace("five-hour", "5-hour") : "usage";
+  const status = i.status === "allowed" ? "OK" : i.status === "allowed_warning" ? "close to the limit" : i.status === "rejected" ? "limit reached" : (i.status ?? "unknown");
+  const reset = i.resetsAt ? ` · resets ${new Date(i.resetsAt * 1000).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "";
+  return `${kind[0].toUpperCase()}${kind.slice(1)} limit: ${status}${reset} (reported ${new Date(l.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })})`;
+}
+
+function AgentTab({ u }: { u: AgentUsage }) {
+  const [range, setRange] = useState<Range>("week");
+  const t = u[range];
+  // Same chart rule as "This Mac": Today/7 days show the last 7 days; Month only this month's days.
+  const thisMonth = u.daily.length ? u.daily[u.daily.length - 1][0].slice(0, 7) : "";
+  const days = range === "today" || range === "week" ? u.daily.slice(-7) : range === "month" ? u.daily.filter(([k]) => k.startsWith(thisMonth)) : u.daily;
+  const rows: [string, UsageTotals][] = days.map(([k, v]) => [k, asTotals(v)]);
+  const limit = limitLine(u.limit);
+  const name = AGENT_NAME[u.id] ?? u.id;
+  return (
+    <>
+      <div className="seg usage-ranges" role="tablist">
+        {RANGES.map((r) => (
+          <button key={r.id} role="tab" aria-selected={range === r.id} className={range === r.id ? "on" : ""} onClick={() => setRange(r.id)}>
+            {r.label}
+          </button>
+        ))}
+      </div>
+      <div className="usage-tiles">
+        <div className="usage-tile">
+          <span className="muted small">Tokens</span>
+          <strong>{compact(t.input_tokens + t.cached_tokens + t.output_tokens)}</strong>
+          <span className="muted small">
+            {compact(t.output_tokens)} written · {compact(t.input_tokens + t.cached_tokens)} read
+          </span>
+        </div>
+        <div className="usage-tile">
+          <span className="muted small">Answers</span>
+          <strong>{t.runs.toLocaleString()}</strong>
+          <span className="muted small">{duration(t.ms)} working</span>
+        </div>
+        <div className="usage-tile">
+          <span className="muted small">From cache</span>
+          <strong>{t.input_tokens + t.cached_tokens > 0 ? `${Math.round((t.cached_tokens / (t.input_tokens + t.cached_tokens)) * 100)}%` : "—"}</strong>
+          <span className="muted small">of tokens read</span>
+        </div>
+        <div className="usage-tile">
+          <span className="muted small">At API prices</span>
+          <strong>{t.cost_usd > 0 ? `$${t.cost_usd.toFixed(2)}` : "—"}</strong>
+          <span className="muted small">{u.id === "claude" ? "your subscription covers it" : `not reported by ${name}`}</span>
+        </div>
+      </div>
+      {limit && <p className="small usage-limit">{limit}</p>}
+      {(range === "today" || range === "week" || range === "month") && rows.length > 0 && <Bars rows={rows} label={keyLabel} />}
+      <p className="muted small">
+        What {name} reported for the chats that use it as their model in BHAI (not its use outside BHAI{` or through /${u.id}`}).
+      </p>
+    </>
+  );
+}
+
 export function UsageDialog({ onClose }: { onClose: () => void }) {
   const [s, setS] = useState<UsageSummary | null>(null);
   const [range, setRange] = useState<Range>("week");
   const [err, setErr] = useState<string | null>(null);
+  const [agents, setAgents] = useState<AgentUsage[]>([]);
+  const [tab, setTab] = useState("local");
   useEffect(() => {
     api.usageSummary().then(setS).catch((e) => setErr(String(e)));
+    api.agentsUsage().then(setAgents).catch(() => {});
   }, []);
+  const agentTab = agents.find((a) => a.id === tab);
   const t = s?.[range];
   const rows: [string, UsageTotals][] = !s
     ? []
@@ -118,7 +190,17 @@ export function UsageDialog({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Usage" onClose={onClose} wide>
       {err && <p className="warn">{err}</p>}
-      {s && t && (
+      {agents.length > 0 && (
+        <div className="usage-tabs" role="tablist">
+          {[{ id: "local", label: "This Mac" }, ...agents.map((a) => ({ id: a.id, label: AGENT_NAME[a.id] ?? a.id }))].map((x) => (
+            <button key={x.id} role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
+              {x.label}
+            </button>
+          ))}
+        </div>
+      )}
+      {agentTab && <AgentTab u={agentTab} />}
+      {!agentTab && s && t && (
         <>
           <div className="seg usage-ranges" role="tablist">
             {RANGES.map((r) => (

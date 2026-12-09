@@ -1,3 +1,4 @@
+import { AgentsSection } from "./AgentsSection";
 import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Cpu, Download, FilePlus2, Gauge, Server, X } from "lucide-react";
 import { UpdatesSection } from "./Updates";
@@ -22,7 +23,7 @@ export function engineText(st: EngineStatus | null) {
   }
 }
 import { api, errText } from "../lib/api";
-import type { EngineStatus, LocalModel, ModelInfo, SettingsUpdate, SettingsView, Tune } from "../lib/types";
+import type { ChatMeta, EngineStatus, LocalModel, ModelInfo, Project, SettingsUpdate, SettingsView, Tune } from "../lib/types";
 
 // window.confirm in a Tauri webview returns TRUE without showing anything — never use it.
 
@@ -106,7 +107,44 @@ export function Rename({ initial, onSave, onClose }: { initial: string; onSave: 
   );
 }
 
-export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, onModels }: { initial: SettingsView; dataDir: string; version: string; onSaved: (s: SettingsView) => void; onClose: () => void; onModels: () => void }) {
+/** ⋯ menu › Move to project: pick the folder the chat works in (or none: a plain chat). */
+export function MoveChat({ chat, projects, onMove, onClose }: { chat: ChatMeta; projects: Project[]; onMove: (projectId: string | null) => void; onClose: () => void }) {
+  const [pick, setPick] = useState<string | null>(chat.project_id);
+  const changed = pick !== chat.project_id;
+  return (
+    <Modal title="Move to project" onClose={onClose}>
+      <p className="muted small">
+        “{chat.title}” will work in the folder you pick. Claude Code, Codex or Gemini start a new session there; without a project it becomes a plain chat (no files, no tools).
+      </p>
+      <div className="move-list" role="radiogroup" aria-label="Project">
+        {[{ id: null as string | null, name: "No project (plain chat)", path: "" }, ...projects].map((p) => (
+          <button key={p.id ?? "none"} type="button" role="radio" aria-checked={pick === p.id} className={`move-item ${pick === p.id ? "on" : ""}`} onClick={() => setPick(p.id)}>
+            <span className="move-name">{p.name}</span>
+            {p.path && <span className="muted small move-path">{p.path}</span>}
+            {chat.project_id === p.id && <span className="muted small">now</span>}
+          </button>
+        ))}
+      </div>
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>
+          Cancel
+        </button>
+        <button
+          className="btn primary"
+          disabled={!changed}
+          onClick={() => {
+            onMove(pick);
+            onClose();
+          }}
+        >
+          Move
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, onModels, onAgentSignIn }: { initial: SettingsView; dataDir: string; version: string; onSaved: (s: SettingsView) => void; onClose: () => void; onModels: () => void; onAgentSignIn: (id: string) => void }) {
   const [s, setS] = useState(initial);
   const [key, setKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
@@ -417,6 +455,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
             </button>
           ))}
         </div>
+        <h3>Other AIs (Claude Code, Codex, Gemini)</h3>
+        <AgentsSection onSignIn={onAgentSignIn} />
         <h3>AI browser</h3>
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
         <h3>Updates</h3>

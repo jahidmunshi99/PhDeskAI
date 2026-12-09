@@ -557,9 +557,17 @@ fn fork_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
     let mut c = src.clone();
     c.id = new_id();
     c.title = format!("{} (fork)", src.title.chars().take(80).collect::<String>());
+    // A fork starts as an ordinary chat: not pinned, not archived.
+    c.pinned = false;
+    c.archived = false;
     c.created = now_ms();
     c.updated = now_ms();
     c.side_of = None;
+    // The other AI's session belongs to the original chat: the fork starts its own (with the history as context).
+    if let Some(a) = c.agent.as_mut() {
+        a.session = None;
+        a.upto = None;
+    }
     state.store.save_chat(&c).map_err(e2s)?;
     Ok(c)
 }
@@ -813,6 +821,72 @@ async fn ssh_key_pick(app: tauri::AppHandle) -> CmdResult<Option<String>> {
     Ok(Some(fp.into_path().map_err(e2s)?.to_string_lossy().into_owned()))
 }
 
+/// Settings › Other AIs: install + sign-in state (free checks, no messages) and the user's switches.
+#[derive(serde::Serialize)]
+struct AgentsView {
+    agents: Vec<bhai_core::agents::AgentStatus>,
+    hidden: Vec<String>,
+}
+
+#[tauri::command]
+async fn agents_status() -> CmdResult<AgentsView> {
+    let agents = tauri::async_runtime::spawn_blocking(bhai_core::agents::statuses).await.map_err(e2s)?;
+    Ok(AgentsView { agents, hidden: bhai_core::agents::AgentPrefs::load(&data_root()).hidden })
+}
+
+/// The model menu: Claude Code / Codex (with model + thinking level) as this chat's model, or None = BHAI's own
+/// model. Between answers only. The same AI keeps its session (follow-ups continue); another AI starts fresh.
+#[tauri::command]
+fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<bhai_core::model::ChatAgent>) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
+    let mut c = state.store.load_chat(&id).map_err(e2s)?;
+    match agent {
+        None => c.agent = None,
+        Some(a) => {
+            let name = bhai_core::agents::name_of(&a.id).ok_or("Unknown AI.")?;
+            if c.project_id.is_none() {
+                return Err(format!("{name} works in a project folder: start a chat in a project (Code) to use it."));
+            }
+            bhai_core::agents::find(&a.id).ok_or_else(|| format!("{name} is not installed."))?;
+            let ok_text = |s: &str| s.len() <= 64 && s.chars().all(|ch| ch.is_ascii_alphanumeric() || "-._:/[]".contains(ch));
+            if !ok_text(&a.model) || a.effort.as_deref().is_some_and(|e| !ok_text(e) || e.is_empty()) {
+                return Err("That model name is not valid.".into());
+            }
+            // The session and what it has seen come only from the saved chat, never from the window.
+            let same = c.agent.as_ref().filter(|o| o.id == a.id);
+            let (session, upto) = (same.and_then(|o| o.session.clone()), same.and_then(|o| o.upto));
+            c.agent = Some(bhai_core::model::ChatAgent { id: a.id, model: a.model, effort: a.effort, session, upto });
+            c.image_mode = false;
+        }
+    }
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
+}
+
+/// Usage › the paid AIs' tabs.
+#[tauri::command]
+fn agents_usage(state: State<'_, AppState>) -> Vec<bhai_core::usage::AgentSummary> {
+    state.usage.agent_summaries(now_ms())
+}
+
+#[tauri::command]
+fn agent_set_shown(id: String, shown: bool) -> CmdResult<Vec<String>> {
+    bhai_core::agents::AgentPrefs::set_shown(&data_root(), &id, shown).map(|p| p.hidden).map_err(e2s)
+}
+
+/// "Sign in…": a new terminal (home folder) running that AI's own login command. The user signs in there;
+/// BHAI never sees a password.
+#[tauri::command]
+fn agent_sign_in(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, id: String) -> CmdResult<String> {
+    let a = bhai_core::agents::find(&id).ok_or("That AI is not installed.")?;
+    let q = format!("'{}'", a.path.to_string_lossy().replace('\'', "'\\''"));
+    let cmd = if id == "codex" { format!("{q} login") } else { q };
+    let home = dirs::home_dir().ok_or("No home folder.")?;
+    let tid = terms.open(&app, &home, 80, 24)?;
+    terms.write(&tid, &format!("{cmd}\r"))?;
+    Ok(tid)
+}
+
 /// "Test connection": logs in and runs a harmless echo (the user's own click: no approval card).
 #[tauri::command]
 async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<String> {
@@ -911,9 +985,85 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
         image_size: String::new(),
         title: if side_of.is_some() { "Side chat".into() } else { "New chat".into() },
         side_of,
+        agent: None,
+        pinned: false,
+        archived: false,
     };
     state.store.save_chat(&c).map_err(e2s)?;
     Ok(c)
+}
+
+/// ⋯ menu: Pin / Unpin, Archive / Unarchive (a None leaves that flag as it is).
+#[tauri::command]
+fn set_chat_flags(state: State<'_, AppState>, id: String, pinned: Option<bool>, archived: Option<bool>) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
+    let mut c = state.store.load_chat(&id).map_err(e2s)?;
+    if let Some(p) = pinned {
+        c.pinned = p;
+    }
+    if let Some(a) = archived {
+        c.archived = a;
+        // An archived chat leaves the list's top, too.
+        if a {
+            c.pinned = false;
+        }
+    }
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
+}
+
+/// ⋯ menu › Move to project. The chat then works in the new folder: its frozen overview and any other AI's session
+/// (tied to the old folder) are dropped. Without a project it becomes a plain chat (no folder, no tools, no other AI).
+#[tauri::command]
+fn move_chat(state: State<'_, AppState>, id: String, project_id: Option<String>) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
+    let mut c = state.store.load_chat(&id).map_err(e2s)?;
+    if c.side_of.is_some() {
+        return Err("A side chat stays with its chat: open it in the main view first.".into());
+    }
+    if let Some(pid) = &project_id {
+        if !state.projects.lock().unwrap().iter().any(|p| &p.id == pid) {
+            return Err("That project is gone.".into());
+        }
+    }
+    if c.project_id == project_id {
+        return Ok(c);
+    }
+    c.project_id = project_id;
+    c.overview = None;
+    if c.project_id.is_none() {
+        c.mode = Mode::Chat;
+        c.agent = None;
+    } else if let Some(a) = c.agent.as_mut() {
+        a.session = None;
+        a.upto = None;
+    }
+    state.engine.forget_chat(&id);
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
+}
+
+/// ⋯ menu › Export: the chat as a Markdown file where the user chooses. false = cancelled.
+#[tauri::command]
+async fn export_chat(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<bool> {
+    use tauri_plugin_dialog::DialogExt;
+    let c = state.store.load_chat(&id).map_err(e2s)?;
+    let md = bhai_core::model::chat_markdown(&c);
+    let safe: String = c.title.chars().map(|ch| if ch.is_alphanumeric() || ch == ' ' || ch == '-' || ch == '_' { ch } else { '-' }).take(60).collect();
+    let name = format!("{}.md", if safe.trim().is_empty() { "chat" } else { safe.trim() });
+    let mut dlg = app.dialog().file().set_title("Export chat").set_file_name(&name).add_filter("Markdown", &["md"]);
+    if let Some(dir) = dirs_documents() {
+        dlg = dlg.set_directory(dir);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dlg.blocking_save_file()).await.map_err(e2s)?;
+    let Some(fp) = picked else { return Ok(false) };
+    let path = fp.into_path().map_err(e2s)?;
+    std::fs::write(&path, md.as_bytes()).map_err(|e| format!("Could not save: {e}"))?;
+    Ok(true)
+}
+
+fn dirs_documents() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents")).filter(|p| p.is_dir())
 }
 
 #[tauri::command]
@@ -1214,8 +1364,15 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
             g = heavy.clone().read_owned() => Some(g),
             _ = rc.cancel.cancelled() => None,
         };
+        // "/codex …": the other AI runs without the chat model (nothing is loaded for it).
+        let slash_agent = !image_only && chat.messages.last().is_some_and(|m| m.role == Role::User && bhai_core::agents::slash(&m.content).is_some());
         let mut done = if image_only || shared.is_none() {
             chat
+        } else if slash_agent {
+            agent::run_slash_agent(host, chat, project, rc).await
+        } else if chat.agent.is_some() && !chat.image_mode {
+            // Claude Code / Codex is this chat's model: nothing local is loaded.
+            bhai_core::chat_agent::run(host, chat, project, rc, usage.clone()).await
         } else {
         if settings.engine == "builtin" && !matches!(engine.status(), EngineStatus::Ready { .. }) {
             host.emit(Event::Notice { text: "Loading the model…".into() });
@@ -1386,6 +1543,21 @@ async fn send_message(
             return Err("No image model is installed yet.".into());
         }
         bhai_core::image::check(d).map_err(e2s)?;
+    }
+    // "/claude <task>", "/codex <task>": that AI works in the project folder (checked before saving too).
+    if direct.is_none() {
+        if let Some((id, task)) = bhai_core::agents::slash(&msg.content) {
+            let name = bhai_core::agents::name_of(id).unwrap_or(id);
+            if project.is_none() {
+                return Err(format!("{name} works in a project folder: open this chat in a project first (Code, or Projects › +)."));
+            }
+            if task.is_empty() {
+                return Err(format!("Say what {name} should do, e.g. /{id} review the changes in src for bugs"));
+            }
+            if bhai_core::agents::find(id).is_none() {
+                return Err(format!("{name} is not installed on this computer (or not on your Terminal PATH)."));
+            }
+        }
     }
     if chat.messages.is_empty() || chat.title == "New chat" {
         chat.title = title_from(&msg.content);
@@ -1862,6 +2034,11 @@ pub fn run() {
             ssh_key_delete,
             ssh_key_pick,
             server_test,
+            agents_status,
+            agent_set_shown,
+            set_chat_agent,
+            agents_usage,
+            agent_sign_in,
             memory_list,
             memory_save,
             memory_delete,
@@ -1912,6 +2089,9 @@ pub fn run() {
             set_chat_options,
             set_chat_effort,
             rename_chat,
+            set_chat_flags,
+            move_chat,
+            export_chat,
             delete_chat,
             send_message,
             regenerate,
@@ -1958,6 +2138,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 app.state::<AppState>().tasks.stop_all();
                 app.state::<terminal::Terminals>().close_all();
+                // Claude Code / Codex runs end with BHAI: an "allow edits" run must not keep changing files.
+                bhai_core::agents::kill_all();
                 let engine = app.state::<AppState>().engine.clone();
                 // Bounded: quitting never hangs on the engine. If this times out the guard still stops the
                 // server when BHAI's process ends (its pipe closes).

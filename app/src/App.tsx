@@ -13,13 +13,13 @@ import { ProjectsPage, SearchDialog } from "./components/Library";
 import { MemoryDialog } from "./components/MemoryDialog";
 import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
-import type { AgentEvent, AppInfo, Chat, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
+import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
 import { ActivityGroup, ApprovalCard, AssistantMessage, MemoryNote, ToolCard, UserMessage } from "./components/Messages";
 import { Composer, type Outgoing } from "./components/Composer";
 import { ComposerBar, modeOf, type Permission } from "./components/ComposerBar";
-import { Confirm, Modal, Rename, SettingsDialog } from "./components/Dialogs";
+import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/Dialogs";
 
 const emptyLive = (): LiveRun => ({ streaming: null, toolName: null, approvals: [], usage: null, notices: [], error: null, running: true });
 
@@ -29,6 +29,7 @@ type Dialog =
   | { kind: "models" }
   | { kind: "confirm"; title: string; text: string; action: string; danger?: boolean; onYes: () => void }
   | { kind: "rename"; chat: ChatMeta }
+  | { kind: "move"; chat: ChatMeta }
   | { kind: "image"; url: string }
   | { kind: "search" }
   | { kind: "memory" }
@@ -41,6 +42,15 @@ export default function App() {
   useEffect(() => {
     api.imageModel().then(setImageModel).catch(() => {});
   }, []);
+  // Claude Code / Codex for the model menu: only the installed, signed-in ones the user did not hide.
+  const [agentList, setAgentList] = useState<AgentStatus[]>([]);
+  const refreshAgents = useCallback(() => {
+    api
+      .agentsStatus()
+      .then((v) => setAgentList(v.agents.filter((a) => a.installed && a.signed_in && !v.hidden.includes(a.id))))
+      .catch(() => setAgentList([]));
+  }, []);
+  useEffect(refreshAgents, [refreshAgents]);
   // Sidebar on wide windows: expanded unless the user collapsed it (remembered).
   const [sideCollapsed, setSideCollapsed] = useState(() => localStorage.getItem("bhai.sidebar") === "collapsed");
   // Panel widths (drag the edges), remembered on this computer.
@@ -80,6 +90,8 @@ export default function App() {
     if (p && p !== "menu") localStorage.setItem("bhai.panel", p);
     setPanelRaw(p);
   }, []);
+  // Bumped to remount the terminal panel so it shows a terminal BHAI just opened (e.g. "Sign in…").
+  const [termKey, setTermKey] = useState(0);
   const lastPanel = () => (localStorage.getItem("bhai.panel") as PanelKind | null) ?? "menu";
   const browserOpen = panel !== null;
   // The side chat shown in the panel (a chat of its own, kept beside the current one).
@@ -295,7 +307,8 @@ export default function App() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        void newChat(chat?.project_id ?? null);
+        // Like Claude's "+ New": the start screen asks what to start.
+        goHome();
       }
       // Esc stops the answer (unless a dialog is open; it closes that instead).
       if (e.key === "Escape" && stopRef.current && !document.querySelector(".modal-backdrop")) {
@@ -306,7 +319,7 @@ export default function App() {
     window.addEventListener("keydown", k);
     // "New Chat" in the menu-bar menu.
     const unB = listen("browser-reveal", () => setPanel("browser"));
-    const un = listen("tray-new-chat", () => void newChat(chat?.project_id ?? null));
+    const un = listen("tray-new-chat", () => void newChat(null));
     const unU = listen("open-updates", () => setDialog({ kind: "settings" }));
     return () => {
       void unU.then((f) => f());
@@ -315,6 +328,14 @@ export default function App() {
       void unB.then((f) => f());
     };
   }, [chat?.project_id, newChat]);
+
+  /** "+ New": no chat selected, so the start screen shows its chooser. Nothing is created until a pick. */
+  function goHome() {
+    currentId.current = null;
+    setChat(null);
+    setProjectsOpen(false);
+    setDrawer(false);
+  }
 
   async function addProject() {
     try {
@@ -373,6 +394,36 @@ export default function App() {
       setLive((all) => ({ ...all, [id]: { ...emptyLive(), running: false } }));
       showError(errText(e));
       return false;
+    }
+  }
+
+  /** ⋯ menu: Pin / Archive (the open chat keeps showing; the list moves it). */
+  function flagChat(c: ChatMeta, flags: { pinned?: boolean; archived?: boolean }) {
+    api
+      .setChatFlags(c.id, flags)
+      .then((n) => {
+        if (currentId.current === n.id) setChat((old) => (old ? { ...old, pinned: n.pinned, archived: n.archived } : old));
+        refreshChats();
+        if (flags.archived) setToast(`Archived “${n.title}”. Find it under Archived at the bottom of the list.`);
+      })
+      .catch((e) => showError(errText(e)));
+  }
+
+  /** ⋯ menu › Open as side chat: that chat in the side panel, beside the one open now (remembered for it). */
+  async function openAsSide(c: ChatMeta) {
+    if (c.id === chat?.id) {
+      showError("This chat is already open in the main view.");
+      return;
+    }
+    try {
+      const full = await api.getChat(c.id);
+      localStorage.setItem(`bhai.side.${chat?.id ?? NO_CHAT}`, full.id);
+      sideId.current = full.id;
+      setSide(full);
+      setDrawer(false);
+      setPanel("side");
+    } catch (e) {
+      showError(errText(e));
     }
   }
 
@@ -439,6 +490,16 @@ export default function App() {
   async function saveImage(url: string) {
     try {
       if (await api.saveImage(url)) setToast("Picture saved.");
+    } catch (e) {
+      showError(errText(e));
+    }
+  }
+
+  async function setAgent(a: ChatAgent | null) {
+    if (!chat) return;
+    try {
+      const c = await api.setChatAgent(chat.id, a);
+      setChat((old) => (old && old.id === c.id ? { ...old, agent: c.agent ?? null, image_mode: c.image_mode } : old));
     } catch (e) {
       showError(errText(e));
     }
@@ -600,7 +661,7 @@ export default function App() {
       onOpen={(id) => void openChat(id)}
       onNewChat={(pid) => void newChat(pid)}
       projectsOpen={projectsOpen}
-      onNew={() => void newChat(chat?.project_id ?? null)}
+      onNew={goHome}
       onSearch={() => {
         setDrawer(false);
         setDialog({ kind: "search" });
@@ -610,27 +671,45 @@ export default function App() {
         setProjectsOpen(true);
       }}
       onAddProject={() => void addProject()}
-      onDeleteChat={(c) =>
-        setDialog({
-          kind: "confirm",
-          title: "Delete this chat?",
-          text: `“${c.title}” will be deleted. This cannot be undone. Project files are not touched.`,
-          action: "Delete",
-          danger: true,
-          onYes: () =>
-            void api
-              .deleteChat(c.id)
-              .then(() => {
-                if (currentId.current === c.id) {
-                  currentId.current = null;
-                  setChat(null);
-                }
-                refreshChats();
-              })
-              .catch((e) => showError(errText(e))),
-        })
-      }
-      onRenameChat={(c) => setDialog({ kind: "rename", chat: c })}
+      chatActions={{
+        onPin: (c) => flagChat(c, { pinned: !c.pinned }),
+        onArchive: (c) => flagChat(c, { archived: !c.archived }),
+        onRename: (c) => setDialog({ kind: "rename", chat: c }),
+        onMove: (c) => setDialog({ kind: "move", chat: c }),
+        onFork: (c) =>
+          void api
+            .forkChat(c.id)
+            .then((f) => {
+              refreshChats();
+              void openChat(f.id);
+            })
+            .catch((e) => showError(errText(e))),
+        onSide: (c) => void openAsSide(c),
+        onExport: (c) =>
+          void api
+            .exportChat(c.id)
+            .then((ok) => ok && setToast("Chat exported."))
+            .catch((e) => showError(errText(e))),
+        onDelete: (c) =>
+          setDialog({
+            kind: "confirm",
+            title: "Delete this chat?",
+            text: `“${c.title}” will be deleted. This cannot be undone. Project files are not touched.`,
+            action: "Delete",
+            danger: true,
+            onYes: () =>
+              void api
+                .deleteChat(c.id)
+                .then(() => {
+                  if (currentId.current === c.id) {
+                    currentId.current = null;
+                    setChat(null);
+                  }
+                  refreshChats();
+                })
+                .catch((e) => showError(errText(e))),
+          }),
+      }}
       onSettings={() => setDialog({ kind: "settings" })}
       onUsage={() => setDialog({ kind: "usage" })}
       onServers={() => {
@@ -746,12 +825,29 @@ export default function App() {
           <div className="welcome">
             <p className="muted">Chat and code with your local model{activeModel ? ` · ${activeModel.id}` : ""}.</p>
             <UsageStrip onOpen={() => setDialog({ kind: "usage" })} />
-            <div className="welcome-actions">
-              <button className="btn lg" onClick={() => void addProject()}>
-                <FolderOpen size={18} /> Open a project folder
+            {/* "+ New": choose what to start, like Claude's new-session picker. */}
+            <div className="start-pick" role="list" aria-label="Start something new">
+              <div className="start-pick-label">Start</div>
+              <button className="start-row" role="listitem" onClick={() => void newChat(null)}>
+                <MessageSquare size={16} />
+                <span className="start-name">Chat</span>
+                <span className="start-hint">a plain conversation, no folder</span>
               </button>
-              <button className="btn lg" onClick={() => void newChat(null)}>
-                <MessageSquare size={18} /> Start a plain chat
+              {projects.length > 0 && <div className="start-pick-label">Code in a project</div>}
+              {[...projects]
+                .map((p) => ({ p, last: Math.max(0, ...chats.filter((c) => c.project_id === p.id).map((c) => c.updated)) }))
+                .sort((a, b) => b.last - a.last)
+                .slice(0, 8)
+                .map(({ p }) => (
+                  <button key={p.id} className="start-row" role="listitem" onClick={() => void newChat(p.id)} title={p.path}>
+                    <Folder size={16} />
+                    <span className="start-name">{p.name}</span>
+                    <span className="start-hint">{p.path}</span>
+                  </button>
+                ))}
+              <button className="start-row" role="listitem" onClick={() => void addProject()}>
+                <FolderOpen size={16} />
+                <span className="start-name">Open another folder…</span>
               </button>
             </div>
             {activeModel && (activeModel.context_length ?? 0) > 0 && (activeModel.context_length ?? 0) < 16384 && (
@@ -945,6 +1041,10 @@ export default function App() {
                 imageMode={!!chat.image_mode && !!imageModel}
                 imageSize={chat.image_size ?? ""}
                 onImage={(on, size) => void setImage(on, size)}
+                agents={agentList}
+                chatAgent={chat.agent ?? null}
+                inProject={!!project}
+                onAgent={(a) => void setAgent(a)}
               />
             </div>
           </>
@@ -965,7 +1065,7 @@ export default function App() {
       {panel === "menu" && <PanelLauncher changes={changes} onPick={(k) => setPanel(k)} onHide={() => setPanel(null)} />}
       {panel === "changes" && <ChangesPanel chat={chat} head={head("changes")} />}
       {panel === "files" && <FilesPanel project={project} head={head("files")} onError={showError} />}
-      {panel === "terminal" && <TerminalPanel projectId={project?.id ?? null} head={head("terminal")} onError={showError} />}
+      {panel === "terminal" && <TerminalPanel key={termKey} projectId={project?.id ?? null} head={head("terminal")} onError={showError} />}
       {panel === "tasks" && <TasksPanel head={head("tasks")} chatTitle={(id) => chats.find((c) => c.id === id)?.title ?? (chat?.id === id ? chat.title : "a chat")} onError={showError} />}
       {panel === "side" && (
         <SideChat
@@ -1014,8 +1114,22 @@ export default function App() {
             setSettings(s);
             refreshModels();
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => {
+            setDialog(null);
+            // Sign-in or "Show in model list" may have changed there.
+            refreshAgents();
+          }}
           onModels={() => setDialog({ kind: "models" })}
+          onAgentSignIn={(id) => {
+            api
+              .agentSignIn(id)
+              .then(() => {
+                setDialog(null);
+                setTermKey((k) => k + 1);
+                setPanel("terminal");
+              })
+              .catch((e) => showError(errText(e)));
+          }}
         />
       )}
       {dialog?.kind === "usage" && <UsageDialog onClose={() => setDialog(null)} />}
@@ -1031,6 +1145,25 @@ export default function App() {
         />
       )}
       {dialog?.kind === "confirm" && <Confirm {...dialog} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "move" && (
+        <MoveChat
+          chat={dialog.chat}
+          projects={projects}
+          onClose={() => setDialog(null)}
+          onMove={(pid) => {
+            const id = dialog.chat.id;
+            api
+              .moveChat(id, pid)
+              .then((c) => {
+                if (currentId.current === c.id) setChat(c);
+                refreshChats();
+                const name = pid ? projects.find((p) => p.id === pid)?.name : null;
+                setToast(name ? `Moved to ${name}.` : "Moved out of its project (now a plain chat).");
+              })
+              .catch((e) => showError(errText(e)));
+          }}
+        />
+      )}
       {dialog?.kind === "rename" && (
         <Rename
           initial={dialog.chat.title}

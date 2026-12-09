@@ -48,6 +48,55 @@ struct Data {
     /// "YYYY-MM-DD" (local) → totals.
     #[serde(default)]
     days: BTreeMap<String, Totals>,
+    /// Paid AIs used as a chat's model ("claude" | "codex") → local day → totals. Apart from the local model's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agents: BTreeMap<String, BTreeMap<String, AgentTotals>>,
+    /// The last subscription-limit state each AI reported (as it reported it), with when.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    limits: BTreeMap<String, serde_json::Value>,
+}
+
+/// One paid AI's use (Claude Code, Codex): what their CLIs report.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct AgentTotals {
+    #[serde(default)]
+    pub runs: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// What the run would cost at API prices, when the AI reports it (Claude does; a subscription pays it).
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub ms: u64,
+}
+
+impl AgentTotals {
+    fn add(&mut self, o: &AgentTotals) {
+        self.runs += o.runs;
+        self.input_tokens += o.input_tokens;
+        self.output_tokens += o.output_tokens;
+        self.cached_tokens += o.cached_tokens;
+        self.cost_usd += o.cost_usd;
+        self.ms += o.ms;
+    }
+}
+
+/// The Usage tab of one paid AI.
+#[derive(Debug, Serialize)]
+pub struct AgentSummary {
+    pub id: String,
+    pub today: AgentTotals,
+    pub week: AgentTotals,
+    pub month: AgentTotals,
+    pub year: AgentTotals,
+    pub all: AgentTotals,
+    /// The last 31 days, oldest first.
+    pub daily: Vec<(String, AgentTotals)>,
+    pub limit: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,6 +263,57 @@ impl Ledger {
 
     pub fn image(&self) {
         self.add(crate::now_ms(), Totals { images: 1, ..Default::default() });
+    }
+
+    /// One answer from a paid AI; `limit` = its latest subscription-limit report, if it sent one.
+    pub fn agent(&self, id: &str, t: AgentTotals, limit: Option<serde_json::Value>) {
+        if crate::agents::name_of(id).is_none() {
+            return;
+        }
+        {
+            let mut d = self.data.lock().unwrap();
+            d.agents.entry(id.to_string()).or_default().entry(day_key(crate::now_ms())).or_default().add(&t);
+            if let Some(l) = limit.filter(|l| !l.is_null()) {
+                d.limits.insert(id.to_string(), serde_json::json!({ "at": crate::now_ms(), "info": l }));
+            }
+        }
+        if let Err(e) = self.save() {
+            eprintln!("BHAI: could not save usage statistics: {e}");
+        }
+    }
+
+    /// The paid AIs used so far, each with its totals (the Usage dialog's extra tabs).
+    pub fn agent_summaries(&self, now: i64) -> Vec<AgentSummary> {
+        let d = self.data.lock().unwrap();
+        let today = day_key(now);
+        let week_from = day_key_back(now, 6);
+        let (month, year) = (today[..7].to_string(), today[..4].to_string());
+        d.agents
+            .iter()
+            .map(|(id, days)| {
+                let mut s = AgentSummary { id: id.clone(), today: Default::default(), week: Default::default(), month: Default::default(), year: Default::default(), all: Default::default(), daily: vec![], limit: d.limits.get(id).cloned() };
+                for (k, t) in days {
+                    s.all.add(t);
+                    if *k == today {
+                        s.today.add(t);
+                    }
+                    if *k >= week_from && *k <= today {
+                        s.week.add(t);
+                    }
+                    if k.starts_with(&month) {
+                        s.month.add(t);
+                    }
+                    if k.starts_with(&year) {
+                        s.year.add(t);
+                    }
+                }
+                for i in (0..31).rev() {
+                    let k = day_key_back(now, i);
+                    s.daily.push((k.clone(), days.get(&k).copied().unwrap_or_default()));
+                }
+                s
+            })
+            .collect()
     }
 
     pub fn summary(&self, now: i64) -> Summary {

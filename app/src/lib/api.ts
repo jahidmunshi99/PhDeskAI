@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, AgentUsage } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -59,6 +59,11 @@ export const api = {
   taskOutput: (id: string) => invoke<string>("task_output", { id }),
   taskStop: (id: string) => invoke<void>("task_stop", { id }),
   taskForget: (id: string) => invoke<void>("task_forget", { id }),
+  agentsStatus: () => invoke<AgentsView>("agents_status"),
+  agentSetShown: (id: string, shown: boolean) => invoke<string[]>("agent_set_shown", { id, shown }),
+  agentSignIn: (id: string) => invoke<string>("agent_sign_in", { id }),
+  setChatAgent: (id: string, agent: ChatAgent | null) => invoke<Chat>("set_chat_agent", { id, agent }),
+  agentsUsage: () => invoke<AgentUsage[]>("agents_usage"),
   termOpen: (projectId: string | null, cols: number, rows: number) => invoke<string>("term_open", { projectId, cols, rows }),
   termWrite: (id: string, data: string) => invoke<void>("term_write", { id, data }),
   termResize: (id: string, cols: number, rows: number) => invoke<void>("term_resize", { id, cols, rows }),
@@ -73,6 +78,9 @@ export const api = {
   setChatEffort: (id: string, effort: string | null) => invoke<string | null>("set_chat_effort", { id, effort }),
   setChatOptions: (id: string, mode: Mode, effort: string | null) => invoke<Chat>("set_chat_options", { id, mode, effort }),
   renameChat: (id: string, title: string) => invoke<Chat>("rename_chat", { id, title }),
+  setChatFlags: (id: string, flags: { pinned?: boolean; archived?: boolean }) => invoke<Chat>("set_chat_flags", { id, pinned: flags.pinned ?? null, archived: flags.archived ?? null }),
+  moveChat: (id: string, projectId: string | null) => invoke<Chat>("move_chat", { id, projectId }),
+  exportChat: (id: string) => invoke<boolean>("export_chat", { id }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   sendMessage: (
     chatId: string,

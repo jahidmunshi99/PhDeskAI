@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { BarChart3, Brain, ChevronDown, Server, ChevronRight, Code2, Folder, PanelLeftClose, Pencil, Plus, Search, Settings, SquarePen, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Archive, ArchiveRestore, BarChart3, Brain, ChevronDown, ChevronRight, Code2, Download, Folder, FolderInput, GitFork, MoreHorizontal, PanelLeftClose, PanelRight, Pencil, Pin, PinOff, Plus, Search, Server, Settings, SquarePen, Trash2 } from "lucide-react";
 import type { ChatMeta, Project } from "../lib/types";
 
 export function Wordmark() {
@@ -22,13 +22,13 @@ interface Props {
   projectsOpen: boolean;
   onOpen: (id: string) => void;
   onNewChat: (projectId: string | null) => void;
-  /** New chat in the current chat's project (or a plain one). */
+  /** "+ New": the start screen, which asks what to start (a chat, or a project). */
   onNew: () => void;
   onSearch: () => void;
   onProjects: () => void;
   onAddProject: () => void;
-  onDeleteChat: (c: ChatMeta) => void;
-  onRenameChat: (c: ChatMeta) => void;
+  /** The ⋯ menu of each chat. */
+  chatActions: ChatActions;
   onSettings: () => void;
   onUsage: () => void;
   onMemory: () => void;
@@ -61,27 +61,118 @@ export function dateGroup(ms: number, now = new Date()): { key: string; label: s
   return { key: `${d.getFullYear()}-${d.getMonth()}`, label: d.toLocaleDateString(undefined, { month: "long", year: "numeric" }) };
 }
 
-function ChatRow({ c, project, active, running, onOpen, onDelete, onRename }: { c: ChatMeta; project?: string; active: boolean; running: boolean; onOpen: () => void; onDelete: () => void; onRename: () => void }) {
+/** What the ⋯ menu can do with a chat (App does the work). */
+export interface ChatActions {
+  onPin: (c: ChatMeta) => void;
+  onRename: (c: ChatMeta) => void;
+  onFork: (c: ChatMeta) => void;
+  onSide: (c: ChatMeta) => void;
+  onMove: (c: ChatMeta) => void;
+  onExport: (c: ChatMeta) => void;
+  onArchive: (c: ChatMeta) => void;
+  onDelete: (c: ChatMeta) => void;
+}
+
+function ChatRow({ c, project, active, running, menuOpen, onOpen, onMenu }: { c: ChatMeta; project?: string; active: boolean; running: boolean; menuOpen: boolean; onOpen: () => void; onMenu: (x: number, y: number) => void }) {
   return (
-    <div className={`chat-row ${active ? "active" : ""}`}>
+    <div
+      className={`chat-row ${active ? "active" : ""}`}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onMenu(e.clientX, e.clientY);
+      }}
+    >
       <button className="chat-open" onClick={onOpen} title={project ? `${c.title} · ${project}` : c.title}>
         {running && <span className="dot live" aria-label="answering" />}
+        {c.pinned && <Pin size={12} className="chat-pin" aria-label="pinned" />}
         <span className="chat-title">{c.title}</span>
         <span className="muted small chat-ago">{ago(c.updated)}</span>
       </button>
-      <div className="row-actions">
-        <button className="icon-btn sm" aria-label="Rename chat" title="Rename" onClick={onRename}>
-          <Pencil size={14} />
-        </button>
-        <button className="icon-btn sm" aria-label="Delete chat" title="Delete" onClick={onDelete}>
-          <Trash2 size={14} />
+      <div className={`row-actions ${menuOpen ? "always" : ""}`}>
+        <button
+          className="icon-btn sm"
+          aria-label={`More for ${c.title}`}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          title="More"
+          onClick={(e) => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+            onMenu(r.right, r.bottom + 4);
+          }}
+        >
+          <MoreHorizontal size={15} />
         </button>
       </div>
     </div>
   );
 }
 
-const OPEN_BY_DEFAULT = new Set(["today", "yesterday"]);
+/** The ⋯ / right-click menu of one chat: floats above everything at the click, kept inside the window. */
+function ChatMenu({ c, x, y, actions, onClose }: { c: ChatMeta; x: number; y: number; actions: ChatActions; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: x, top: y });
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    // Opens to the left of a ⋯ button (its right edge), and upwards when there is no room below.
+    const left = Math.max(8, Math.min(x - w, window.innerWidth - w - 8));
+    const top = y + h > window.innerHeight - 8 ? Math.max(8, y - h - 8) : y;
+    setPos({ left: x - w < 8 ? Math.min(x, window.innerWidth - w - 8) : left, top });
+    el.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [x, y]);
+  useEffect(() => {
+    const away = (e: MouseEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) onClose();
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("mousedown", away);
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [onClose]);
+  const item = (key: string, icon: ReactNode, label: string, run: (c: ChatMeta) => void, danger = false) => (
+    <button
+      key={key}
+      role="menuitem"
+      className={`pop-item ${danger ? "danger" : ""}`}
+      onClick={() => {
+        onClose();
+        run(c);
+      }}
+    >
+      <span className="pop-icon">{icon}</span>
+      <span className="pop-text">
+        <span className="pop-label">{label}</span>
+      </span>
+    </button>
+  );
+  return (
+    <div ref={box} className="pop-menu chat-menu" role="menu" aria-label={`${c.title}: actions`} style={{ left: pos.left, top: pos.top }}>
+      {!c.archived && item("pin", c.pinned ? <PinOff size={15} /> : <Pin size={15} />, c.pinned ? "Unpin" : "Pin", actions.onPin)}
+      {item("rename", <Pencil size={15} />, "Rename", actions.onRename)}
+      {item("fork", <GitFork size={15} />, "Fork", actions.onFork)}
+      {item("side", <PanelRight size={15} />, "Open as side chat", actions.onSide)}
+      {item("move", <FolderInput size={15} />, "Move to project…", actions.onMove)}
+      {item("export", <Download size={15} />, "Export (Markdown)…", actions.onExport)}
+      {item("archive", c.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />, c.archived ? "Unarchive" : "Archive", actions.onArchive)}
+      <div className="pop-sep" role="separator" />
+      {item("delete", <Trash2 size={15} />, "Delete", actions.onDelete, true)}
+    </div>
+  );
+}
+
+const OPEN_BY_DEFAULT = new Set(["pinned", "today", "yesterday"]);
 
 export function Sidebar(p: Props) {
   // Which date groups are folded (remembered); Today and Yesterday start open, older ones folded.
@@ -99,13 +190,21 @@ export function Sidebar(p: Props) {
     localStorage.setItem("bhai.groups", JSON.stringify(next));
   };
   const projName = new Map(p.projects.map((x) => [x.id, x.name]));
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const sorted = [...p.chats].sort((a, b) => b.updated - a.updated);
   const groups: { key: string; label: string; chats: ChatMeta[] }[] = [];
-  for (const c of [...p.chats].sort((a, b) => b.updated - a.updated)) {
+  const pinned = sorted.filter((c) => c.pinned && !c.archived);
+  if (pinned.length) groups.push({ key: "pinned", label: "Pinned", chats: pinned });
+  for (const c of sorted.filter((c) => !c.pinned && !c.archived)) {
     const g = dateGroup(c.updated);
     const last = groups[groups.length - 1];
     if (last && last.key === g.key) last.chats.push(c);
     else groups.push({ ...g, chats: [c] });
   }
+  const archived = sorted.filter((c) => c.archived);
+  if (archived.length) groups.push({ key: "archived", label: "Archived", chats: archived });
+  const menuChat = menu ? p.chats.find((c) => c.id === menu.id) : undefined;
   return (
     <nav className="sidebar" aria-label="Projects and chats">
       <div className="side-head">
@@ -123,8 +222,8 @@ export function Sidebar(p: Props) {
           )}
         </div>
         <div className="side-nav">
-          <button className="side-nav-row" onClick={p.onNew} title="New chat (⌘N)">
-            <Plus size={16} /> New chat
+          <button className="side-nav-row" onClick={p.onNew} title="New: choose a chat or a project (⌘N)">
+            <Plus size={16} /> New
           </button>
           <button className="side-nav-row" onClick={p.onSearch} title="Search chats (⌘K)">
             <Search size={16} /> Search
@@ -151,14 +250,15 @@ export function Sidebar(p: Props) {
                   project={c.project_id ? projName.get(c.project_id) ?? "removed project" : undefined}
                   active={c.id === p.currentId}
                   running={p.running.has(c.id)}
+                  menuOpen={menu?.id === c.id}
                   onOpen={() => p.onOpen(c.id)}
-                  onDelete={() => p.onDeleteChat(c)}
-                  onRename={() => p.onRenameChat(c)}
+                  onMenu={(x, y) => setMenu({ id: c.id, x, y })}
                 />
               ))}
           </div>
         ))}
       </div>
+      {menu && menuChat && <ChatMenu c={menuChat} x={menu.x} y={menu.y} actions={p.chatActions} onClose={closeMenu} />}
       <div className="side-foot">
         <button className="btn ghost grow" onClick={p.onSettings}>
           <Settings size={15} /> Settings

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { PopMenu, type MenuItem } from "./PopMenu";
 import { api } from "../lib/api";
-import type { ImageModelInfo, LocalModel, ModelInfo } from "../lib/types";
+import type { AgentStatus, ChatAgent, ImageModelInfo, LocalModel, ModelInfo } from "../lib/types";
 
 export type Permission = "read" | "plan" | "ask" | "accept" | "auto" | "bypass";
 
@@ -33,6 +33,18 @@ interface Props {
   imageMode: boolean;
   imageSize: string;
   onImage: (on: boolean, size: string) => void;
+  /** Claude Code / Codex: installed, signed in and shown (Settings). */
+  agents: AgentStatus[];
+  /** The other AI answering this chat (null = BHAI's own model). */
+  chatAgent: ChatAgent | null;
+  /** They work in a folder: only chats in a project can use them. */
+  inProject: boolean;
+  onAgent: (a: ChatAgent | null) => void;
+}
+
+/** The model an agent uses when the chat names none: the user's own default in that AI, else its first. */
+function agentModel(a: AgentStatus | undefined, ca: ChatAgent): string {
+  return ca.model || a?.default_model || "";
 }
 
 const SIZES: { key: string; label: string; desc: string }[] = [
@@ -58,6 +70,8 @@ const EFFORT_DESC: Record<string, string> = {
   medium: "Balanced",
   high: "Thinks it through",
   xhigh: "Thinks longest; slowest",
+  max: "Most thinking; uses your limit fastest",
+  ultra: "Codex's deepest level; uses your limit fastest",
 };
 
 const PERMS: { key: Permission; label: string; desc: string }[] = [
@@ -83,19 +97,30 @@ export function ComposerBar(p: Props) {
   // No model chosen in Settings = the first model found (what the engine loads): show and tick that one.
   const activeLocal = p.localModel || local?.[0]?.path || "";
   const chatModel = p.builtin ? (activeLocal ? shortModel(local?.find((m) => m.path === activeLocal)?.name ?? activeLocal) : "No model") : shortModel(p.modelId || "Model");
-  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : chatModel;
+  const ca = p.chatAgent;
+  const agent = ca ? p.agents.find((a) => a.id === ca.id) : undefined;
+  const agentName = ca ? (agent?.name ?? ({ claude: "Claude Code", codex: "Codex", gemini: "Gemini" } as Record<string, string>)[ca.id] ?? ca.id) : "";
+  const agentModelId = ca ? agentModel(agent, ca) : "";
+  // Claude's default model is not named: its levels are the same for every model, so the first one's apply.
+  const agentModelInfo = agent?.models.find((m) => m.id === agentModelId) ?? (ca && ca.id !== "codex" ? agent?.models[0] : undefined);
+  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : ca ? agentName : chatModel;
 
   const modelItems = (): MenuItem[] => {
+    // Leaving picture mode or another AI changes the chat itself: only between answers.
+    const leave = () => {
+      if (p.imageMode) p.onImage(false, p.imageSize);
+      if (ca) p.onAgent(null);
+    };
     const list: MenuItem[] = p.builtin
       ? (local ?? []).map((m) => ({
           key: m.path,
           label: shortModel(m.name),
           desc: `${m.name} · ${(m.size_bytes / 1e9).toFixed(1)} GB`,
-          checked: !p.imageMode && m.path === activeLocal,
-          // Leaving picture mode changes the chat itself: after the answer. A model change counts from the next message.
-          disabled: p.running && p.imageMode,
+          checked: !p.imageMode && !ca && m.path === activeLocal,
+          // A model change counts from the next message.
+          disabled: p.running && (p.imageMode || !!ca),
           onPick: () => {
-            if (p.imageMode) p.onImage(false, p.imageSize);
+            leave();
             if (m.path !== activeLocal) p.onModel(m.path);
           },
         }))
@@ -103,13 +128,28 @@ export function ComposerBar(p: Props) {
           key: m.id,
           label: shortModel(m.id),
           desc: m.id,
-          checked: !p.imageMode && m.id === p.modelId,
-          disabled: p.running && p.imageMode,
+          checked: !p.imageMode && !ca && m.id === p.modelId,
+          disabled: p.running && (p.imageMode || !!ca),
           onPick: () => {
-            if (p.imageMode) p.onImage(false, p.imageSize);
+            leave();
             if (m.id !== p.modelId) p.onModel(m.id);
           },
         }));
+    for (const a of p.agents) {
+      list.push({
+        key: `__agent_${a.id}`,
+        label: a.name,
+        desc: p.inProject
+          ? `${a.method ? (a.method.toLowerCase().includes("subscription") || a.method.toLowerCase().includes("key") || a.method.toLowerCase().includes("account") ? a.method : `${a.method} subscription`) : "Your own account"} · ${a.version.replace(/\s*\(.*\)$/, "").replace(/^codex-cli\s+/, "")}`
+          : "Works in a project folder: start a chat with Code",
+        checked: !p.imageMode && ca?.id === a.id,
+        disabled: p.running || !p.inProject,
+        onPick: () => {
+          if (ca?.id === a.id && !p.imageMode) return;
+          p.onAgent({ id: a.id, model: "", effort: null });
+        },
+      });
+    }
     if (p.imageModel) {
       list.push({
         key: "__image",
@@ -161,7 +201,59 @@ export function ComposerBar(p: Props) {
           items={() => SIZES.map((s) => ({ key: s.key, label: s.label, desc: s.desc, checked: (p.imageSize || "1024x1024") === s.key, onPick: () => p.onImage(true, s.key === "1024x1024" ? "" : s.key) }))}
         />
       )}
-      {!p.imageMode && p.efforts.length > 0 && (
+      {!p.imageMode && ca && (
+        <PopMenu
+          label={`${agentName} model`}
+          title={`${agentName} model`}
+          heading={agentName}
+          disabled={p.running}
+          align="right"
+          trigger={
+            <>
+              <span className="status-soft">{agentModelId || "Default"}</span>
+              <ChevronDown size={13} />
+            </>
+          }
+          items={() => [
+            ...(agent?.default_model || ca.id === "claude"
+              ? []
+              : [{ key: "", label: "Default", desc: `What ${agentName} uses unless told otherwise`, checked: !ca.model, onPick: () => p.onAgent({ ...ca, model: "" }) }]),
+            ...(agent?.models ?? []).map((m) => ({
+              key: m.id,
+              label: m.id,
+              desc: m.id === agent?.default_model ? `Your default in ${agentName}` : undefined,
+              checked: m.id === agentModelId,
+              onPick: () => {
+                const keep = ca.effort && m.efforts.includes(ca.effort) ? ca.effort : null;
+                p.onAgent({ ...ca, model: m.id, effort: keep });
+              },
+            })),
+          ]}
+        />
+      )}
+      {!p.imageMode && ca && (agentModelInfo?.efforts.length ?? 0) > 0 && (
+        <PopMenu
+          label="Thinking level"
+          title="Thinking level"
+          heading="Thinking"
+          disabled={p.running}
+          align="right"
+          trigger={
+            <>
+              <span className="status-soft">{ca.effort ? cap(ca.effort) : agent?.default_effort ? cap(agent.default_effort) : agentModelInfo?.default_effort ? cap(agentModelInfo.default_effort) : "Default"}</span>
+              <ChevronDown size={13} />
+            </>
+          }
+          items={() => {
+            const def = agent?.default_effort || agentModelInfo?.default_effort || "";
+            return [
+              { key: "", label: `Default${def ? ` (${cap(def)})` : ""}`, desc: `What ${agentName} uses unless told otherwise`, checked: !ca.effort, onPick: () => p.onAgent({ ...ca, effort: null }) },
+              ...(agentModelInfo?.efforts ?? []).map((e) => ({ key: e, label: cap(e), desc: EFFORT_DESC[e], checked: ca.effort === e, onPick: () => p.onAgent({ ...ca, effort: e }) })),
+            ];
+          }}
+        />
+      )}
+      {!p.imageMode && !ca && p.efforts.length > 0 && (
         <PopMenu
           label="Thinking level"
           title="Thinking level"

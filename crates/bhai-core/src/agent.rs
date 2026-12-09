@@ -203,7 +203,7 @@ fn request_body(s: &Settings, m: &ModelInfo, chat: &Chat, messages: Vec<Value>, 
     body
 }
 
-fn push_and_save(host: &dyn Host, chat: &mut Chat, m: Message) {
+pub(crate) fn push_and_save(host: &dyn Host, chat: &mut Chat, m: Message) {
     chat.messages.push(m.clone());
     chat.updated = crate::now_ms();
     if let Err(e) = host.save(chat) {
@@ -260,6 +260,12 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         }
         if chat.mode == Mode::Work && rc.servers.as_ref().is_some_and(|x| !x.list().is_empty()) {
             defs.push(crate::servers::definition());
+        }
+        if root.is_some() {
+            let found = crate::agents::detect_handoff();
+            if !found.is_empty() {
+                defs.push(crate::agents::definition(&found, chat.mode == Mode::Work));
+            }
         }
         if let Some(m) = &rc.memory {
             defs.extend(crate::memory::definitions(pid.is_some(), !m.all_skills(pid.as_deref()).is_empty()));
@@ -366,6 +372,11 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 memory_call(host, &call.name, &call.arguments, pid.as_deref(), rc).await
             } else if call.name == "task_output" || call.name == "task_stop" {
                 task_call(&call.name, &call.arguments, &chat.id, rc)
+            } else if call.name == "ask_agent" {
+                match root.as_ref() {
+                    Some(root) => agent_call(host, &call.arguments, root, &chat.mode, rc).await,
+                    None => ToolOutcome::err(&call.name, "Ask another AI".into(), "no project folder is open in this chat".into()),
+                }
             } else if call.name == "server_run" {
                 if chat.mode == Mode::Work {
                     server_call(host, &call.arguments, s, rc).await
@@ -421,7 +432,7 @@ fn make_image_call(args: &str, slot: &std::sync::Mutex<Option<crate::image::Imag
 /// share one approval (a model may repeat a call id).
 /// `covered`: whether the chat's permissions now allow this without asking; checked again whenever they
 /// change while the card waits.
-async fn ask(host: &dyn Host, rc: &RunCtx, kind: &str, summary: &str, diff: Option<String>, command: Option<String>, covered: &(dyn Fn() -> bool + Send + Sync)) -> Decision {
+pub(crate) async fn ask(host: &dyn Host, rc: &RunCtx, kind: &str, summary: &str, diff: Option<String>, command: Option<String>, covered: &(dyn Fn() -> bool + Send + Sync)) -> Decision {
     ask_full(host, rc, kind, summary, diff, command, None, covered).await
 }
 
@@ -1373,4 +1384,144 @@ async fn server_call(host: &dyn Host, args: &str, s: &Settings, rc: &RunCtx) -> 
     };
     o.record.name = NAME.into();
     o
+}
+
+/// `ask_agent`: hand a task to another AI installed here (Claude Code, Codex). ALWAYS asks, even in Bypass:
+/// it spends the user's own subscription, and the task text may come from a model that read untrusted text.
+/// The card shows the whole task; "Allow edits too" (Work mode) lets a read-only request change files.
+async fn agent_call(host: &dyn Host, args: &str, root: &ProjectRoot, mode: &Mode, rc: &RunCtx) -> ToolOutcome {
+    const NAME: &str = "ask_agent";
+    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let id = v.get("agent").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    let task = v.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let work = *mode == Mode::Work;
+    let mut edits = work && v.get("allow_edits").and_then(Value::as_bool).unwrap_or(false);
+    let label = crate::agents::name_of(&id).unwrap_or("another AI");
+    let Some(ag) = crate::agents::find(&id).filter(|a| crate::agents::handoff(&a.id)) else {
+        let found: Vec<String> = crate::agents::detect_handoff().into_iter().map(|a| a.name).collect();
+        let have = if found.is_empty() { "none".to_string() } else { found.join(", ") };
+        return ToolOutcome::err(NAME, format!("Ask {label}"), format!("{label} is not installed on this computer (installed: {have})"));
+    };
+    if task.is_empty() {
+        return ToolOutcome::err(NAME, format!("Ask {}", ag.name), "the task is empty".into());
+    }
+    let first: String = task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+    let summary = format!("Ask {}: {first}", ag.name);
+    // A program found inside the project (a PATH entry pointing into it) is the project's, not the user's
+    // installed AI: it would run with none of the promised limits.
+    let real = std::fs::canonicalize(&ag.path).unwrap_or_else(|_| ag.path.clone());
+    let proj = std::fs::canonicalize(root.path()).unwrap_or_else(|_| root.path().to_path_buf());
+    if real.starts_with(&proj) || ag.path.starts_with(root.path()) {
+        return ToolOutcome::err(NAME, summary, format!("refused: the {} found first on your PATH is inside this project ({})", ag.name, ag.path.display()));
+    }
+    // The card names the exact program that will run.
+    let card = format!("Ask {} ({}): {first}", ag.name, ag.path.display());
+    let kind = if edits { "agent_edit" } else if work { "agent" } else { "agent_ro" };
+    match ask(host, rc, kind, &card, None, Some(task.clone()), &|| false).await {
+        Decision::Allow => {}
+        Decision::AllowAllEdits if work => edits = true,
+        Decision::AllowAllEdits | Decision::AllowSite => {}
+        Decision::Deny(r) => return ToolOutcome::denied(NAME, summary, &r),
+    }
+    if rc.cancel.is_cancelled() {
+        return ToolOutcome::denied(NAME, summary, "Stopped by the user.");
+    }
+    let how = if edits { "may edit files" } else { "read-only" };
+    host.emit(Event::Progress { text: format!("{} is working ({how})…", ag.name) });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (ag2, dir, task2, cancel) = (ag.clone(), root.path().to_path_buf(), task.clone(), rc.cancel.child_token());
+    let job = tokio::task::spawn_blocking(move || {
+        crate::agents::run(&ag2, &dir, &task2, edits, &cancel, &mut |p| {
+            let _ = tx.send(p.to_string());
+        })
+    });
+    tokio::pin!(job);
+    let res = loop {
+        tokio::select! {
+            r = &mut job => break r,
+            Some(p) = rx.recv() => host.emit(Event::Progress { text: format!("{} · {p}", ag.name) }),
+        }
+    };
+    host.emit(Event::Progress { text: String::new() });
+    let r = match res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return ToolOutcome::err(NAME, summary, e.to_string()),
+        Err(e) => return ToolOutcome::err(NAME, summary, format!("agent task failed: {e}")),
+    };
+    let secs = r.ms as f64 / 1000.0;
+    let head = if r.cancelled {
+        "Stopped by the user.".to_string()
+    } else if r.timed_out {
+        format!("Stopped after {} minutes.", crate::agents::TIMEOUT.as_secs() / 60)
+    } else if r.ok {
+        "Finished.".to_string()
+    } else {
+        format!("Failed{}.", r.exit_code.map(|c| format!(" (exit code {c})")).unwrap_or_default())
+    };
+    let usage = if r.usage.is_empty() { String::new() } else { format!(" · {}", r.usage) };
+    let answer = if r.answer.trim().is_empty() { "(no answer)".to_string() } else { r.answer.clone() };
+    let edited_note = if edits { "\nIt was allowed to change files: read them again before relying on earlier reads." } else { "" };
+    let model_text = format!(
+        "{} ({how}) — {head} ({secs:.0}s{usage}){edited_note}\n\nIts answer:\n{}\n\nWhat it did:\n{}",
+        ag.name,
+        crate::shell::cap_text(&answer, 20_000),
+        crate::shell::cap_text(r.transcript.trim(), 6_000)
+    );
+    let display = format!("{} · {how} · {head} ({secs:.0}s{usage})\n\n{}\n\n— What it did —\n{}", ag.name, answer, r.transcript.trim());
+    let mut o = ToolOutcome::ok(NAME, summary, model_text, display);
+    o.record.meta = Some(json!({ "agent": ag.name, "answer": crate::shell::cap_text(&answer, 20_000), "how": how, "head": head, "stopped": r.cancelled, "edits": edits }));
+    if !r.ok {
+        o.record.status = ToolStatus::Error;
+    }
+    o
+}
+
+/// "/claude <task>" or "/codex <task>" typed by the user: runs that AI at once, without the chat model
+/// (the card still asks, with the choice of edits). The run is kept as a normal tool step, so the chat
+/// model sees the findings on the next message ("fix what Codex found").
+pub async fn run_slash_agent(host: Arc<dyn Host>, mut chat: Chat, project: Option<Project>, rc: RunCtx) -> Chat {
+    let res: Result<()> = async {
+        let last = chat.messages.last().filter(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
+        let (id, task) = crate::agents::slash(&last).ok_or_else(|| Error::msg("not an agent command"))?;
+        let p = project.as_ref().ok_or_else(|| Error::msg("Open a project folder first: the other AI works in a folder."))?;
+        let root = ProjectRoot::new(&p.path)?;
+        let args = json!({ "agent": id, "task": task }).to_string();
+        let call_id = format!("call_{}", crate::new_id());
+        rc.tainted.store(true, Ordering::SeqCst);
+        let o = agent_call(host.as_ref(), &args, &root, &chat.mode, &rc).await;
+        // Declined, or stopped with nothing changed (a read-only run): nothing is saved, so the chat has no new
+        // answer and Regenerate puts the previous one back. A stopped run that could edit stays on record:
+        // it may already have changed files.
+        let flag = |k: &str| o.record.meta.as_ref().and_then(|m| m.get(k)).and_then(Value::as_bool).unwrap_or(false);
+        if o.record.status == ToolStatus::Denied || (flag("stopped") && !flag("edits")) {
+            host.emit(Event::Notice { text: "Not run.".into() });
+            return Ok(());
+        }
+        let mut a = Message::new(Role::Assistant);
+        a.tool_calls = vec![crate::model::ToolCall { id: call_id.clone(), name: "ask_agent".into(), arguments: args.clone() }];
+        push_and_save(host.as_ref(), &mut chat, a);
+        // The other AI's answer as a normal reply, so it is read at once (its steps stay in the fold).
+        let reply = o.record.meta.as_ref().and_then(|m| {
+            let g = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let a = g("answer");
+            (!a.trim().is_empty() && o.record.status == ToolStatus::Ok).then(|| format!("**{}** ({}):\n\n{}", g("agent"), g("how"), a))
+        });
+        let mut t = Message::new(Role::Tool);
+        t.tool_call_id = Some(call_id);
+        t.content = o.model_text;
+        t.tool = Some(o.record);
+        push_and_save(host.as_ref(), &mut chat, t);
+        if let Some(text) = reply {
+            let mut a = Message::new(Role::Assistant);
+            a.content = text;
+            push_and_save(host.as_ref(), &mut chat, a);
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        host.emit(Event::Error { text: e.to_string() });
+    }
+    host.emit(Event::Done);
+    chat
 }

@@ -163,6 +163,35 @@ pub struct Chat {
     /// A side chat: the id of the chat it sits beside (side chats are not listed in the sidebar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_of: Option<String>,
+    /// Claude Code or Codex answers this chat instead of BHAI's own model (None = BHAI's model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ChatAgent>,
+    /// Shown at the top of the chat list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Hidden from the date groups (kept; listed under "Archived", found by Search, restorable).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+/// The other AI a chat talks to, with its model, thinking level and its own ongoing session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChatAgent {
+    /// "claude" | "codex".
+    pub id: String,
+    /// "" = that AI's own default.
+    #[serde(default)]
+    pub model: String,
+    /// None = that model's own default.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Claude's session id / Codex's thread id, so follow-ups continue the same conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// How many chat messages that session has seen (the chat's length after its last answer): later ones are
+    /// sent along; fewer (Regenerate, an edited message) means the chat was rewound and a new session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upto: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +203,10 @@ pub struct ChatMeta {
     pub updated: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_of: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 impl From<&Chat> for ChatMeta {
@@ -185,8 +218,44 @@ impl From<&Chat> for ChatMeta {
             mode: c.mode.clone(),
             updated: c.updated,
             side_of: c.side_of.clone(),
+            pinned: c.pinned,
+            archived: c.archived,
         }
     }
+}
+
+/// A chat as Markdown (the ⋯ menu's Export): the conversation, with each tool step as one quoted line.
+pub fn chat_markdown(c: &Chat) -> String {
+    let mut out = format!("# {}\n\n", c.title.trim());
+    for m in &c.messages {
+        match m.role {
+            Role::User => {
+                out.push_str("## You\n\n");
+                out.push_str(m.content.trim());
+                for a in &m.attachments {
+                    out.push_str(&format!("\n\n*Attached: {}*", a.name));
+                }
+                out.push_str("\n\n");
+            }
+            Role::Assistant if !m.content.trim().is_empty() => {
+                out.push_str("## Assistant\n\n");
+                out.push_str(m.content.trim());
+                out.push_str("\n\n");
+            }
+            Role::Tool => {
+                if let Some(t) = &m.tool {
+                    let status = match t.status {
+                        ToolStatus::Ok => "",
+                        ToolStatus::Denied => " (declined)",
+                        _ => " (failed)",
+                    };
+                    out.push_str(&format!("> {}{status}\n\n", t.summary.lines().next().unwrap_or("").trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,6 +497,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_chats_load_and_export_reads_well() {
+        // A chat saved before Pin/Archive existed loads as neither; the flags are only written when set.
+        let old = r#"{"id":"a","title":"T","mode":"chat","created":1,"updated":1,"messages":[
+            {"id":"1","role":"user","content":"hello"},
+            {"id":"2","role":"assistant","content":"hi there"}]}"#;
+        let c: Chat = serde_json::from_str(old).unwrap();
+        assert!(!c.pinned && !c.archived);
+        assert!(!serde_json::to_string(&c).unwrap().contains("pinned"));
+        let md = chat_markdown(&c);
+        assert!(md.starts_with("# T\n"));
+        assert!(md.contains("## You\n\nhello") && md.contains("## Assistant\n\nhi there"));
+    }
 
     fn upd(url: &str, key: Option<&str>) -> SettingsUpdate {
         let s = Settings::default();

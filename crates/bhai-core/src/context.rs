@@ -294,7 +294,7 @@ mod tests {
             a.content = format!("a{i}");
             msgs.push(a);
         }
-        Chat { id: crate::new_id(), project_id: None, title: "t".into(), mode: Mode::Chat, effort: None, created: 0, updated: 0, messages: msgs, summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None }
+        Chat { id: crate::new_id(), project_id: None, title: "t".into(), mode: Mode::Chat, effort: None, created: 0, updated: 0, messages: msgs, summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, pinned: false, archived: false }
     }
 
     #[test]

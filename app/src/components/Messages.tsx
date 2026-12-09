@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { BookOpen, Braces, Brain, Server, Camera, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Braces, Brain, Server, Camera, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
 import type { Message, PendingApproval, ToolCall } from "../lib/types";
 import { Markdown } from "./Markdown";
 
@@ -45,6 +45,7 @@ const ICON: Record<string, LucideIcon> = {
   task_output: SquareTerminal,
   task_stop: SquareTerminal,
   server_run: Server,
+  ask_agent: Bot,
 };
 
 function ToolIcon({ name }: { name: string }) {
@@ -197,7 +198,16 @@ function PendingCall({ call }: { call: ToolCall }) {
   let label = call.name;
   try {
     const a = JSON.parse(call.arguments || "{}");
-    label = a.path ? `${call.name} ${a.path}` : a.command ? `$ ${String(a.command).split("\n")[0]}` : a.pattern ? `search “${a.pattern}”` : call.name;
+    label =
+      call.name === "ask_agent" && a.agent
+        ? `Ask ${a.agent === "codex" ? "Codex" : a.agent === "claude" ? "Claude Code" : a.agent === "gemini" ? "Gemini" : String(a.agent)}: ${String(a.task ?? "").split("\n")[0]}`
+        : a.path
+          ? `${call.name} ${a.path}`
+          : a.command
+            ? `$ ${String(a.command).split("\n")[0]}`
+            : a.pattern
+              ? `search “${a.pattern}”`
+              : call.name;
   } catch {
     /* partial JSON */
   }
@@ -288,8 +298,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there." };
-const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type", script: "Run", memory: "Save", server: "Run", server_danger: "Run" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?" };
+const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits" };
 
 export function ApprovalCard({
   a,
@@ -314,6 +324,13 @@ export function ApprovalCard({
       )}
       {a.kind === "script" && <div className="approval-note">The script can read and change anything on this page with your sign-ins, password fields included (the other browser tools never touch those). Run it only if you understand it.</div>}
       {a.command && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
+      {a.kind.startsWith("agent") && (
+        <div className="approval-note">
+          {a.kind === "agent_edit"
+            ? "It works in this project folder and may change files without asking each time (Codex: commands run in its sandbox; Claude Code: file edits only). It uses your own subscription."
+            : "It works in this project folder and only reads and reports. It uses your own subscription."}
+        </div>
+      )}
       {denying ? (
         <div className="approval-actions">
           <input
@@ -347,6 +364,11 @@ export function ApprovalCard({
           {a.kind === "server" && (
             <button className="btn" onClick={() => onAnswer("allow_site")} title="Read-only commands on this server will not ask again in this chat. Commands that change, delete, stop or restart something still ask every time.">
               Allow this server in this chat
+            </button>
+          )}
+          {a.kind === "agent" && (
+            <button className="btn" onClick={() => onAnswer("allow_all")} title="Let it change files in this project folder for this run.">
+              Allow edits too
             </button>
           )}
           {a.kind === "edit" && (
