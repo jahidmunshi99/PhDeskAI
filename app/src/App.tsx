@@ -6,11 +6,17 @@ import { ModelsDialog } from "./components/Models";
 import { UpdateBanner } from "./components/Updates";
 import { UsageDialog, UsageStrip } from "./components/Usage";
 import { BrowserPane } from "./components/BrowserPane";
+import { ChangesPanel, FilesPanel, PanelHead, PanelLauncher, TasksPanel, chatChanges, panelForKey } from "./components/Panels";
+import { TerminalPanel } from "./components/TerminalPanel";
+import { SideChat } from "./components/SideChat";
+import { ProjectsPage, SearchDialog } from "./components/Library";
+import { MemoryDialog } from "./components/MemoryDialog";
+import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
-import type { AgentEvent, AppInfo, Chat, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, Project, SettingsView } from "./lib/types";
+import type { AgentEvent, AppInfo, Chat, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
-import { ActivityGroup, ApprovalCard, AssistantMessage, ToolCard, UserMessage } from "./components/Messages";
+import { ActivityGroup, ApprovalCard, AssistantMessage, MemoryNote, ToolCard, UserMessage } from "./components/Messages";
 import { Composer, type Outgoing } from "./components/Composer";
 import { ComposerBar, modeOf, type Permission } from "./components/ComposerBar";
 import { Confirm, Modal, Rename, SettingsDialog } from "./components/Dialogs";
@@ -24,6 +30,9 @@ type Dialog =
   | { kind: "confirm"; title: string; text: string; action: string; danger?: boolean; onYes: () => void }
   | { kind: "rename"; chat: ChatMeta }
   | { kind: "image"; url: string }
+  | { kind: "search" }
+  | { kind: "memory" }
+  | { kind: "servers" }
   | null;
 
 export default function App() {
@@ -65,7 +74,19 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [drawer, setDrawer] = useState(false);
-  const [browserOpen, setBrowserOpen] = useState(false);
+  // The right side panel: one of the panels, the panel list ("menu"), or hidden.
+  const [panel, setPanelRaw] = useState<PanelKind | "menu" | null>(null);
+  const setPanel = useCallback((p: PanelKind | "menu" | null) => {
+    if (p && p !== "menu") localStorage.setItem("bhai.panel", p);
+    setPanelRaw(p);
+  }, []);
+  const lastPanel = () => (localStorage.getItem("bhai.panel") as PanelKind | null) ?? "menu";
+  const browserOpen = panel !== null;
+  // The side chat shown in the panel (a chat of its own, kept beside the current one).
+  const [side, setSide] = useState<Chat | null>(null);
+  /** The Projects page is shown in the main area. */
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const sideId = useRef<string | null>(null);
   const [narrow, setNarrow] = useState(window.innerWidth < 760);
   const [perm, setPerm] = useState({ edits: false, commands: false, bypass: false });
   /** Messages typed while a chat was answering, sent one by one when it finishes (per chat). */
@@ -160,6 +181,14 @@ export default function App() {
           break;
         case "message":
           patchLive(chatId, (r) => (r.streaming?.id === e.message.id ? { ...r, streaming: null, toolName: null } : r));
+          if (sideId.current === chatId && e.message.note !== "failed") {
+            setSide((c) => {
+              if (!c || c.id !== chatId) return c;
+              const i = c.messages.findIndex((m) => m.id === e.message.id);
+              const messages = i >= 0 ? c.messages.map((m, k) => (k === i ? e.message : m)) : [...c.messages, e.message];
+              return { ...c, messages, updated: Date.now() };
+            });
+          }
           if (currentId.current === chatId && e.message.note !== "failed") {
             setChat((c) => {
               if (!c || c.id !== chatId) return c;
@@ -198,6 +227,7 @@ export default function App() {
         case "done":
           patchLive(chatId, (r) => ({ ...r, running: false, streaming: null, approvals: [], toolName: null }));
           refreshChats();
+          if (sideId.current === chatId) api.getChat(chatId).then((c) => sideId.current === chatId && setSide(c)).catch(() => {});
           if (currentId.current === chatId) {
             api.getChat(chatId).then((c) => currentId.current === chatId && setChat(c)).catch(() => {});
             api.permissionState(chatId).then((p) => currentId.current === chatId && setPerm(p)).catch(() => {});
@@ -215,6 +245,7 @@ export default function App() {
         const c = await api.getChat(id);
         currentId.current = id;
         setChat(c);
+        setProjectsOpen(false);
         stick.current = true;
         setDrawer(false);
         api.permissionState(id).then((p) => currentId.current === id && setPerm(p)).catch(() => {});
@@ -231,6 +262,7 @@ export default function App() {
         const c = await api.newChat(projectId, projectId ? undefined : "chat");
         currentId.current = c.id;
         setChat(c);
+        setProjectsOpen(false);
         setDrawer(false);
         setPerm({ edits: false, commands: false, bypass: false });
         refreshChats();
@@ -246,7 +278,20 @@ export default function App() {
       // ⌘. shows or hides the side panel (the browser), as in Claude.
       if ((e.metaKey || e.ctrlKey) && e.key === "." && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        setBrowserOpen((o) => !o);
+        setPanelRaw((o) => (o ? null : lastPanel()));
+      }
+      const pk = panelForKey(e);
+      if (pk) {
+        e.preventDefault();
+        setPanelRaw((o) => {
+          if (o === pk) return null;
+          localStorage.setItem("bhai.panel", pk);
+          return pk;
+        });
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.shiftKey) {
+        e.preventDefault();
+        setDialog({ kind: "search" });
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
@@ -260,7 +305,7 @@ export default function App() {
     };
     window.addEventListener("keydown", k);
     // "New Chat" in the menu-bar menu.
-    const unB = listen("browser-reveal", () => setBrowserOpen(true));
+    const unB = listen("browser-reveal", () => setPanel("browser"));
     const un = listen("tray-new-chat", () => void newChat(chat?.project_id ?? null));
     const unU = listen("open-updates", () => setDialog({ kind: "settings" }));
     return () => {
@@ -288,6 +333,67 @@ export default function App() {
   const running = !!run?.running;
   const stopRef = useRef<(() => void) | null>(null);
   stopRef.current = running && chat ? () => void api.stop(chat.id) : null;
+
+  // ---- side chat: one per main chat (remembered), read-only in the same project.
+  const NO_CHAT = "0".repeat(32);
+  async function newSide(fresh: boolean) {
+    const owner = chat?.id ?? NO_CHAT;
+    const key = `bhai.side.${owner}`;
+    try {
+      let c: Chat | null = null;
+      const saved = fresh ? null : localStorage.getItem(key);
+      if (saved) c = await api.getChat(saved).catch(() => null);
+      if (!c) {
+        c = await api.newChat(chat?.project_id ?? null, "chat", owner);
+        localStorage.setItem(key, c.id);
+      }
+      // The user may have moved to another chat while this loaded: then this side chat isn't theirs any more.
+      if ((currentId.current ?? NO_CHAT) !== owner) return;
+      sideId.current = c.id;
+      setSide(c);
+    } catch (e) {
+      showError(errText(e));
+    }
+  }
+  useEffect(() => {
+    if (panel !== "side") return;
+    void newSide(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panel, chat?.id]);
+
+  async function sendSide(o: Outgoing): Promise<boolean> {
+    if (!side) return false;
+    const id = side.id;
+    setLive((all) => ({ ...all, [id]: emptyLive() }));
+    try {
+      const msg = await api.sendMessage(id, o.text, o.images, o.files, o.mentions, handlerFor(id));
+      setSide((c) => (c && c.id === id ? { ...c, messages: [...c.messages, msg], title: c.messages.length ? c.title : msg.content.slice(0, 60) || c.title } : c));
+      return true;
+    } catch (e) {
+      setLive((all) => ({ ...all, [id]: { ...emptyLive(), running: false } }));
+      showError(errText(e));
+      return false;
+    }
+  }
+
+  /** Send in a forked chat: copy this conversation into a new chat, open it, send there. */
+  async function sendFork(o: Outgoing): Promise<boolean> {
+    if (!chat) return false;
+    try {
+      const f = await api.forkChat(chat.id);
+      currentId.current = f.id;
+      setChat(f);
+      refreshChats();
+      const id = f.id;
+      setLive((all) => ({ ...all, [id]: emptyLive() }));
+      const msg = await api.sendMessage(id, o.text, o.images, o.files, o.mentions, handlerFor(id));
+      setChat((c) => (c && c.id === id ? { ...c, messages: [...c.messages, msg] } : c));
+      return true;
+    } catch (e) {
+      showError(errText(e));
+      return false;
+    }
+  }
 
   async function send(o: Outgoing): Promise<boolean> {
     if (!chat) return false;
@@ -430,7 +536,7 @@ export default function App() {
   const lastAssistantId = useMemo(() => [...(chat?.messages ?? [])].reverse().find((m) => m.role === "assistant")?.id, [chat?.messages]);
   /** Messages with each run of tool steps folded into one readable activity line (silent "calling tools" turns fold in too). */
   const items = useMemo(() => {
-    type Item = { kind: "msg"; m: Message; i: number } | { kind: "group"; tools: Message[]; thoughts: string; i: number; key: string; end: boolean };
+    type Item = { kind: "msg"; m: Message; i: number } | { kind: "group"; tools: Message[]; thoughts: string; i: number; key: string; end: boolean } | { kind: "memory"; m: Message };
     const out: Item[] = [];
     const msgs = chat?.messages ?? [];
     let tools: Message[] = [];
@@ -440,6 +546,8 @@ export default function App() {
     const flush = (end: boolean) => {
       if (tools.length) out.push({ kind: "group", tools, thoughts, i: start, key: tools[0]!.id, end });
       else for (const x of silent) out.push({ kind: "msg", ...x });
+      // Memory saves stay visible (with Undo) instead of folding into the steps.
+      for (const t of tools) if (t.tool?.name === "memory_save" && t.tool.status === "ok" && t.tool.meta) out.push({ kind: "memory", m: t });
       tools = [];
       thoughts = "";
       silent = [];
@@ -469,29 +577,39 @@ export default function App() {
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [chat?.messages, run?.streaming?.content, run?.streaming?.reasoning, run?.approvals.length, run?.notices.length]);
 
+  const removeProject = (p: Project) =>
+    setDialog({
+      kind: "confirm",
+      title: `Remove ${p.name}?`,
+      text: "The project is removed from BHAI's list. Its files are not touched, and its chats stay in your chat list.",
+      action: "Remove",
+      onYes: () =>
+        void api
+          .removeProject(p.id)
+          .then(() => api.listProjects().then(setProjects))
+          .catch((e) => showError(errText(e))),
+    });
+
   const sidebar = (
     <Sidebar
       projects={projects}
-      chats={chats}
+      chats={chats.filter((c) => !c.side_of)}
       currentId={chat?.id ?? null}
       running={runningSet}
       serverOk={models === null && !serverErr ? null : !serverErr}
       onOpen={(id) => void openChat(id)}
       onNewChat={(pid) => void newChat(pid)}
+      projectsOpen={projectsOpen}
+      onNew={() => void newChat(chat?.project_id ?? null)}
+      onSearch={() => {
+        setDrawer(false);
+        setDialog({ kind: "search" });
+      }}
+      onProjects={() => {
+        setDrawer(false);
+        setProjectsOpen(true);
+      }}
       onAddProject={() => void addProject()}
-      onRemoveProject={(p) =>
-        setDialog({
-          kind: "confirm",
-          title: `Remove ${p.name}?`,
-          text: "The project is removed from BHAI's list. Its files are not touched, and its chats stay under Chats.",
-          action: "Remove",
-          onYes: () =>
-            void api
-              .removeProject(p.id)
-              .then(() => api.listProjects().then(setProjects))
-              .catch((e) => showError(errText(e))),
-        })
-      }
       onDeleteChat={(c) =>
         setDialog({
           kind: "confirm",
@@ -515,9 +633,20 @@ export default function App() {
       onRenameChat={(c) => setDialog({ kind: "rename", chat: c })}
       onSettings={() => setDialog({ kind: "settings" })}
       onUsage={() => setDialog({ kind: "usage" })}
+      onServers={() => {
+        setDrawer(false);
+        setDialog({ kind: "servers" });
+      }}
+      onMemory={() => {
+        setDrawer(false);
+        setDialog({ kind: "memory" });
+      }}
       onCollapse={narrow ? undefined : () => toggleSide()}
     />
   );
+
+  const changes = useMemo(() => chatChanges(chat), [chat]);
+  const head = (k: PanelKind) => <PanelHead kind={k} onMenu={() => setPanel("menu")} onHide={() => setPanel(null)} />;
 
   return (
     <div
@@ -580,10 +709,10 @@ export default function App() {
           {!browserOpen && (
           <button
             className="icon-btn topbar-end"
-            aria-label={browserOpen ? "Hide side panel" : "Show side panel"}
-            aria-pressed={browserOpen}
-            title={browserOpen ? "Hide side panel (⌘.)" : "Show side panel: browser (⌘.)"}
-            onClick={() => setBrowserOpen(!browserOpen)}
+            aria-label="Show side panel"
+            aria-pressed={false}
+            title="Show side panel (⌘.)"
+            onClick={() => setPanel(lastPanel())}
           >
             <PanelRight size={18} />
           </button>
@@ -602,12 +731,23 @@ export default function App() {
           </div>
         )}
 
-        {!chat ? (
+        {projectsOpen ? (
+          <ProjectsPage
+            projects={projects}
+            chats={chats.filter((c) => !c.side_of)}
+            onOpen={(id) => void openChat(id)}
+            onNewChat={(pid) => void newChat(pid)}
+            onAdd={() => void addProject()}
+            onRemove={removeProject}
+            onRenamed={() => void api.listProjects().then(setProjects)}
+            onError={showError}
+          />
+        ) : !chat ? (
           <div className="welcome">
             <p className="muted">Chat and code with your local model{activeModel ? ` · ${activeModel.id}` : ""}.</p>
             <UsageStrip onOpen={() => setDialog({ kind: "usage" })} />
             <div className="welcome-actions">
-              <button className="btn primary lg" onClick={() => void addProject()}>
+              <button className="btn lg" onClick={() => void addProject()}>
                 <FolderOpen size={18} /> Open a project folder
               </button>
               <button className="btn lg" onClick={() => void newChat(null)}>
@@ -651,6 +791,10 @@ export default function App() {
                   </div>
                 )}
                 {items.map((it) => {
+                  if (it.kind === "memory") {
+                    const meta = it.m.tool!.meta as { scope: "global" | "project"; name: string; project: string | null; stamp?: string | null };
+                    return <MemoryNote key={`mem-${it.m.id}`} m={it.m} onUndo={() => api.memoryUndo(meta.scope, meta.project, meta.name, meta.stamp ?? null).catch((e) => { showError(errText(e)); throw e; })} />;
+                  }
                   if (it.kind === "group") {
                     return (
                       <div key={it.key}>
@@ -766,6 +910,8 @@ export default function App() {
                 onError={showError}
                 onAddFolder={() => void addProject()}
                 focusKey={chat.id}
+                takesMentions
+                onFork={chat.messages.length ? sendFork : undefined}
                 imageMode={!!chat.image_mode && !!imageModel}
               />
               <ComposerBar
@@ -807,7 +953,51 @@ export default function App() {
       {browserOpen && !narrow && (
         <Splitter side="right" label="Resize browser" width={browserW} min={320} max={Math.max(320, winW - 380 - (sideCollapsed ? 0 : Math.min(sideW, 480)))} reset={560} onChange={setBrowserW} onDrag={setResizing} />
       )}
-      {browserOpen && <BrowserPane suspended={!!dialog || drawer || resizing} onHide={() => setBrowserOpen(false)} onError={showError} onConfirm={(title, text, action, onYes) => setDialog({ kind: "confirm", title, text, action, danger: true, onYes })} />}
+      {panel === "browser" && (
+        <BrowserPane
+          suspended={!!dialog || drawer || resizing}
+          onHide={() => setPanel(null)}
+          onMenu={() => setPanel("menu")}
+          onError={showError}
+          onConfirm={(title, text, action, onYes) => setDialog({ kind: "confirm", title, text, action, danger: true, onYes })}
+        />
+      )}
+      {panel === "menu" && <PanelLauncher changes={changes} onPick={(k) => setPanel(k)} onHide={() => setPanel(null)} />}
+      {panel === "changes" && <ChangesPanel chat={chat} head={head("changes")} />}
+      {panel === "files" && <FilesPanel project={project} head={head("files")} onError={showError} />}
+      {panel === "terminal" && <TerminalPanel projectId={project?.id ?? null} head={head("terminal")} onError={showError} />}
+      {panel === "tasks" && <TasksPanel head={head("tasks")} chatTitle={(id) => chats.find((c) => c.id === id)?.title ?? (chat?.id === id ? chat.title : "a chat")} onError={showError} />}
+      {panel === "side" && (
+        <SideChat
+          head={head("side")}
+          chat={side}
+          run={side ? live[side.id] : undefined}
+          canCapture={!!info?.can_capture}
+          visionOff={activeModel?.vision === false}
+          onSend={sendSide}
+          onStop={() => side && void api.stop(side.id)}
+          onAnswer={(aid, d, reason) => side && void api.answerApproval(side.id, aid, d as "allow" | "deny", reason).catch((e) => showError(errText(e)))}
+          onNew={() => void newSide(true)}
+          onOpenMain={() => {
+            if (!side) return;
+            const id = side.id;
+            const owner = side.side_of;
+            api
+              .promoteChat(id)
+              .then(() => {
+                if (owner) localStorage.removeItem(`bhai.side.${owner}`);
+                setSide(null);
+                sideId.current = null;
+                setPanel("menu");
+                refreshChats();
+                void openChat(id);
+              })
+              .catch((e) => showError(errText(e)));
+          }}
+          onError={showError}
+          onImage={(url) => setDialog({ kind: "image", url })}
+        />
+      )}
 
       {toast && (
         <div className="toast" role="alert" onClick={() => setToast(null)}>
@@ -855,6 +1045,29 @@ export default function App() {
               })
               .catch((e) => showError(errText(e)));
           }}
+        />
+      )}
+      {dialog?.kind === "memory" && (
+        <MemoryDialog
+          projects={projects}
+          initialProject={chat?.project_id && projects.some((p) => p.id === chat.project_id) ? chat.project_id : null}
+          onClose={() => setDialog(null)}
+          onError={showError}
+          onToast={(m) => {
+            setToast(m);
+            window.setTimeout(() => setToast((t) => (t === m ? null : t)), 6000);
+          }}
+        />
+      )}
+      {dialog?.kind === "servers" && <ServersDialog onClose={() => setDialog(null)} />}
+      {dialog?.kind === "search" && (
+        <SearchDialog
+          projects={projects}
+          onOpen={(id) => {
+            setDialog(null);
+            void openChat(id);
+          }}
+          onClose={() => setDialog(null)}
         />
       )}
       {dialog?.kind === "image" && (

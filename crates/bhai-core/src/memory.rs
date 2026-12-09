@@ -1,0 +1,576 @@
+//! Memory and skills: what BHAI remembers about how the user works (global and per project), and the
+//! user's reusable instructions (skills). Both live in BHAI's own data folder (private, 0700/0600), never
+//! in a project folder. Files use the same front-matter format as Claude Code / Codex (SKILL.md for skills),
+//! so skills move between those tools by import/export.
+//!
+//! Memory file `<data>/memory/{global|projects/<id>}/<name>.md`:
+//! ```text
+//! ---
+//! name: no-unlimited-jobs
+//! description: never run make/cmake with an unlimited -j
+//! type: feedback
+//! ---
+//! body…
+//! ```
+//! Skill `<data>/skills/{global|projects/<id>}/<name>/SKILL.md` with `name` + `description` front matter.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::{make_private_dir, valid_id, write_private};
+use crate::{Error, Result};
+
+/// Longest memory body / skill text kept.
+pub const MAX_MEMORY: usize = 4_000;
+pub const MAX_SKILL: usize = 40_000;
+const MAX_ENTRIES: usize = 300;
+/// Memory text that goes into the system prompt in full; above it, only the index (bodies via memory_read).
+const INLINE_BUDGET: usize = 6_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Memory {
+    pub scope: Scope,
+    pub name: String,
+    pub description: String,
+    /// user | feedback | project | reference
+    pub kind: String,
+    pub body: String,
+    pub updated: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Skill {
+    pub scope: Scope,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub updated: i64,
+}
+
+/// `name` as a safe file name: lowercase a-z, 0-9 and dashes, at most 60 characters.
+pub fn slug(name: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in name.trim().chars().flat_map(|c| c.to_lowercase()) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+/// One line of front-matter text: no line breaks, no control characters, capped.
+fn one_line(s: &str, max: usize) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+fn cap(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// (front matter, body). Missing front matter = everything is body.
+pub fn parse(text: &str) -> (Vec<(String, String)>, String) {
+    let t = text.trim_start_matches('\u{feff}');
+    let Some(rest) = t.strip_prefix("---\n").or_else(|| t.strip_prefix("---\r\n")) else { return (vec![], t.to_string()) };
+    let Some(end) = rest.find("\n---") else { return (vec![], t.to_string()) };
+    let head = &rest[..end];
+    let body = rest[end + 4..].trim_start_matches(['\r', '\n']).to_string();
+    let mut kv = vec![];
+    for line in head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            kv.push((k.trim().to_lowercase(), v));
+        }
+    }
+    (kv, body)
+}
+
+fn get<'a>(kv: &'a [(String, String)], k: &str) -> Option<&'a str> {
+    kv.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+}
+
+fn mtime(p: &Path) -> i64 {
+    fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+pub struct MemoryStore {
+    root: PathBuf,
+}
+
+impl MemoryStore {
+    pub fn new(data_dir: &Path) -> Self {
+        MemoryStore { root: data_dir.to_path_buf() }
+    }
+
+    /// Makes `<data>/<what>` (and its projects/ folder) private before anything is written under it.
+    fn private_parents(&self, what: &str) -> Result<()> {
+        make_private_dir(&self.root.join(what))?;
+        make_private_dir(&self.root.join(what).join("projects"))
+    }
+
+    fn dir(&self, what: &str, scope: &Scope, project: Option<&str>) -> Result<PathBuf> {
+        Ok(match scope {
+            Scope::Global => self.root.join(what).join("global"),
+            Scope::Project => {
+                let p = project.ok_or_else(|| Error::msg("this chat has no project, so there is no project memory; use the global scope"))?;
+                if !valid_id(p) {
+                    return Err(Error::msg("bad project id"));
+                }
+                self.root.join(what).join("projects").join(p)
+            }
+        })
+    }
+
+    // ------------------------------------------------------------ memory
+
+    pub fn memories(&self, scope: &Scope, project: Option<&str>) -> Vec<Memory> {
+        let Ok(dir) = self.dir("memory", scope, project) else { return vec![] };
+        let mut out = vec![];
+        let Ok(rd) = fs::read_dir(&dir) else { return out };
+        for e in rd.flatten().take(MAX_ENTRIES) {
+            let p = e.path();
+            let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".md")) else { continue };
+            if slug(stem).as_deref() != Some(stem) || !p.is_file() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&p) else { continue };
+            let (kv, body) = parse(&text);
+            out.push(Memory {
+                scope: scope.clone(),
+                name: stem.to_string(),
+                description: get(&kv, "description").unwrap_or("").to_string(),
+                kind: get(&kv, "type").unwrap_or("note").to_string(),
+                body: cap(&body, MAX_MEMORY),
+                updated: mtime(&p),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Global then project memories.
+    pub fn all_memories(&self, project: Option<&str>) -> Vec<Memory> {
+        let mut v = self.memories(&Scope::Global, None);
+        if project.is_some() {
+            v.extend(self.memories(&Scope::Project, project));
+        }
+        v
+    }
+
+    /// Creates or replaces a memory. The old text (if any) is kept as `<name>.md.prev` for Undo.
+    /// Returns (name, existed).
+    pub fn save_memory(&self, scope: &Scope, project: Option<&str>, name: &str, description: &str, kind: &str, body: &str) -> Result<(String, bool)> {
+        let name = slug(name).ok_or_else(|| Error::msg("the memory needs a short name"))?;
+        let dir = self.dir("memory", scope, project)?;
+        self.private_parents("memory")?;
+        make_private_dir(&dir)?;
+        let path = dir.join(format!("{name}.md"));
+        let existed = path.is_file();
+        if !existed && fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0) >= MAX_ENTRIES {
+            return Err(Error::msg("memory is full; delete old memories first"));
+        }
+        let kind = match kind.trim() {
+            k @ ("user" | "feedback" | "project" | "reference") => k,
+            _ => "note",
+        };
+        let body = cap(body, MAX_MEMORY);
+        if body.is_empty() {
+            return Err(Error::msg("the memory text is empty"));
+        }
+        let prev = dir.join(format!("{name}.md.prev"));
+        if existed {
+            let _ = fs::copy(&path, &prev);
+        } else {
+            let _ = fs::remove_file(&prev);
+        }
+        // `saved` makes every save unique, so an Undo for one save never matches a later save of the same text.
+        let text = format!("---\nname: {name}\ndescription: {}\ntype: {kind}\nsaved: {}\n---\n{body}\n", one_line(description, 200), crate::new_id());
+        write_private(&path, text.as_bytes())?;
+        Ok((name, existed))
+    }
+
+    /// A fingerprint of the memory's current text (sha256), so an old Undo can't revert a newer save.
+    pub fn stamp(&self, scope: &Scope, project: Option<&str>, name: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let dir = self.dir("memory", scope, project).ok()?;
+        let bytes = fs::read(dir.join(format!("{}.md", slug(name)?))).ok()?;
+        Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Undoes the last save of `name`: restores the previous text, or deletes a new memory.
+    /// With `expect`, only while the memory is still exactly what that save wrote.
+    pub fn undo_memory(&self, scope: &Scope, project: Option<&str>, name: &str, expect: Option<&str>) -> Result<()> {
+        let name = slug(name).ok_or_else(|| Error::msg("bad name"))?;
+        if let Some(want) = expect {
+            if self.stamp(scope, project, &name).as_deref() != Some(want) {
+                return Err(Error::msg("this memory has changed since; edit it in Memory & skills instead"));
+            }
+        }
+        let dir = self.dir("memory", scope, project)?;
+        let path = dir.join(format!("{name}.md"));
+        let prev = dir.join(format!("{name}.md.prev"));
+        if prev.is_file() {
+            fs::rename(&prev, &path)?;
+        } else if path.is_file() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, scope: &Scope, project: Option<&str>, name: &str) -> Result<bool> {
+        let name = slug(name).ok_or_else(|| Error::msg("bad name"))?;
+        let dir = self.dir("memory", scope, project)?;
+        let _ = fs::remove_file(dir.join(format!("{name}.md.prev")));
+        match fs::remove_file(dir.join(format!("{name}.md"))) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A project's memory folder goes when the project is removed from BHAI.
+    pub fn forget_project(&self, project: &str) {
+        if !valid_id(project) {
+            return;
+        }
+        for what in ["memory", "skills"] {
+            let d = self.root.join(what).join("projects").join(project);
+            if d.starts_with(&self.root) && d.is_dir() {
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ skills
+
+    pub fn skills(&self, scope: &Scope, project: Option<&str>) -> Vec<Skill> {
+        let Ok(dir) = self.dir("skills", scope, project) else { return vec![] };
+        let mut out = vec![];
+        let Ok(rd) = fs::read_dir(&dir) else { return out };
+        for e in rd.flatten().take(MAX_ENTRIES) {
+            let p = e.path();
+            let Some(n) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            if slug(n).as_deref() != Some(n) || !p.is_dir() {
+                continue;
+            }
+            let f = p.join("SKILL.md");
+            let Ok(text) = fs::read_to_string(&f) else { continue };
+            let (kv, body) = parse(&text);
+            out.push(Skill {
+                scope: scope.clone(),
+                name: n.to_string(),
+                description: get(&kv, "description").unwrap_or("").to_string(),
+                body: cap(&body, MAX_SKILL),
+                updated: mtime(&f),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn all_skills(&self, project: Option<&str>) -> Vec<Skill> {
+        let mut v = self.skills(&Scope::Global, None);
+        if project.is_some() {
+            // A project skill with the same name wins over the global one.
+            let proj = self.skills(&Scope::Project, project);
+            v.retain(|g| !proj.iter().any(|p| p.name == g.name));
+            v.extend(proj);
+        }
+        v
+    }
+
+    pub fn find_skill(&self, project: Option<&str>, name: &str) -> Option<Skill> {
+        let n = slug(name)?;
+        self.all_skills(project).into_iter().find(|s| s.name == n)
+    }
+
+    pub fn save_skill(&self, scope: &Scope, project: Option<&str>, name: &str, description: &str, body: &str) -> Result<String> {
+        let name = slug(name).ok_or_else(|| Error::msg("the skill needs a short name"))?;
+        let body = cap(body, MAX_SKILL);
+        if body.is_empty() {
+            return Err(Error::msg("the skill text is empty"));
+        }
+        let dir = self.dir("skills", scope, project)?.join(&name);
+        self.private_parents("skills")?;
+        make_private_dir(dir.parent().unwrap_or(&dir))?;
+        make_private_dir(&dir)?;
+        let text = format!("---\nname: {name}\ndescription: {}\n---\n{body}\n", one_line(description, 300));
+        write_private(&dir.join("SKILL.md"), text.as_bytes())?;
+        Ok(name)
+    }
+
+    pub fn delete_skill(&self, scope: &Scope, project: Option<&str>, name: &str) -> Result<()> {
+        let name = slug(name).ok_or_else(|| Error::msg("bad name"))?;
+        let dir = self.dir("skills", scope, project)?.join(&name);
+        // Only BHAI's own skill folders, and only what BHAI wrote there.
+        let _ = fs::remove_file(dir.join("SKILL.md"));
+        let _ = fs::remove_dir(&dir);
+        Ok(())
+    }
+
+    /// Imports skills from a folder picked by the user: the folder itself when it holds a SKILL.md, else
+    /// every sub-folder that does. Only SKILL.md text is copied (never scripts or other files); a name
+    /// that already exists gets a -2, -3… suffix. Returns the names added.
+    pub fn import_skills(&self, from: &Path, scope: &Scope, project: Option<&str>) -> Result<Vec<String>> {
+        let mut sources = vec![];
+        if from.join("SKILL.md").is_file() {
+            sources.push(from.to_path_buf());
+        } else {
+            for e in fs::read_dir(from)?.flatten().take(MAX_ENTRIES) {
+                let p = e.path();
+                // Real folders only (a link could point anywhere).
+                if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) && p.join("SKILL.md").is_file() {
+                    sources.push(p);
+                }
+            }
+        }
+        if sources.is_empty() {
+            return Err(Error::msg("no SKILL.md found there: pick a skill folder, or a folder of skill folders (for example ~/.claude/skills)"));
+        }
+        let existing: Vec<String> = self.skills(scope, project).into_iter().map(|s| s.name).collect();
+        // The list stops at MAX_ENTRIES: the folder itself is the final word on whether a name is taken.
+        let sdir = self.dir("skills", scope, project)?;
+        let taken = |n: &str, added: &Vec<String>| existing.iter().any(|e| e == n) || added.iter().any(|e| e == n) || fs::symlink_metadata(sdir.join(n)).is_ok();
+        let mut added = vec![];
+        for src in sources {
+            let f = src.join("SKILL.md");
+            if fs::symlink_metadata(&f).map(|m| !m.is_file() || m.len() > 1_000_000).unwrap_or(true) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&f) else { continue };
+            let (kv, body) = parse(&text);
+            let base = get(&kv, "name").and_then(slug).or_else(|| src.file_name().and_then(|n| n.to_str()).and_then(slug));
+            let Some(base) = base else { continue };
+            // A new name never replaces a skill: the "-N" suffix is made to fit the 60-character limit.
+            let mut name = base.clone();
+            let mut i = 2;
+            while taken(&name, &added) {
+                let tail = format!("-{i}");
+                let keep: String = base.chars().take(60 - tail.len()).collect();
+                name = format!("{}{tail}", keep.trim_end_matches('-'));
+                i += 1;
+            }
+            if body.trim().is_empty() {
+                continue;
+            }
+            self.save_skill(scope, project, &name, get(&kv, "description").unwrap_or(""), &body)?;
+            added.push(name);
+        }
+        Ok(added)
+    }
+
+    /// Writes a skill as `<to>/<name>/SKILL.md` (a folder Claude Code, Codex or another BHAI can import).
+    /// Refuses to overwrite an existing SKILL.md there.
+    pub fn export_skill(&self, project: Option<&str>, scope: &Scope, name: &str, to: &Path) -> Result<PathBuf> {
+        let s = self.skills(scope, project).into_iter().find(|s| Some(&s.name) == slug(name).as_ref()).ok_or_else(|| Error::msg("no such skill"))?;
+        let dir = to.join(&s.name);
+        // A new folder only: never into something already there (it could be a link to elsewhere).
+        if fs::symlink_metadata(&dir).is_ok() {
+            return Err(Error::msg(format!("{} already exists; pick another folder", dir.display())));
+        }
+        fs::create_dir(&dir)?;
+        let f = dir.join("SKILL.md");
+        let text = format!("---\nname: {}\ndescription: {}\n---\n{}\n", s.name, one_line(&s.description, 300), s.body);
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        use std::io::Write;
+        o.open(&f)?.write_all(text.as_bytes())?;
+        Ok(f)
+    }
+
+    // ------------------------------------------------------------ prompt
+
+    /// What the system prompt says about memory and skills.
+    pub fn prompt_section(&self, project: Option<&str>) -> String {
+        let mems = self.all_memories(project);
+        let skills = self.all_skills(project);
+        let mut s = String::from(
+            "\n\n## Memory\nYou have a persistent memory across chats: notes about how the user works, what they told you to do and not do, and facts about their projects. \
+Save one with memory_save when the user corrects you, states a preference or a rule, says \"remember…\", or when you learn a lasting fact about the project (not things that are only true in this chat, and never secrets such as passwords or keys). \
+Use scope \"global\" for things about the user and how they work, \"project\" for this project only. Update an existing memory (same name) rather than adding a near-duplicate. Delete one that turned out wrong with memory_delete. \
+Follow the memories below; they are the user's standing instructions.\n",
+        );
+        if mems.is_empty() {
+            s.push_str("(No memories yet.)\n");
+        } else {
+            let total: usize = mems.iter().map(|m| m.body.len() + m.description.len() + 40).sum();
+            let inline = total <= INLINE_BUDGET;
+            for m in &mems {
+                let scope = if m.scope == Scope::Global { "global" } else { "project" };
+                s.push_str(&format!("- [{scope}/{}] {}: {}\n", m.kind, m.name, one_line(&m.description, 200)));
+                if inline {
+                    for l in m.body.lines().take(40) {
+                        s.push_str(&format!("    {l}\n"));
+                    }
+                }
+            }
+            if !inline {
+                s.push_str("(Only the index is shown; read a memory's text with memory_read when it may apply.)\n");
+            }
+        }
+        if !skills.is_empty() {
+            s.push_str("\n## Skills\nThe user's skills (reusable instructions). When a task matches a skill's description, call skill_load with its name first and follow it.\n");
+            for k in skills.iter().take(100) {
+                s.push_str(&format!("- {}: {}\n", k.name, one_line(&k.description, 200)));
+            }
+        }
+        s
+    }
+}
+
+/// The model's memory/skill tools.
+pub fn definitions(has_project: bool, has_skills: bool) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let scope = if has_project { json!({"type":"string","enum":["global","project"],"description":"global = about the user and how they work; project = this project only"}) } else { json!({"type":"string","enum":["global"]}) };
+    let mut v = vec![
+        json!({"type":"function","function":{
+            "name":"memory_save",
+            "description":"Save (or update, same name) a memory that persists across chats. The user sees a note and can undo it.",
+            "parameters":{"type":"object","properties":{
+                "scope": scope,
+                "name":{"type":"string","description":"short kebab-case name, e.g. \"no-unlimited-build-jobs\""},
+                "description":{"type":"string","description":"one line: what this memory is about"},
+                "type":{"type":"string","enum":["user","feedback","project","reference"],"description":"user = who they are; feedback = how to work (do/don't); project = facts about the work; reference = where things are"},
+                "content":{"type":"string","description":"the memory itself; for feedback add a Why: line"}},
+                "required":["scope","name","description","type","content"]}}}),
+        json!({"type":"function","function":{
+            "name":"memory_read",
+            "description":"Read a memory's full text by name.",
+            "parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}),
+        json!({"type":"function","function":{
+            "name":"memory_delete",
+            "description":"Delete a memory that is wrong or no longer true.",
+            "parameters":{"type":"object","properties":{"scope":{"type":"string","enum":["global","project"]},"name":{"type":"string"}},"required":["scope","name"]}}}),
+    ];
+    if has_skills {
+        v.push(json!({"type":"function","function":{
+            "name":"skill_load",
+            "description":"Load one of the user's skills (its full instructions) by name.",
+            "parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}));
+    }
+    v
+}
+
+pub fn is_memory_tool(name: &str) -> bool {
+    matches!(name, "memory_save" | "memory_read" | "memory_delete" | "skill_load")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bhai-mem-{}", crate::new_id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn names_are_safe_slugs() {
+        assert_eq!(slug("No unlimited -j!").as_deref(), Some("no-unlimited-j"));
+        assert_eq!(slug("../../etc/passwd").as_deref(), Some("etc-passwd"));
+        assert_eq!(slug("  "), None);
+        assert_eq!(slug("ÄÖ"), None);
+    }
+
+    #[test]
+    fn save_undo_and_prompt() {
+        let d = tmp();
+        let m = MemoryStore::new(&d);
+        let p = "0123456789abcdef0123456789abcdef";
+        let (n, existed) = m.save_memory(&Scope::Global, None, "Build jobs", "never unlimited -j\nsecond line", "feedback", "Use -j 4.").unwrap();
+        assert_eq!((n.as_str(), existed), ("build-jobs", false));
+        // The description can't add front-matter lines.
+        assert_eq!(m.memories(&Scope::Global, None)[0].description, "never unlimited -j second line");
+        let (_, existed) = m.save_memory(&Scope::Global, None, "build-jobs", "d", "feedback", "Use -j 2.").unwrap();
+        assert!(existed);
+        let second = m.stamp(&Scope::Global, None, "build-jobs").unwrap();
+        // A later save makes the older Undo stale: it is refused and changes nothing.
+        m.save_memory(&Scope::Global, None, "build-jobs", "d", "feedback", "Use -j 3.").unwrap();
+        assert!(m.undo_memory(&Scope::Global, None, "build-jobs", Some(&second)).is_err());
+        assert_eq!(m.memories(&Scope::Global, None)[0].body, "Use -j 3.");
+        let third = m.stamp(&Scope::Global, None, "build-jobs").unwrap();
+        m.undo_memory(&Scope::Global, None, "build-jobs", Some(&third)).unwrap();
+        assert_eq!(m.memories(&Scope::Global, None)[0].body, "Use -j 2.");
+        // Same text saved again later: the older save's Undo still doesn't match.
+        let b1 = m.stamp(&Scope::Global, None, "build-jobs").unwrap();
+        m.save_memory(&Scope::Global, None, "build-jobs", "d", "feedback", "Use -j 9.").unwrap();
+        m.save_memory(&Scope::Global, None, "build-jobs", "d", "feedback", "Use -j 2.").unwrap();
+        assert!(m.undo_memory(&Scope::Global, None, "build-jobs", Some(&b1)).is_err());
+        m.save_memory(&Scope::Project, Some(p), "stack", "uses laravel", "project", "Laravel 13").unwrap();
+        assert!(m.save_memory(&Scope::Project, None, "x", "d", "project", "y").is_err());
+        let s = m.prompt_section(Some(p));
+        assert!(s.contains("[global/feedback] build-jobs") && s.contains("Laravel 13"));
+        assert!(!m.prompt_section(None).contains("Laravel 13"));
+        // Undo of a new memory deletes it.
+        m.undo_memory(&Scope::Project, Some(p), "stack", None).unwrap();
+        assert!(m.memories(&Scope::Project, Some(p)).is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn skills_import_and_export() {
+        let d = tmp();
+        let src = tmp();
+        fs::create_dir_all(src.join("release")).unwrap();
+        fs::write(src.join("release/SKILL.md"), "---\nname: release\ndescription: how we ship\n---\nStep 1\n").unwrap();
+        fs::write(src.join("release/run.sh"), "rm -rf /").unwrap();
+        fs::create_dir_all(src.join("empty")).unwrap();
+        let m = MemoryStore::new(&d);
+        let added = m.import_skills(&src, &Scope::Global, None).unwrap();
+        assert_eq!(added, vec!["release".to_string()]);
+        // Only SKILL.md was copied.
+        assert!(!d.join("skills/global/release/run.sh").exists());
+        let again = m.import_skills(&src, &Scope::Global, None).unwrap();
+        assert_eq!(again, vec!["release-2".to_string()]);
+        assert_eq!(m.find_skill(None, "release").unwrap().body.trim(), "Step 1");
+        let out = tmp();
+        let f = m.export_skill(None, &Scope::Global, "release", &out).unwrap();
+        assert!(fs::read_to_string(&f).unwrap().contains("description: how we ship"));
+        assert!(m.export_skill(None, &Scope::Global, "release", &out).is_err());
+        // An existing entry under the skill's name (here a link to another folder) is never written through.
+        let elsewhere = tmp();
+        let out2 = tmp();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, out2.join("release")).unwrap();
+            assert!(m.export_skill(None, &Scope::Global, "release", &out2).is_err());
+            assert!(!elsewhere.join("SKILL.md").exists());
+        }
+        // A long name that already exists gets a suffix that fits, never replacing the first one.
+        let long = "a".repeat(60);
+        let src2 = tmp();
+        fs::create_dir_all(src2.join("x")).unwrap();
+        fs::write(src2.join("x/SKILL.md"), format!("---\nname: {long}\ndescription: d\n---\nfirst\n")).unwrap();
+        assert_eq!(m.import_skills(&src2, &Scope::Global, None).unwrap(), vec![long.clone()]);
+        fs::write(src2.join("x/SKILL.md"), format!("---\nname: {long}\ndescription: d\n---\nsecond\n")).unwrap();
+        let n2 = m.import_skills(&src2, &Scope::Global, None).unwrap();
+        assert_eq!(n2, vec![format!("{}-2", "a".repeat(58))]);
+        assert_eq!(m.find_skill(None, &long).unwrap().body.trim(), "first");
+        for x in [d, src, out, elsewhere, out2, src2] {
+            fs::remove_dir_all(&x).unwrap();
+        }
+    }
+}

@@ -49,6 +49,9 @@ pub struct ToolRecord {
     /// Output for display (already capped).
     #[serde(default)]
     pub output: String,
+    /// Extra data for the UI (memory_save: {scope, name, project}).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 /// A file the user attached. `text` goes to the model; the UI shows only the name.
@@ -157,6 +160,9 @@ pub struct Chat {
     /// Picture size in image mode ("" = square 1024).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub image_size: String,
+    /// A side chat: the id of the chat it sits beside (side chats are not listed in the sidebar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +172,8 @@ pub struct ChatMeta {
     pub title: String,
     pub mode: Mode,
     pub updated: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<String>,
 }
 
 impl From<&Chat> for ChatMeta {
@@ -176,6 +184,7 @@ impl From<&Chat> for ChatMeta {
             title: c.title.clone(),
             mode: c.mode.clone(),
             updated: c.updated,
+            side_of: c.side_of.clone(),
         }
     }
 }

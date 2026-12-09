@@ -115,10 +115,13 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const update = (): SettingsUpdate => ({
+  // `from` = what to save (the form by default); `keyToo` = also the API key typed in the form.
+  const update = (from: SettingsView = s, keyToo = true): SettingsUpdate => {
+    const s = from;
+    return {
     base_url: s.base_url,
     model: s.model,
-    api_key: clearKey ? "" : key.trim() ? key.trim() : null,
+    api_key: !keyToo ? null : clearKey ? "" : key.trim() ? key.trim() : null,
     context_override: s.context_override,
     max_output_tokens: s.max_output_tokens,
     temperature: s.temperature,
@@ -133,7 +136,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     idle_unload_mins: s.idle_unload_mins,
     engine_mtp: s.engine_mtp,
     ai_browser: s.ai_browser,
-  });
+  };
+  };
 
   const [tune, setTune] = useState<{ running: boolean; tune: Tune | null } | null>(null);
   const [advanced, setAdvanced] = useState(false);
@@ -397,7 +401,18 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         <h3>Appearance</h3>
         <div className="seg">
           {(["system", "light", "dark"] as const).map((t) => (
-            <button key={t} className={s.theme === t ? "on" : ""} onClick={() => setS({ ...s, theme: t })}>
+            <button
+              key={t}
+              className={s.theme === t ? "on" : ""}
+              onClick={() => {
+                // Applies at once: saved on its own (the rest of the form still waits for Save).
+                setS({ ...s, theme: t });
+                api
+                  .saveSettings({ ...update(initial, false), theme: t })
+                  .then(onSaved)
+                  .catch((e) => setError(errText(e)));
+              }}
+            >
               {t === "system" ? "Match system" : t === "light" ? "Light" : "Dark"}
             </button>
           ))}

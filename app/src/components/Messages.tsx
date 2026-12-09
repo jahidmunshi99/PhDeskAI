@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { Braces, Brain, Camera, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
+import { BookOpen, Braces, Brain, Server, Camera, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
 import type { Message, PendingApproval, ToolCall } from "../lib/types";
 import { Markdown } from "./Markdown";
 
@@ -37,6 +37,14 @@ const ICON: Record<string, LucideIcon> = {
   browser_key: Keyboard,
   browser_console: ScrollText,
   browser_eval: Braces,
+  memory_save: Brain,
+  memory_read: Brain,
+  memory_delete: Brain,
+  skill_load: BookOpen,
+  start_task: SquareTerminal,
+  task_output: SquareTerminal,
+  task_stop: SquareTerminal,
+  server_run: Server,
 };
 
 function ToolIcon({ name }: { name: string }) {
@@ -280,8 +288,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?" };
-const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type", script: "Run" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there." };
+const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type", script: "Run", memory: "Save", server: "Run", server_danger: "Run" };
 
 export function ApprovalCard({
   a,
@@ -336,6 +344,11 @@ export function ApprovalCard({
               Allow this site in this chat
             </button>
           )}
+          {a.kind === "server" && (
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="Read-only commands on this server will not ask again in this chat. Commands that change, delete, stop or restart something still ask every time.">
+              Allow this server in this chat
+            </button>
+          )}
           {a.kind === "edit" && (
             <button className="btn" onClick={() => onAnswer("allow_all")} title="Edits in this chat will no longer ask (until you turn it off or restart BHAI). Commands still ask.">
               Allow all edits in this chat
@@ -345,6 +358,35 @@ export function ApprovalCard({
             Decline…
           </button>
         </div>
+      )}
+    </div>
+  );
+}
+
+/** "Saved to memory: name · Undo" under the answer that saved it. */
+export function MemoryNote({ m, onUndo }: { m: Message; onUndo: () => Promise<void> }) {
+  const [state, setState] = useState<"idle" | "busy" | "undone">("idle");
+  const meta = m.tool?.meta as { name?: string; updated?: boolean } | undefined;
+  if (!meta?.name) return null;
+  return (
+    <div className="memory-note">
+      <Brain size={14} />
+      <span className="grow">
+        {state === "undone" ? `Memory change undone: ${meta.name}` : `${meta.updated ? "Memory updated" : "Saved to memory"}: ${meta.name}`}
+      </span>
+      {state !== "undone" && (
+        <button
+          className="link-btn"
+          disabled={state === "busy"}
+          onClick={() => {
+            setState("busy");
+            onUndo()
+              .then(() => setState("undone"))
+              .catch(() => setState("idle"));
+          }}
+        >
+          Undo
+        </button>
       )}
     </div>
   );

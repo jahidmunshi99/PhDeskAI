@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, AtSign, FileText, FolderOpen, Paperclip, Plus, ScanLine, ListPlus, Square, X } from "lucide-react";
+import { AtSign, CornerDownLeft, FileText, FolderOpen, Paperclip, Plus, ScanLine, ListPlus, Square, X } from "lucide-react";
 import { VoiceButton } from "./VoiceButton";
 import { PopMenu } from "./PopMenu";
 import { api, errText } from "../lib/api";
@@ -29,6 +29,10 @@ interface Props {
   focusKey: string;
   /** The chat draws pictures: the message is the picture's description. */
   imageMode?: boolean;
+  /** Takes @-mentions sent from the Files panel (the main chat's composer). */
+  takesMentions?: boolean;
+  /** Send in a forked chat (a copy of this conversation). */
+  onFork?: (o: Outgoing) => Promise<boolean>;
 }
 
 /** The @word being typed at the caret, if any. */
@@ -39,7 +43,7 @@ function mentionAt(text: string, caret: number): { start: number; query: string 
   return { start: caret - m[2].length - 1, query: m[2] };
 }
 
-export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue }: Props) {
+export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork }: Props) {
   const [text, setText] = useState("");
   const [images, setImages] = useState<DraftImage[]>([]);
   const [files, setFiles] = useState<DraftFile[]>([]);
@@ -54,6 +58,26 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
   useEffect(() => {
     ta.current?.focus();
   }, [focusKey]);
+
+  // "Mention in chat" in the Files panel: adds @path at the end of the draft.
+  useEffect(() => {
+    if (!takesMentions) return;
+    const on = (e: Event) => {
+      const path = (e as CustomEvent<string>).detail;
+      if (typeof path !== "string" || !path) return;
+      setMentioned((m) => new Set(m).add(path));
+      setText((t) => `${t}${t && !/\s$/.test(t) ? " " : ""}@${path} `);
+      requestAnimationFrame(() => {
+        const el = ta.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    };
+    window.addEventListener("bhai-mention", on);
+    return () => window.removeEventListener("bhai-mention", on);
+  }, [takesMentions]);
 
   useEffect(() => {
     const el = ta.current;
@@ -136,12 +160,25 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
     });
   }
 
-  async function send() {
+  /** how: send now (or queue while answering), queue for later, or send in a forked chat. */
+  async function send(how: "send" | "queue" | "fork" = "send") {
     if (busy) return;
     const t = text.trim();
     if (!t && !images.length && !files.length) return;
     const mentions = [...mentioned].filter((p) => text.includes("@" + p));
-    if (running) {
+    if (how === "fork" && onFork) {
+      setBusy(true);
+      const ok = await onFork({ text: t, images: images.map((i) => i.url), files: files.map((f) => ({ name: f.name, text: f.text })), mentions });
+      setBusy(false);
+      if (ok) {
+        setText("");
+        setImages([]);
+        setFiles([]);
+        setMentioned(new Set());
+      }
+      return;
+    }
+    if (running || how === "queue") {
       onQueue({ text: t, images: images.map((i) => i.url), files: files.map((f) => ({ name: f.name, text: f.text })), mentions });
       setText("");
       setImages([]);
@@ -290,14 +327,27 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void send();
+              // ⌥⌘↵ forked chat, ⌘↵ queue for later, ↵ send.
+              void send((e.metaKey || e.ctrlKey) && e.altKey && onFork ? "fork" : (e.metaKey || e.ctrlKey) && running ? "queue" : "send");
             }
           }}
         />
         {running && (text.trim() || images.length > 0 || files.length > 0) && (
-          <button className="btn send-btn" aria-label="Queue message" title="Send when this answer ends (Enter)" onClick={() => void send()}>
-            <ListPlus size={16} />
-          </button>
+          <div className="send-wrap">
+            <button className="send-key" aria-label="Queue message" onClick={() => void send("queue")}>
+              <ListPlus size={16} />
+            </button>
+            <div className="send-menu" role="menu" aria-label="Send options">
+              <button role="menuitem" onClick={() => void send("queue")}>
+                <span className="grow">Queue for later</span> <kbd>↵ ⌘↵</kbd>
+              </button>
+              {onFork && (
+                <button role="menuitem" onClick={() => void send("fork")}>
+                  <span className="grow">Send in a forked chat</span> <kbd>⌥⌘↵</kbd>
+                </button>
+              )}
+            </div>
+          </div>
         )}
         {running ? (
           <button className="icon-btn stop-sq" aria-label="Stop" title="Stop (Esc)" onClick={onStop}>
@@ -305,9 +355,24 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           </button>
         ) : (
           (text.trim() || images.length > 0 || files.length > 0) && (
-            <button className="btn primary send-btn" aria-label="Send" title="Send (Enter)" onClick={() => void send()} disabled={busy}>
-              <ArrowUp size={16} />
-            </button>
+            <div className="send-wrap">
+              <button className="send-key" aria-label="Send" onClick={() => void send()} disabled={busy}>
+                <CornerDownLeft size={16} />
+              </button>
+              <div className="send-menu" role="menu" aria-label="Send options">
+                <button role="menuitem" onClick={() => void send()}>
+                  <span className="grow">Send</span> <kbd>↵</kbd>
+                </button>
+                <button role="menuitem" onClick={() => void send("queue")} disabled title="Queues while an answer is running (⌘↵)">
+                  <span className="grow">Queue for later</span> <kbd>⌘↵</kbd>
+                </button>
+                {onFork && (
+                  <button role="menuitem" onClick={() => void send("fork")}>
+                    <span className="grow">Send in a forked chat</span> <kbd>⌥⌘↵</kbd>
+                  </button>
+                )}
+              </div>
+            </div>
           )
         )}
         <VoiceButton

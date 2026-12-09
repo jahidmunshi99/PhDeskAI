@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 mod browser_host;
 mod chrome_link;
 mod engine_host;
+mod terminal;
 mod updater;
 
 use bhai_core::agent::{self, Approvals, Decision, Event, Host, RunCtx};
@@ -68,6 +69,13 @@ struct AppState {
     /// Set while the speech model downloads (Stop cancels it).
     voice_dl: Mutex<Option<CancellationToken>>,
     model_dl: Mutex<Option<CancellationToken>>,
+    /// Long-running commands the AI started (Background tasks panel); all stopped on quit.
+    tasks: Arc<bhai_core::tasks::Tasks>,
+    /// Memory and skills (global + per project).
+    memory: Arc<bhai_core::memory::MemoryStore>,
+    servers: Arc<bhai_core::servers::Servers>,
+    /// Held while side chats are listed+deleted with their main chat, or one is created.
+    sides: std::sync::Mutex<()>,
 }
 
 /// Set once the app is built, so engine status changes can reach the window and the tray.
@@ -129,6 +137,13 @@ impl Host for ChannelHost {
         // "done" is sent by start_run itself, after the slot is freed and any restore is saved, so the
         // UI never reloads a chat that is still being written.
         if matches!(e, Event::Done) {
+            return;
+        }
+        if matches!(e, Event::Tasks) {
+            if let Some(app) = APP.get() {
+                use tauri::Emitter;
+                let _ = app.emit("tasks-changed", ());
+            }
             return;
         }
         if let Event::Error { text } = &e {
@@ -535,6 +550,315 @@ async fn add_project(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdRe
     Ok(Some(p))
 }
 
+/// "Send in a forked chat": a new chat holding a copy of this one's conversation.
+#[tauri::command]
+fn fork_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
+    let src = state.store.load_chat(&id).map_err(e2s)?;
+    let mut c = src.clone();
+    c.id = new_id();
+    c.title = format!("{} (fork)", src.title.chars().take(80).collect::<String>());
+    c.created = now_ms();
+    c.updated = now_ms();
+    c.side_of = None;
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
+}
+
+#[tauri::command]
+fn rename_project(state: State<'_, AppState>, id: String, name: String) -> CmdResult<Project> {
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+    if name.is_empty() {
+        return Err("The name is empty.".into());
+    }
+    let mut projects = state.projects.lock().unwrap();
+    let mut next = projects.clone();
+    let p = next.iter_mut().find(|p| p.id == id).ok_or("That project is no longer in BHAI.")?;
+    p.name = name;
+    let out = p.clone();
+    state.store.save_projects(&next).map_err(e2s)?;
+    *projects = next;
+    Ok(out)
+}
+
+/// Files panel: one folder of a project (inside it only).
+#[tauri::command]
+async fn files_list(state: State<'_, AppState>, project_id: String, path: String) -> CmdResult<Vec<bhai_core::tools::DirEntry>> {
+    let p = project_by_id(&state, &Some(project_id))?.ok_or("No project.")?;
+    tokio::task::spawn_blocking(move || {
+        let root = ProjectRoot::new(&p.path).map_err(e2s)?;
+        bhai_core::tools::list_dir(&root, &path).map_err(e2s)
+    })
+    .await
+    .map_err(e2s)?
+}
+
+/// Files panel: a project file's text.
+#[tauri::command]
+async fn files_read(state: State<'_, AppState>, project_id: String, path: String) -> CmdResult<String> {
+    let p = project_by_id(&state, &Some(project_id))?.ok_or("No project.")?;
+    tokio::task::spawn_blocking(move || {
+        let root = ProjectRoot::new(&p.path).map_err(e2s)?;
+        bhai_core::tools::view_file(&root, &path).map_err(e2s)
+    })
+    .await
+    .map_err(e2s)?
+}
+
+#[derive(Serialize)]
+struct SearchHit {
+    id: String,
+    title: String,
+    project_id: Option<String>,
+    updated: i64,
+    /// A short piece of the matching message ("" when the title matched).
+    snippet: String,
+}
+
+/// Search: chat titles and message text, newest first (at most 50).
+#[tauri::command]
+async fn search_chats(state: State<'_, AppState>, query: String) -> CmdResult<Vec<SearchHit>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut metas = store.list_chats().map_err(e2s)?;
+        metas.sort_by(|a, b| b.updated.cmp(&a.updated));
+        let mut out = Vec::new();
+        for m in metas {
+            if out.len() >= 50 {
+                break;
+            }
+            let mut snippet = None;
+            if m.title.to_lowercase().contains(&q) {
+                snippet = Some(String::new());
+            } else if let Ok(c) = store.load_chat(&m.id) {
+                for msg in c.messages.iter().filter(|x| matches!(x.role, Role::User | Role::Assistant)) {
+                    let low = msg.content.to_lowercase();
+                    if let Some(i) = low.find(&q) {
+                        // Map the byte index in the lowercased text back by chars (lowercasing can change lengths).
+                        let ci = low[..i].chars().count();
+                        let chars: Vec<char> = msg.content.chars().collect();
+                        let a = ci.saturating_sub(40);
+                        let b = (ci + q.chars().count() + 80).min(chars.len());
+                        let s: String = chars[a.min(chars.len())..b].iter().collect();
+                        snippet = Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, s.split_whitespace().collect::<Vec<_>>().join(" "), if b < chars.len() { "…" } else { "" }));
+                        break;
+                    }
+                }
+            }
+            if let Some(snippet) = snippet {
+                out.push(SearchHit { id: m.id, title: m.title, project_id: m.project_id, updated: m.updated, snippet });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(e2s)?
+}
+
+/// Terminal panel: a new shell in the project folder (or the home folder for a plain chat).
+#[tauri::command]
+fn term_open(app: tauri::AppHandle, state: State<'_, AppState>, terms: State<'_, terminal::Terminals>, project_id: Option<String>, cols: u16, rows: u16) -> CmdResult<String> {
+    let cwd = match project_by_id(&state, &project_id)? {
+        Some(p) => PathBuf::from(p.path),
+        None => dirs::home_dir().ok_or("No home folder.")?,
+    };
+    terms.open(&app, &cwd, cols, rows)
+}
+
+#[tauri::command]
+fn term_write(terms: State<'_, terminal::Terminals>, id: String, data: String) -> CmdResult<()> {
+    terms.write(&id, &data)
+}
+
+#[tauri::command]
+fn term_resize(terms: State<'_, terminal::Terminals>, id: String, cols: u16, rows: u16) -> CmdResult<()> {
+    terms.resize(&id, cols, rows)
+}
+
+#[tauri::command]
+fn term_buffer(terms: State<'_, terminal::Terminals>, id: String) -> CmdResult<String> {
+    terms.buffer(&id)
+}
+
+#[tauri::command]
+fn term_list(terms: State<'_, terminal::Terminals>) -> Vec<terminal::TermInfo> {
+    terms.list()
+}
+
+#[tauri::command]
+fn term_close(terms: State<'_, terminal::Terminals>, id: String) {
+    terms.close(&id);
+}
+
+fn scope_of(s: &str) -> bhai_core::memory::Scope {
+    if s == "project" { bhai_core::memory::Scope::Project } else { bhai_core::memory::Scope::Global }
+}
+
+/// The project id for project scope (checked to be a known project).
+fn scope_project(state: &AppState, scope: &str, project_id: Option<String>) -> CmdResult<Option<String>> {
+    if scope != "project" {
+        return Ok(None);
+    }
+    Ok(project_by_id(state, &project_id)?.map(|p| p.id))
+}
+
+#[derive(Serialize)]
+struct MemoryLists {
+    memories: Vec<bhai_core::memory::Memory>,
+    skills: Vec<bhai_core::memory::Skill>,
+}
+
+#[tauri::command]
+fn memory_list(state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<MemoryLists> {
+    let p = scope_project(&state, &scope, project_id)?;
+    let sc = scope_of(&scope);
+    Ok(MemoryLists { memories: state.memory.memories(&sc, p.as_deref()), skills: state.memory.skills(&sc, p.as_deref()) })
+}
+
+#[tauri::command]
+fn memory_save(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, description: String, kind: String, body: String) -> CmdResult<String> {
+    let p = scope_project(&state, &scope, project_id)?;
+    state.memory.save_memory(&scope_of(&scope), p.as_deref(), &name, &description, &kind, &body).map(|r| r.0).map_err(e2s)
+}
+
+#[tauri::command]
+fn memory_delete(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String) -> CmdResult<()> {
+    let p = scope_project(&state, &scope, project_id)?;
+    state.memory.delete_memory(&scope_of(&scope), p.as_deref(), &name).map(|_| ()).map_err(e2s)
+}
+
+#[tauri::command]
+fn memory_undo(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, stamp: Option<String>) -> CmdResult<()> {
+    let p = scope_project(&state, &scope, project_id)?;
+    // Undo comes from a chat note: it needs the stamp of the save it undoes.
+    let stamp = stamp.ok_or("this note can no longer undo; edit the memory in Memory & skills")?;
+    state.memory.undo_memory(&scope_of(&scope), p.as_deref(), &name, Some(&stamp)).map_err(e2s)
+}
+
+#[tauri::command]
+fn skill_save(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, description: String, body: String) -> CmdResult<String> {
+    let p = scope_project(&state, &scope, project_id)?;
+    state.memory.save_skill(&scope_of(&scope), p.as_deref(), &name, &description, &body).map_err(e2s)
+}
+
+#[tauri::command]
+fn skill_delete(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String) -> CmdResult<()> {
+    let p = scope_project(&state, &scope, project_id)?;
+    state.memory.delete_skill(&scope_of(&scope), p.as_deref(), &name).map_err(e2s)
+}
+
+/// Import skills from a folder the user picks (native dialog). Returns the names added ([] = cancelled).
+#[tauri::command]
+async fn skill_import(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Vec<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let p = scope_project(&state, &scope, project_id)?;
+    let mut d = app.dialog().file().set_title("Import skills: pick a skill folder, or a folder of skills (e.g. ~/.claude/skills)");
+    if let Some(home) = dirs::home_dir() {
+        let claude = home.join(".claude").join("skills");
+        d = d.set_directory(if claude.is_dir() { claude } else { home });
+    }
+    let Some(fp) = d.blocking_pick_folder() else { return Ok(vec![]) };
+    let path = fp.into_path().map_err(e2s)?;
+    let mem = state.memory.clone();
+    let sc = scope_of(&scope);
+    tokio::task::spawn_blocking(move || mem.import_skills(&path, &sc, p.as_deref())).await.map_err(e2s)?.map_err(e2s)
+}
+
+// ------------------------------------------------------------ SSH servers
+
+#[derive(Serialize)]
+struct ServersView {
+    servers: Vec<bhai_core::servers::Server>,
+    keys: Vec<bhai_core::servers::KeyInfo>,
+}
+
+#[tauri::command]
+fn servers_list(state: State<'_, AppState>) -> CmdResult<ServersView> {
+    Ok(ServersView { servers: state.servers.list(), keys: state.servers.keys() })
+}
+
+#[tauri::command]
+fn server_save(state: State<'_, AppState>, server: bhai_core::servers::Server, old: Option<String>) -> CmdResult<bhai_core::servers::Server> {
+    state.servers.save(server, old.as_deref()).map_err(e2s)
+}
+
+#[tauri::command]
+fn server_delete(state: State<'_, AppState>, name: String) -> CmdResult<()> {
+    state.servers.delete(&name).map_err(e2s)
+}
+
+#[tauri::command]
+fn ssh_key_generate(state: State<'_, AppState>, name: String) -> CmdResult<bhai_core::servers::KeyInfo> {
+    state.servers.generate_key(&name).map_err(e2s)
+}
+
+#[tauri::command]
+fn ssh_key_delete(state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    state.servers.delete_key(&path).map_err(e2s)
+}
+
+/// "Other key file…": the user picks a private key (native dialog, starting in ~/.ssh). Never copied.
+#[tauri::command]
+async fn ssh_key_pick(app: tauri::AppHandle) -> CmdResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut d = app.dialog().file().set_title("Pick the private key file (not the .pub)");
+    if let Some(home) = dirs::home_dir() {
+        let ssh = home.join(".ssh");
+        d = d.set_directory(if ssh.is_dir() { ssh } else { home });
+    }
+    let Some(fp) = d.blocking_pick_file() else { return Ok(None) };
+    Ok(Some(fp.into_path().map_err(e2s)?.to_string_lossy().into_owned()))
+}
+
+/// "Test connection": logs in and runs a harmless echo (the user's own click: no approval card).
+#[tauri::command]
+async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<String> {
+    let srv = state.servers.get(&name).ok_or("no such server")?;
+    let line = bhai_core::servers::Servers::ssh_command(&srv, "echo BHAI-OK; uname -sr");
+    let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+    let out = tokio::task::spawn_blocking(move || bhai_core::shell::run(&line, &cwd, std::time::Duration::from_secs(25), &Default::default())).await.map_err(e2s)?.map_err(e2s)?;
+    if out.output.contains("BHAI-OK") && out.exit_code == Some(0) {
+        Ok(out.output.lines().filter(|l| !l.contains("BHAI-OK") && !l.trim().is_empty()).last().unwrap_or("").trim().to_string())
+    } else if out.timed_out {
+        Err("No answer within 25 seconds (host, port or firewall?)".into())
+    } else {
+        Err(out.output.trim().chars().take(600).collect::<String>())
+    }
+}
+
+/// Export a skill as <folder>/<name>/SKILL.md (native folder dialog). Returns the file written, or None.
+#[tauri::command]
+async fn skill_export(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String) -> CmdResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let p = scope_project(&state, &scope, project_id)?;
+    let Some(fp) = app.dialog().file().set_title("Export skill: pick a folder (it gets a folder with SKILL.md)").blocking_pick_folder() else { return Ok(None) };
+    let path = fp.into_path().map_err(e2s)?;
+    state.memory.export_skill(p.as_deref(), &scope_of(&scope), &name, &path).map(|f| Some(f.to_string_lossy().into_owned())).map_err(e2s)
+}
+
+#[tauri::command]
+fn tasks_list(state: State<'_, AppState>) -> Vec<bhai_core::tasks::TaskView> {
+    state.tasks.list()
+}
+
+#[tauri::command]
+fn task_output(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    state.tasks.get(&id).map(|t| t.tail(256 * 1024)).ok_or_else(|| "That task is gone.".into())
+}
+
+#[tauri::command]
+fn task_stop(state: State<'_, AppState>, id: String) {
+    state.tasks.stop(&id);
+}
+
+#[tauri::command]
+fn task_forget(state: State<'_, AppState>, id: String) {
+    state.tasks.forget(&id);
+}
+
 #[tauri::command]
 fn remove_project(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let mut projects = state.projects.lock().unwrap();
@@ -562,13 +886,20 @@ fn get_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
 }
 
 #[tauri::command]
-fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option<Mode>) -> CmdResult<Chat> {
+fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option<Mode>, side_of: Option<String>) -> CmdResult<Chat> {
     let project = project_by_id(&state, &project_id)?;
+    let side_of = side_of.filter(|s| bhai_core::store::valid_id(s));
+    // A side chat is made only for a main chat that exists (or the start page), never during its deletion.
+    let _sides = state.sides.lock().unwrap();
+    if let Some(o) = &side_of {
+        if o.chars().any(|c| c != '0') && state.store.load_chat(o).is_err() {
+            return Err("that chat no longer exists".into());
+        }
+    }
     let default_mode = state.settings.lock().unwrap().default_mode.clone();
     let c = Chat {
         id: new_id(),
         project_id: project.map(|p| p.id),
-        title: "New chat".into(),
         mode: mode.unwrap_or(default_mode),
         effort: None,
         created: now_ms(),
@@ -578,6 +909,8 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
         overview: None,
         image_mode: false,
         image_size: String::new(),
+        title: if side_of.is_some() { "Side chat".into() } else { "New chat".into() },
+        side_of,
     };
     state.store.save_chat(&c).map_err(e2s)?;
     Ok(c)
@@ -707,8 +1040,31 @@ fn rename_chat(state: State<'_, AppState>, id: String, title: String) -> CmdResu
 #[tauri::command]
 fn delete_chat(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let _slot = reserve(&state, &id, "Stop this chat before deleting it.")?;
+    // Its side chats go with it (they are not listed anywhere else): all of them stopped first, or nothing goes.
+    let _sides = state.sides.lock().unwrap();
+    let sides: Vec<String> = state.store.list_chats().map_err(e2s)?.into_iter().filter(|c| c.side_of.as_deref() == Some(id.as_str())).map(|c| c.id).collect();
+    let mut held = Vec::new();
+    for s in &sides {
+        held.push(reserve(&state, s, "Its side chat is still answering: stop it first.")?);
+    }
     state.engine.forget_chat(&id);
-    state.store.delete_chat(&id).map_err(e2s)
+    state.store.delete_chat(&id).map_err(e2s)?;
+    for s in &sides {
+        state.engine.forget_chat(s);
+        let _ = state.store.delete_chat(s);
+    }
+    drop(held);
+    Ok(())
+}
+
+/// "Open in main view": a side chat becomes an ordinary chat (listed, kept when its old main chat is deleted).
+#[tauri::command]
+fn promote_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &id, "Stop the side chat before opening it in the main view.")?;
+    let mut c = state.store.load_chat(&id).map_err(e2s)?;
+    c.side_of = None;
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
 }
 
 #[derive(Deserialize)]
@@ -830,6 +1186,10 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         sites: state.sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         chrome_sites: state.chrome_sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         last_browser: state.last_browser.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
+        tasks: Some(state.tasks.clone()),
+        memory: Some(state.memory.clone()),
+        tainted: Default::default(),
+        servers: Some(state.servers.clone()),
     };
     slot.armed = false;
     let done_channel = channel.clone();
@@ -994,6 +1354,12 @@ async fn send_message(
         let name: String = a.name.chars().take(200).collect();
         let text: String = a.text.chars().take(MAX_ATTACH_CHARS).collect();
         msg.attachments.push(Attachment { name, text });
+    }
+    // "/skill-name …" at the start: the skill's instructions go with the message.
+    if let Some(word) = msg.content.strip_prefix('/').and_then(|r| r.split_whitespace().next()) {
+        if let Some(sk) = state.memory.find_skill(project.as_ref().map(|p| p.id.as_str()), word) {
+            msg.attachments.push(Attachment { name: format!("Skill: {}", sk.name), text: format!("The user invoked the skill \"{}\". Follow these instructions:\n{}", sk.name, sk.body) });
+        }
     }
     if !mentions.is_empty() {
         let Some(p) = &project else { return Err("@-mentions need a project.".into()) };
@@ -1393,6 +1759,10 @@ pub fn run() {
         }))
     };
     let state = AppState {
+        tasks: bhai_core::tasks::Tasks::new(),
+        memory: Arc::new(bhai_core::memory::MemoryStore::new(&data_root())),
+        sides: Default::default(),
+        servers: Arc::new(bhai_core::servers::Servers::new(&data_root())),
         heavy: Arc::new(tokio::sync::RwLock::new(())),
         usage,
         store,
@@ -1453,6 +1823,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
+        .manage(terminal::Terminals::default())
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             app.manage(browser_host::BrowserHost::new(app.handle().clone()));
@@ -1481,6 +1852,37 @@ pub fn run() {
         })
         .invoke_handler(only_main(tauri::generate_handler![
             app_info,
+            rename_project,
+            fork_chat,
+            promote_chat,
+            servers_list,
+            server_save,
+            server_delete,
+            ssh_key_generate,
+            ssh_key_delete,
+            ssh_key_pick,
+            server_test,
+            memory_list,
+            memory_save,
+            memory_delete,
+            memory_undo,
+            skill_save,
+            skill_delete,
+            skill_import,
+            skill_export,
+            term_open,
+            term_write,
+            term_resize,
+            term_buffer,
+            term_list,
+            term_close,
+            files_list,
+            files_read,
+            search_chats,
+            tasks_list,
+            task_output,
+            task_stop,
+            task_forget,
             chrome_state,
             chrome_setup,
             get_settings,
@@ -1554,6 +1956,8 @@ pub fn run() {
             }
             // Quit frees the model's memory before the process ends (a crash frees it via the engine's guard).
             if let tauri::RunEvent::Exit = event {
+                app.state::<AppState>().tasks.stop_all();
+                app.state::<terminal::Terminals>().close_all();
                 let engine = app.state::<AppState>().engine.clone();
                 // Bounded: quitting never hangs on the engine. If this times out the guard still stops the
                 // server when BHAI's process ends (its pipe closes).

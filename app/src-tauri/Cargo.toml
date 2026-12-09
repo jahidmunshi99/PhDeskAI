@@ -28,6 +28,7 @@ dirs.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 base64 = "0.22"
+portable-pty = "0.9"
 
 # cfg(desktop) is not a Cargo predicate; list the platforms.
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
@@ -40,3 +41,6 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError"] }
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSImageRep", "NSBitmapImageRep"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "objc2-app-kit", "block2"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

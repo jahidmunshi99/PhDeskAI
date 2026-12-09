@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::context;
 use crate::llm::{self, Delta, ModelInfo};
-use crate::model::{Chat, Message, Mode, Project, Role, Settings, Summary};
+use crate::model::{Chat, Message, Mode, Project, Role, Settings, Summary, ToolStatus};
 use crate::paths::ProjectRoot;
 use crate::tools::{self, Planned, ToolOutcome};
 use crate::{Error, Result};
@@ -50,6 +50,8 @@ pub enum Event {
     Progress { text: String },
     Error { text: String },
     Done,
+    /// The background-task list changed.
+    Tasks,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +132,15 @@ pub struct RunCtx {
     /// Set when an image model is installed: a `make_image` call leaves its request here, and the answer
     /// ends so the app can unload the chat model and draw the picture.
     pub image: Option<Arc<std::sync::Mutex<Option<crate::image::ImageRequest>>>>,
+    /// Background tasks (long-running commands), when the app keeps them.
+    pub tasks: Option<Arc<crate::tasks::Tasks>>,
+    /// Memory and skills, when the app keeps them.
+    pub memory: Option<Arc<crate::memory::MemoryStore>>,
+    /// Set once this run has read text from outside (web pages): from then on a memory_save asks first,
+    /// so a page cannot plant lasting instructions.
+    pub tainted: Arc<AtomicBool>,
+    /// The user's SSH servers, when the app keeps them.
+    pub servers: Option<Arc<crate::servers::Servers>>,
 }
 
 /// What the system prompt says about the browsers.
@@ -211,6 +222,11 @@ pub async fn run(host: Arc<dyn Host>, client: reqwest::Client, settings: Setting
 }
 
 async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat: &mut Chat, project: Option<&Project>, rc: &RunCtx) -> Result<()> {
+    // Anything a tool brought in (files, command output, web pages), in this chat so far, is text the user
+    // didn't write: once there is any, memory changes ask first, so it can't plant standing instructions.
+    if chat.messages.iter().any(|m| m.tool.as_ref().is_some_and(|t| !crate::memory::is_memory_tool(&t.name))) {
+        rc.tainted.store(true, Ordering::SeqCst);
+    }
     let model = pick_model(client, s).await?;
     let ctx = ctx_len(s, &model);
     let vision = model.vision.unwrap_or(true);
@@ -227,7 +243,10 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         });
         context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), os_name(), browser_info(rc))
     };
-    let mut system = make_system(chat);
+    let pid = project.map(|p| p.id.clone());
+    let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() };
+    let mem_text = |pid: &Option<String>| rc.memory.as_ref().map(|m| m.prompt_section(pid.as_deref())).unwrap_or_default() + &srv_text;
+    let mut system = make_system(chat) + &mem_text(&pid);
     let tool_defs = {
         let mut defs: Vec<Value> = root.as_ref().map(|_| tools::definitions(&chat.mode)).and_then(|v| v.as_array().cloned()).unwrap_or_default();
         if rc.browser.is_some() || rc.chrome.is_some() {
@@ -235,6 +254,15 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         }
         if rc.image.is_some() {
             defs.push(crate::image::definition());
+        }
+        if rc.tasks.is_some() && root.is_some() && chat.mode == Mode::Work {
+            defs.extend(crate::tasks::definitions());
+        }
+        if chat.mode == Mode::Work && rc.servers.as_ref().is_some_and(|x| !x.list().is_empty()) {
+            defs.push(crate::servers::definition());
+        }
+        if let Some(m) = &rc.memory {
+            defs.extend(crate::memory::definitions(pid.is_some(), !m.all_skills(pid.as_deref()).is_empty()));
         }
         (!defs.is_empty()).then(|| Value::Array(defs))
     };
@@ -255,7 +283,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 host.emit(Event::Notice { text: "The chat is near the model's context limit; summarising older messages (auto-compact)…".into() });
                 match compact_upto(client, s, &model, chat, last_user, &rc.cancel).await {
                     Ok(()) => {
-                        system = make_system(chat);
+                        system = make_system(chat) + &mem_text(&pid);
                         host.save(chat)?;
                         host.emit(Event::Compacted { upto: last_user });
                         built = context::build(chat, &system, ctx, s.max_output_tokens, vision);
@@ -324,6 +352,9 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 push_and_save(host, chat, t);
                 continue;
             }
+            if !crate::memory::is_memory_tool(&call.name) {
+                rc.tainted.store(true, Ordering::SeqCst);
+            }
             let outcome = if call.name == "make_image" {
                 match &rc.image {
                     Some(slot) => make_image_call(&call.arguments, slot),
@@ -331,9 +362,19 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 }
             } else if crate::browser::is_browser_tool(&call.name) {
                 run_browser(host, &call.name, &call.arguments, rc).await
+            } else if crate::memory::is_memory_tool(&call.name) {
+                memory_call(host, &call.name, &call.arguments, pid.as_deref(), rc).await
+            } else if call.name == "task_output" || call.name == "task_stop" {
+                task_call(&call.name, &call.arguments, &chat.id, rc)
+            } else if call.name == "server_run" {
+                if chat.mode == Mode::Work {
+                    server_call(host, &call.arguments, s, rc).await
+                } else {
+                    ToolOutcome::err(&call.name, "Run on server".into(), "server commands need Work mode".into())
+                }
             } else {
                 match root.as_ref() {
-                    Some(root) => run_one(host, root, &chat.mode, s, &call.name, &call.arguments, rc).await,
+                    Some(root) => run_one(host, root, &chat.mode, s, &call.name, &call.arguments, rc, &chat.id).await,
                     None => ToolOutcome::err(&call.name, call.name.clone(), "no project folder is open in this chat, so file tools are not available".into()),
                 }
             };
@@ -416,7 +457,8 @@ async fn ask_full(host: &dyn Host, rc: &RunCtx, kind: &str, summary: &str, diff:
     d
 }
 
-async fn run_one(host: &dyn Host, root: &ProjectRoot, mode: &Mode, s: &Settings, name: &str, args: &str, rc: &RunCtx) -> ToolOutcome {
+#[allow(clippy::too_many_arguments)]
+async fn run_one(host: &dyn Host, root: &ProjectRoot, mode: &Mode, s: &Settings, name: &str, args: &str, rc: &RunCtx, chat_id: &str) -> ToolOutcome {
     // Planning walks/reads files: keep it off the async workers, and let Stop interrupt long walks.
     let planned = {
         let (root, mode, n, args, cancel, t) = (root.clone(), mode.clone(), name.to_string(), args.to_string(), rc.cancel.clone(), s.command_timeout_secs);
@@ -454,7 +496,7 @@ async fn run_one(host: &dyn Host, root: &ProjectRoot, mode: &Mode, s: &Settings,
             }
             out
         }
-        Planned::Command { command, timeout_secs, summary } => {
+        Planned::Command { command, timeout_secs, summary, background } => {
             // Running a file this chat wrote itself: Auto cannot judge what is inside, so it asks.
             let runs_own = {
                 let w = &rc.sites.lock().unwrap().written;
@@ -481,6 +523,34 @@ async fn run_one(host: &dyn Host, root: &ProjectRoot, mode: &Mode, s: &Settings,
                 Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
             }
             let cwd = root.path().to_path_buf();
+            if rc.cancel.is_cancelled() {
+                return ToolOutcome::denied(name, summary, "Stopped by the user.");
+            }
+            if background {
+                let Some(tasks) = rc.tasks.clone() else { return ToolOutcome::err(name, summary, "background tasks are not available here".into()) };
+                let title = summary.clone();
+                let (chat_id, c2, stop) = (chat_id.to_string(), command.clone(), rc.cancel.clone());
+                let started = tokio::task::spawn_blocking(move || tasks.start(&chat_id, &c2, &title, &cwd, &stop)).await;
+                let task = match started {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(e)) => return ToolOutcome::err(name, summary, e.to_string()),
+                    Err(e) => return ToolOutcome::err(name, summary, format!("task failed: {e}")),
+                };
+                // Give it a moment to print its first lines (or fail right away).
+                for _ in 0..30 {
+                    if !task.running() || rc.cancel.is_cancelled() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                host.emit(Event::Tasks);
+                let text = crate::tasks::report(&task, 6_000);
+                let mut o = ToolOutcome::ok(name, summary, format!("{text}\nIt keeps running; read it with task_output, stop it with task_stop. The user sees it in Background tasks."), format!("$ {command}\n{text}"));
+                if !task.running() && task.view().exit_code != Some(0) {
+                    o.record.status = ToolStatus::Error;
+                }
+                return o;
+            }
             let cancel = rc.cancel.child_token();
             let shown = command.clone();
             let res = tokio::task::spawn_blocking(move || crate::shell::run(&command, &cwd, Duration::from_secs(timeout_secs as u64), &cancel)).await;
@@ -1165,4 +1235,142 @@ async fn compact_upto(client: &reqwest::Client, s: &Settings, model: &ModelInfo,
     chat.overview = None;
     chat.updated = crate::now_ms();
     Ok(())
+}
+
+/// task_output / task_stop: only tasks this chat started.
+fn task_call(name: &str, args: &str, chat_id: &str, rc: &RunCtx) -> ToolOutcome {
+    let id = serde_json::from_str::<Value>(args).ok().and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string)).unwrap_or_default();
+    let summary = if name == "task_stop" { format!("Stop task {id}") } else { format!("Read task {id}") };
+    let Some(tasks) = &rc.tasks else { return ToolOutcome::err(name, summary, "background tasks are not available here".into()) };
+    let Some(t) = tasks.of_chat(chat_id).remove(id.trim()) else {
+        return ToolOutcome::err(name, summary, format!("no background task `{id}` was started in this chat"));
+    };
+    if name == "task_stop" {
+        tasks.stop(&t.id);
+    }
+    let text = crate::tasks::report(&t, if name == "task_stop" { 2_000 } else { 12_000 });
+    ToolOutcome::ok(name, summary, text.clone(), text)
+}
+
+/// memory_save / memory_read / memory_delete / skill_load.
+async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&str>, rc: &RunCtx) -> ToolOutcome {
+    use crate::memory::Scope;
+    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let Some(m) = rc.memory.clone() else { return ToolOutcome::err(name, name.into(), "memory is not available here".into()) };
+    let scope = if g("scope") == "project" { Scope::Project } else { Scope::Global };
+    let scope_word = if scope == Scope::Project { "project" } else { "global" };
+    match name {
+        "memory_save" => {
+            let (n, desc, kind, content) = (g("name"), g("description"), g("type"), g("content"));
+            let shown = crate::memory::slug(&n).unwrap_or_else(|| n.clone());
+            let summary = format!("Saved to memory: {shown}");
+            // After tools brought in outside text, a memory could carry its instructions into every later chat: ask.
+            if rc.tainted.load(Ordering::SeqCst) {
+                let preview = format!("{scope_word} memory \"{shown}\" ({kind})\n{desc}\n\n{content}");
+                let d = ask(host, rc, "memory", &format!("Save to memory: {shown}"), None, Some(preview), &|| false).await;
+                if let Decision::Deny(r) = d {
+                    return ToolOutcome::denied(name, format!("Memory not saved: {shown}"), &r);
+                }
+            }
+            let (m2, p2, sc) = (m.clone(), project.map(str::to_string), scope.clone());
+            let res = tokio::task::spawn_blocking(move || m2.save_memory(&sc, p2.as_deref(), &n, &desc, &kind, &content)).await;
+            match res {
+                Ok(Ok((saved, existed))) => {
+                    let mut o = ToolOutcome::ok(name, format!("{} memory: {saved}", if existed { "Updated" } else { "Saved to" }), format!("Saved ({scope_word} memory \"{saved}\")."), String::new());
+                    let stamp = m.stamp(&scope, project, &saved);
+                    o.record.meta = Some(json!({"scope": scope_word, "name": saved, "project": project, "updated": existed, "stamp": stamp}));
+                    o
+                }
+                Ok(Err(e)) => ToolOutcome::err(name, summary, e.to_string()),
+                Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+            }
+        }
+        "memory_read" => {
+            let n = crate::memory::slug(&g("name")).unwrap_or_default();
+            match m.all_memories(project).into_iter().find(|x| x.name == n) {
+                Some(x) => ToolOutcome::ok(name, format!("Read memory: {n}"), format!("{}\n{}", x.description, x.body), x.body.clone()),
+                None => ToolOutcome::err(name, format!("Read memory: {n}"), "no memory with that name".into()),
+            }
+        }
+        "memory_delete" => {
+            let n = g("name");
+            if rc.tainted.load(Ordering::SeqCst) {
+                let shown = crate::memory::slug(&n).unwrap_or_else(|| n.clone());
+                let d = ask(host, rc, "memory", &format!("Delete memory: {shown}"), None, Some(format!("Delete the {scope_word} memory \"{shown}\"?")), &|| false).await;
+                if let Decision::Deny(r) = d {
+                    return ToolOutcome::denied(name, format!("Memory not deleted: {shown}"), &r);
+                }
+            }
+            match m.delete_memory(&scope, project, &n) {
+                Ok(true) => ToolOutcome::ok(name, format!("Deleted memory: {n}"), "Deleted.".into(), String::new()),
+                Ok(false) => ToolOutcome::err(name, format!("Delete memory: {n}"), "no memory with that name in that scope".into()),
+                Err(e) => ToolOutcome::err(name, format!("Delete memory: {n}"), e.to_string()),
+            }
+        }
+        _ => {
+            let n = g("name");
+            match m.find_skill(project, &n) {
+                Some(sk) => ToolOutcome::ok(name, format!("Loaded skill: {}", sk.name), format!("Skill {} — follow these instructions:\n{}", sk.name, sk.body), String::new()),
+                None => ToolOutcome::err(name, format!("Load skill: {n}"), "no skill with that name".into()),
+            }
+        }
+    }
+}
+
+/// `server_run`: a command on one of the user's SSH servers. Asks unless the server is allowed in this chat (or
+/// Bypass); a dangerous command (changes, deletes, stops, restarts…) asks every time, even then.
+async fn server_call(host: &dyn Host, args: &str, s: &Settings, rc: &RunCtx) -> ToolOutcome {
+    const NAME: &str = "server_run";
+    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let (want, command, desc) = (g("server"), g("command"), g("description"));
+    let Some(sv) = rc.servers.clone() else { return ToolOutcome::err(NAME, "Run on server".into(), "servers are not available here".into()) };
+    let Some(srv) = sv.get(&want) else {
+        let names: Vec<String> = sv.list().into_iter().map(|x| x.name).collect();
+        return ToolOutcome::err(NAME, format!("Run on server {want}"), format!("no server called \"{want}\"; the servers are: {}", names.join(", ")));
+    };
+    if command.is_empty() {
+        return ToolOutcome::err(NAME, format!("Run on {}", srv.name), "the command is empty".into());
+    }
+    let first: String = command.lines().next().unwrap_or("").chars().take(90).collect();
+    let summary = if desc.is_empty() { format!("{} — on {}", first, srv.name) } else { format!("{} — on {}", desc.chars().take(120).collect::<String>(), srv.name) };
+    let danger = crate::servers::dangerous(&command);
+    let shown = format!("ssh {} {}", srv.name, command);
+    let detail = format!("{}@{}{}\n{}", srv.user, srv.host, if srv.port == 22 { String::new() } else { format!(":{}", srv.port) }, command);
+    let fp = srv.fingerprint();
+    let covered = || !danger && (rc.perms.bypass.load(Ordering::SeqCst) || rc.sites.lock().unwrap().servers.contains(&fp));
+    if !covered() {
+        let kind = if danger { "server_danger" } else { "server" };
+        match ask(host, rc, kind, &summary, None, Some(detail), &covered).await {
+            Decision::Allow => {}
+            Decision::AllowSite if !danger => {
+                rc.sites.lock().unwrap().servers.insert(fp.clone());
+            }
+            Decision::AllowSite => {}
+            Decision::AllowAllEdits => return ToolOutcome::denied(NAME, summary, "Server commands need their own approval."),
+            Decision::Deny(r) => return ToolOutcome::denied(NAME, summary, &r),
+        }
+    }
+    if rc.cancel.is_cancelled() {
+        return ToolOutcome::denied(NAME, summary, "Stopped by the user.");
+    }
+    let line = crate::servers::Servers::ssh_command(&srv, &command);
+    let cwd = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let (cancel, t) = (rc.cancel.child_token(), s.command_timeout_secs);
+    let res = tokio::task::spawn_blocking(move || crate::shell::run(&line, &cwd, Duration::from_secs(t as u64), &cancel)).await;
+    let mut o = match res {
+        Ok(Ok(out)) => {
+            let mut o = tools::command_outcome(summary, &shown, &out);
+            // ssh's own failure (can't connect, key refused) is exit 255: say what to check.
+            if out.exit_code == Some(255) {
+                o.model_text.push_str("\n(ssh exit 255: the connection or login failed. The user can check the server in BHAI's Servers window: Test connection.)");
+            }
+            o
+        }
+        Ok(Err(e)) => ToolOutcome::err(NAME, summary, e.to_string()),
+        Err(e) => ToolOutcome::err(NAME, summary, format!("command task failed: {e}")),
+    };
+    o.record.name = NAME.into();
+    o
 }

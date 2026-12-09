@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { BarChart3, ChevronDown, ChevronRight, Code2, Folder, FolderPlus, MessageSquare, PanelLeftClose, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
+import { BarChart3, Brain, ChevronDown, Server, ChevronRight, Code2, Folder, PanelLeftClose, Pencil, Plus, Search, Settings, SquarePen, Trash2 } from "lucide-react";
 import type { ChatMeta, Project } from "../lib/types";
 
 export function Wordmark() {
@@ -18,14 +18,21 @@ interface Props {
   currentId: string | null;
   running: Set<string>;
   serverOk: boolean | null;
+  /** The Projects page is showing. */
+  projectsOpen: boolean;
   onOpen: (id: string) => void;
   onNewChat: (projectId: string | null) => void;
+  /** New chat in the current chat's project (or a plain one). */
+  onNew: () => void;
+  onSearch: () => void;
+  onProjects: () => void;
   onAddProject: () => void;
-  onRemoveProject: (p: Project) => void;
   onDeleteChat: (c: ChatMeta) => void;
   onRenameChat: (c: ChatMeta) => void;
   onSettings: () => void;
   onUsage: () => void;
+  onMemory: () => void;
+  onServers: () => void;
   /** Wide window only: hides the sidebar (the drawer on narrow windows has its own close). */
   onCollapse?: () => void;
 }
@@ -38,13 +45,29 @@ function ago(ms: number) {
   return `${Math.floor(s / 86400)}d`;
 }
 
-function ChatRow({ c, active, running, onOpen, onDelete, onRename }: { c: ChatMeta; active: boolean; running: boolean; onOpen: () => void; onDelete: () => void; onRename: () => void }) {
+/** Date groups like Claude's: Today, Yesterday, Previous 7 days, Earlier this month, Last month, then months. */
+export function dateGroup(ms: number, now = new Date()): { key: string; label: string } {
+  const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const today = day(now);
+  const t = day(new Date(ms));
+  const DAY = 86_400_000;
+  if (t >= today) return { key: "today", label: "Today" };
+  if (t >= today - DAY) return { key: "yesterday", label: "Yesterday" };
+  if (t >= today - 7 * DAY) return { key: "week", label: "Previous 7 days" };
+  const d = new Date(ms);
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) return { key: "month", label: "Earlier this month" };
+  const last = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  if (d.getFullYear() === last.getFullYear() && d.getMonth() === last.getMonth()) return { key: "lastmonth", label: "Last month" };
+  return { key: `${d.getFullYear()}-${d.getMonth()}`, label: d.toLocaleDateString(undefined, { month: "long", year: "numeric" }) };
+}
+
+function ChatRow({ c, project, active, running, onOpen, onDelete, onRename }: { c: ChatMeta; project?: string; active: boolean; running: boolean; onOpen: () => void; onDelete: () => void; onRename: () => void }) {
   return (
     <div className={`chat-row ${active ? "active" : ""}`}>
-      <button className="chat-open" onClick={onOpen} title={c.title}>
-        {running ? <span className="dot live" aria-label="answering" /> : <span className={`mode-tag ${c.mode}`} title={c.mode === "work" ? "Work mode" : "Chat mode"}>{c.mode === "work" ? <Code2 size={14} /> : <MessageSquare size={14} />}</span>}
+      <button className="chat-open" onClick={onOpen} title={project ? `${c.title} · ${project}` : c.title}>
+        {running && <span className="dot live" aria-label="answering" />}
         <span className="chat-title">{c.title}</span>
-        <span className="muted small">{ago(c.updated)}</span>
+        <span className="muted small chat-ago">{ago(c.updated)}</span>
       </button>
       <div className="row-actions">
         <button className="icon-btn sm" aria-label="Rename chat" title="Rename" onClick={onRename}>
@@ -58,9 +81,31 @@ function ChatRow({ c, active, running, onOpen, onDelete, onRename }: { c: ChatMe
   );
 }
 
+const OPEN_BY_DEFAULT = new Set(["today", "yesterday"]);
+
 export function Sidebar(p: Props) {
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const loose = p.chats.filter((c) => !c.project_id || !p.projects.some((x) => x.id === c.project_id));
+  // Which date groups are folded (remembered); Today and Yesterday start open, older ones folded.
+  const [fold, setFold] = useState<Record<string, boolean>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("bhai.groups") ?? "{}") as Record<string, boolean>;
+    } catch {
+      return {};
+    }
+  });
+  const isOpen = (k: string) => fold[k] ?? OPEN_BY_DEFAULT.has(k);
+  const toggle = (k: string) => {
+    const next = { ...fold, [k]: !isOpen(k) };
+    setFold(next);
+    localStorage.setItem("bhai.groups", JSON.stringify(next));
+  };
+  const projName = new Map(p.projects.map((x) => [x.id, x.name]));
+  const groups: { key: string; label: string; chats: ChatMeta[] }[] = [];
+  for (const c of [...p.chats].sort((a, b) => b.updated - a.updated)) {
+    const g = dateGroup(c.updated);
+    const last = groups[groups.length - 1];
+    if (last && last.key === g.key) last.chats.push(c);
+    else groups.push({ ...g, chats: [c] });
+  }
   return (
     <nav className="sidebar" aria-label="Projects and chats">
       <div className="side-head">
@@ -77,59 +122,52 @@ export function Sidebar(p: Props) {
             </button>
           )}
         </div>
+        <div className="side-nav">
+          <button className="side-nav-row" onClick={p.onNew} title="New chat (⌘N)">
+            <Plus size={16} /> New chat
+          </button>
+          <button className="side-nav-row" onClick={p.onSearch} title="Search chats (⌘K)">
+            <Search size={16} /> Search
+          </button>
+          <button className={`side-nav-row ${p.projectsOpen ? "active" : ""}`} onClick={p.onProjects} aria-pressed={p.projectsOpen}>
+            <Folder size={16} /> Projects
+          </button>
+        </div>
       </div>
       <div className="side-scroll">
-        <div className="side-section">
-          <div className="side-label">
-            Projects
-            <button className="link-btn" onClick={p.onAddProject}>
-              <FolderPlus size={14} /> Open folder
+        {groups.length === 0 && <p className="muted small pad">Your chats appear here.</p>}
+        {groups.map((g) => (
+          <div key={g.key} className="side-section">
+            <button className="side-group" aria-expanded={isOpen(g.key)} onClick={() => toggle(g.key)}>
+              {g.label}
+              {isOpen(g.key) ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              {!isOpen(g.key) && <span className="side-group-n">{g.chats.length}</span>}
             </button>
+            {isOpen(g.key) &&
+              g.chats.map((c) => (
+                <ChatRow
+                  key={c.id}
+                  c={c}
+                  project={c.project_id ? projName.get(c.project_id) ?? "removed project" : undefined}
+                  active={c.id === p.currentId}
+                  running={p.running.has(c.id)}
+                  onOpen={() => p.onOpen(c.id)}
+                  onDelete={() => p.onDeleteChat(c)}
+                  onRename={() => p.onRenameChat(c)}
+                />
+              ))}
           </div>
-          {p.projects.length === 0 && <p className="muted small pad">Open a project folder so BHAI can read, edit and run code in it.</p>}
-          {p.projects.map((proj) => {
-            const list = p.chats.filter((c) => c.project_id === proj.id);
-            const closed = collapsed[proj.id];
-            return (
-              <div key={proj.id} className="project">
-                <div className="project-row">
-                  <button className="project-name" onClick={() => setCollapsed({ ...collapsed, [proj.id]: !closed })} title={proj.path} aria-expanded={!closed}>
-                    <span className="chev">{closed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}</span>
-                    <Folder size={15} className="ico-folder" />
-                    <span className="project-title">{proj.name}</span>
-                  </button>
-                  <div className="row-actions always">
-                    <button className="icon-btn sm" title="New chat in this project" aria-label={`New chat in ${proj.name}`} onClick={() => p.onNewChat(proj.id)}>
-                      <Plus size={15} />
-                    </button>
-                    <button className="icon-btn sm" title="Remove from BHAI (files are not touched)" aria-label={`Remove ${proj.name}`} onClick={() => p.onRemoveProject(proj)}>
-                      <X size={15} />
-                    </button>
-                  </div>
-                </div>
-                {!closed && (
-                  <div className="project-chats">
-                    {list.length === 0 && <p className="muted small pad">No chats yet</p>}
-                    {list.map((c) => (
-                      <ChatRow key={c.id} c={c} active={c.id === p.currentId} running={p.running.has(c.id)} onOpen={() => p.onOpen(c.id)} onDelete={() => p.onDeleteChat(c)} onRename={() => p.onRenameChat(c)} />
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-        <div className="side-section">
-          <div className="side-label">Chats</div>
-          {loose.length === 0 && <p className="muted small pad">Plain chats appear here</p>}
-          {loose.map((c) => (
-            <ChatRow key={c.id} c={c} active={c.id === p.currentId} running={p.running.has(c.id)} onOpen={() => p.onOpen(c.id)} onDelete={() => p.onDeleteChat(c)} onRename={() => p.onRenameChat(c)} />
-          ))}
-        </div>
+        ))}
       </div>
       <div className="side-foot">
         <button className="btn ghost grow" onClick={p.onSettings}>
           <Settings size={15} /> Settings
+        </button>
+        <button className="icon-btn sm" aria-label="Servers" title="Servers (SSH)" onClick={p.onServers}>
+          <Server size={16} />
+        </button>
+        <button className="icon-btn sm" aria-label="Memory and skills" title="Memory & skills" onClick={p.onMemory}>
+          <Brain size={16} />
         </button>
         <button className="icon-btn sm" aria-label="Usage" title="Usage" onClick={p.onUsage}>
           <BarChart3 size={16} />

@@ -37,7 +37,7 @@ pub fn cap_text(s: &str, cap: usize) -> String {
     format!("{}\n… [{} bytes cut] …\n{}", &s[..a], b - a, &s[b..])
 }
 
-fn build(cmd: &str, cwd: &std::path::Path) -> Command {
+pub(crate) fn build(cmd: &str, cwd: &std::path::Path) -> Command {
     #[cfg(unix)]
     {
         let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
@@ -60,7 +60,7 @@ fn build(cmd: &str, cwd: &std::path::Path) -> Command {
     }
 }
 
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     #[cfg(unix)]
     unsafe {
         let pg = -(pid as i32);

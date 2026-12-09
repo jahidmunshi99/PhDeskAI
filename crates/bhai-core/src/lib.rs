@@ -11,10 +11,13 @@ pub mod update;
 pub mod usage;
 pub mod engine;
 pub mod llm;
+pub mod memory;
+pub mod servers;
 pub mod model;
 pub mod paths;
 pub mod shell;
 pub mod store;
+pub mod tasks;
 pub mod tools;
 pub mod voice;
 

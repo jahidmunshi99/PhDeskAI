@@ -8,6 +8,10 @@
 
 <p align="center"><i>Built and maintained by <a href="https://www.biswashost.com">BiswasHost</a> 🇧🇩</i></p>
 
+<p align="center">
+  <img src="docs/screenshot-main.png" alt="BHAI: chats on the left, the AI asking to approve a code change in the middle, the project's files on the right" width="900">
+</p>
+
 ---
 
 ## 📦 Platforms
@@ -32,6 +36,15 @@ well on 24 GB).
 - Readable activity ("Read 3 files, ran 2 commands ›"), a queue for messages sent while it answers,
   stop / regenerate, thinking shown collapsed, a thinking-level picker, a context meter and **auto-compact**.
 - Attach screenshots, pictures and files; **@-mention** project files; **voice input** (whisper, on-device).
+- **Side panels** like a code editor: Changes (every file the AI changed, with diffs), Files, your own
+  **Terminal** in the project folder, a **Side chat**, and **Background tasks** (dev servers and long builds the
+  AI starts, with live output and Stop).
+- **Memory and skills.** BHAI remembers how you work — global and per project — and shows "Saved to memory"
+  with Undo. Skills are reusable instructions (`/name`), in the same SKILL.md format as Claude Code and Codex:
+  import yours, or export them.
+- **Your servers over SSH.** Add a server (use your own key or let BHAI make one) and ask "check disk space on
+  s1". Every command asks first; anything that changes, deletes or restarts something asks every time.
+- Search across all chats, a Projects page, chats grouped by date, and "send in a forked chat".
 
 **Built-in engines**
 - **llama.cpp** inside the app — no other AI app needed. Download models from Hugging Face inside BHAI

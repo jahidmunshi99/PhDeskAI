@@ -30,14 +30,14 @@ impl ToolOutcome {
     pub fn ok(name: &str, summary: String, model_text: String, display: String) -> Self {
         ToolOutcome {
             model_text,
-            record: ToolRecord { name: name.into(), summary, status: ToolStatus::Ok, diff: None, output: cap_text(&display, 16_000) },
+            record: ToolRecord { name: name.into(), summary, status: ToolStatus::Ok, diff: None, output: cap_text(&display, 16_000), meta: None },
             images: vec![],
         }
     }
     pub fn err(name: &str, summary: String, msg: String) -> Self {
         ToolOutcome {
             model_text: format!("Error: {msg}"),
-            record: ToolRecord { name: name.into(), summary, status: ToolStatus::Error, diff: None, output: msg },
+            record: ToolRecord { name: name.into(), summary, status: ToolStatus::Error, diff: None, output: msg, meta: None },
             images: vec![],
         }
     }
@@ -50,7 +50,7 @@ impl ToolOutcome {
         };
         ToolOutcome {
             model_text,
-            record: ToolRecord { name: name.into(), summary, status: ToolStatus::Denied, diff: None, output: reason.to_string() },
+            record: ToolRecord { name: name.into(), summary, status: ToolStatus::Denied, diff: None, output: reason.to_string(), meta: None },
             images: vec![],
         }
     }
@@ -69,7 +69,8 @@ pub struct PlannedEdit {
 pub enum Planned {
     Done(ToolOutcome),
     Edit(PlannedEdit),
-    Command { command: String, timeout_secs: u32, summary: String },
+    /// `background`: a long-running task (dev server, watcher) that keeps running after the answer step.
+    Command { command: String, timeout_secs: u32, summary: String, background: bool },
 }
 
 pub fn definitions(mode: &Mode) -> Value {
@@ -147,7 +148,7 @@ pub fn plan(root: &ProjectRoot, mode: &Mode, name: &str, args_text: &str, defaul
             Err(e) => return Planned::Done(ToolOutcome::err(name, name.to_string(), format!("arguments are not valid JSON ({e}). Send a JSON object."))),
         }
     };
-    let write_tool = matches!(name, "edit_file" | "write_file" | "run_command");
+    let write_tool = matches!(name, "edit_file" | "write_file" | "run_command" | "start_task");
     if write_tool && *mode != Mode::Work {
         return Planned::Done(ToolOutcome::err(name, name.into(), "this chat is in Chat mode (read-only). Tell the user what to change, or ask them to switch to Work mode.".into()));
     }
@@ -177,9 +178,19 @@ pub fn plan(root: &ProjectRoot, mode: &Mode, name: &str, args_text: &str, defaul
                     Some(d) if !d.is_empty() => d,
                     _ => format!("$ {}", first_line(c, 160)),
                 };
-                Planned::Command { command: c.to_string(), timeout_secs: t, summary }
+                Planned::Command { command: c.to_string(), timeout_secs: t, summary, background: false }
             }
             _ => Planned::Done(ToolOutcome::err(name, "run_command".into(), "command is required".into())),
+        },
+        "start_task" => match s(&args, "command") {
+            Some(c) if !c.trim().is_empty() => {
+                let summary = match s(&args, "description").map(|d| first_line(d.trim(), 100)) {
+                    Some(d) if !d.is_empty() => d,
+                    _ => format!("$ {}", first_line(c, 160)),
+                };
+                Planned::Command { command: c.to_string(), timeout_secs: 0, summary, background: true }
+            }
+            _ => Planned::Done(ToolOutcome::err(name, "start_task".into(), "command is required".into())),
         },
         other => Planned::Done(ToolOutcome::err(other, other.into(), format!("unknown tool `{other}`. Available: list_files, read_file, search{}.", if *mode == Mode::Work { ", edit_file, write_file, run_command" } else { "" }))),
     }
@@ -748,4 +759,56 @@ mod own_approval_tests {
             assert!(needs_own_approval("run.sh", &f));
         }
     }
+}
+
+/// One entry of a folder, for the Files panel.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DirEntry {
+    pub name: String,
+    /// Project-relative path ("src/app.ts").
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+/// The folder `rel` of the project (inside it, same ignore rules as the model's tools), folders first.
+pub fn list_dir(root: &ProjectRoot, rel: &str) -> Result<Vec<DirEntry>> {
+    let dir = if rel.trim().is_empty() { root.path().to_path_buf() } else { root.resolve_existing(rel)? };
+    if !dir.is_dir() {
+        return Err(Error::msg("not a folder"));
+    }
+    let mut out = Vec::new();
+    for e in walker(&dir, Some(1)).flatten().skip(1).take(5000) {
+        let p = e.path();
+        // Links are listed but never followed (and only when they stay inside the project).
+        if root.resolve_existing(&root.rel(p)).is_err() {
+            continue;
+        }
+        let md = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_dir = p.is_dir() && !md.file_type().is_symlink();
+        out.push(DirEntry { name: e.file_name().to_string_lossy().into_owned(), path: root.rel(p), dir: is_dir, size: if is_dir { 0 } else { md.len() } });
+    }
+    out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
+/// A project file's text for the Files panel (at most 2 MB; binary files are refused).
+pub fn view_file(root: &ProjectRoot, rel: &str) -> Result<String> {
+    const MAX: u64 = 2 * 1024 * 1024;
+    let p = root.resolve_existing(rel)?;
+    let md = std::fs::metadata(&p)?;
+    if !md.is_file() {
+        return Err(Error::msg("not a file"));
+    }
+    if md.len() > MAX {
+        return Err(Error::msg("this file is larger than 2 MB; open it in your editor"));
+    }
+    let bytes = std::fs::read(&p)?;
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return Err(Error::msg("this looks like a binary file"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

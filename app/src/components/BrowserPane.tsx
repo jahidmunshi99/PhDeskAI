@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeft, ArrowRight, Globe, Loader2, MoreHorizontal, PanelRight, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronDown, Globe, Loader2, MoreHorizontal, PanelRight, Plus, RotateCw, X } from "lucide-react";
 import { Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/api/menu";
 import { LogicalPosition } from "@tauri-apps/api/dpi";
 import { api, errText } from "../lib/api";
@@ -10,6 +10,8 @@ interface Props {
   /** A dialog or drawer is over the window: the page (a native view on top of everything) must hide. */
   suspended: boolean;
   onHide: () => void;
+  /** Show the panel list (switch to another panel). */
+  onMenu: () => void;
   onError: (msg: string) => void;
   /** Asks the user to confirm (BHAI's own dialog). */
   onConfirm: (title: string, text: string, action: string, onYes: () => void) => void;
@@ -19,7 +21,7 @@ interface Props {
  * The browser panel. The page itself is a separate native web view (with its own cookies) that BHAI places
  * over the `.browser-page` box below; this component draws the bar and reports where that box is.
  */
-export function BrowserPane({ suspended, onHide, onError, onConfirm }: Props) {
+export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm }: Props) {
   const [st, setSt] = useState<BrowserState>({ open: false, url: "", title: "", loading: false, tabs: [], active: null });
   const [addr, setAddr] = useState("");
   const [editing, setEditing] = useState(false);
@@ -120,6 +122,10 @@ export function BrowserPane({ suspended, onHide, onError, onConfirm }: Props) {
   return (
     <aside className="browser-pane" aria-label="Browser">
       <div className="browser-top">
+        <button className="icon-btn sm panel-switch-mini" aria-label="Browser: show another panel" title="Show another panel" onClick={onMenu}>
+          <Globe size={15} />
+          <ChevronDown size={12} />
+        </button>
       <div className="browser-tabs" role="tablist" aria-label="Tabs">
         {st.tabs.map((t) => (
           <div key={t.id} className={`browser-tab${t.id === st.active ? " active" : ""}`} title={t.url || tabName(t)}>

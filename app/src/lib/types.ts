@@ -10,6 +10,7 @@ export interface ToolRecord {
   status: "ok" | "error" | "denied";
   diff?: string;
   output: string;
+  meta?: Record<string, unknown>;
 }
 export interface Attachment { name: string; text: string }
 export interface Stats { output_tokens: number; prompt_tokens: number; tokens_per_second: number; ms: number }
@@ -30,6 +31,7 @@ export interface Message {
 }
 
 export interface Chat {
+  side_of?: string;
   image_mode?: boolean;
   image_size?: string;
   id: string;
@@ -43,7 +45,7 @@ export interface Chat {
   summary: { upto: number; text: string } | null;
 }
 
-export interface ChatMeta { id: string; project_id: string | null; title: string; mode: Mode; updated: number }
+export interface ChatMeta { id: string; project_id: string | null; title: string; mode: Mode; updated: number; side_of?: string }
 export interface Project { id: string; name: string; path: string; added: number }
 
 export interface SettingsView {
@@ -118,7 +120,7 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script";
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger";
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
@@ -155,3 +157,26 @@ export interface UpdateAvailable { version: string; asset_name: string | null; a
 export interface UpdateView { current: string; auto: boolean; status: "idle" | "checking" | "uptodate" | "available" | "downloading" | "ready" | "failed"; available: UpdateAvailable | null; error: string | null }
 
 export interface ChromeState { connected: boolean; browser: string; version: string; url: string }
+
+export interface DirEntry { name: string; path: string; dir: boolean; size: number }
+export interface SearchHit { id: string; title: string; project_id: string | null; updated: number; snippet: string }
+export interface TaskView {
+  id: string;
+  chat_id: string;
+  command: string;
+  title: string;
+  cwd: string;
+  started_ms: number;
+  state: "running" | "exited" | "stopped";
+  exit_code: number | null;
+  ended_ms: number;
+  bytes: number;
+}
+export type PanelKind = "browser" | "changes" | "files" | "terminal" | "side" | "tasks";
+
+export type MemScope = "global" | "project";
+export interface MemoryItem { scope: MemScope; name: string; description: string; kind: string; body: string; updated: number }
+export interface SkillItem { scope: MemScope; name: string; description: string; body: string; updated: number }
+
+export interface ServerItem { name: string; host: string; port: number; user: string; key: string | null; note: string }
+export interface SshKey { path: string; label: string; public: string | null; bhai: boolean }

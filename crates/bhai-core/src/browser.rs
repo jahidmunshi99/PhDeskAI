@@ -131,6 +131,9 @@ pub struct SiteState {
     pub written: HashSet<String>,
     /// The last screenshot of this browser in this chat.
     pub shot: Option<Shot>,
+    /// SSH servers the user allowed in this chat (Server::fingerprint: name + user + host + port + key) ("Allow this server in this chat"): their safe commands run
+    /// without asking; dangerous ones still ask.
+    pub servers: HashSet<String>,
 }
 
 impl SiteState {
