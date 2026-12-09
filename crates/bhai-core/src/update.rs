@@ -187,16 +187,105 @@ pub fn safe_file_name(name: &str) -> String {
 }
 
 fn https_client() -> crate::Result<reqwest::Client> {
+    https_client_with(reqwest::redirect::Policy::default())
+}
+
+fn https_client_with(redirect: reqwest::redirect::Policy) -> crate::Result<reqwest::Client> {
     reqwest::Client::builder()
         .https_only(true)
+        .redirect(redirect)
         .user_agent(concat!("BHAI/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| crate::Error::msg(e.to_string()))
 }
 
+/// Where `releases/latest` sends the browser: `…/releases/tag/v<version>`.
+pub const TAG_PREFIX: &str = "https://github.com/wpexpertinbd/BHAI/releases/tag/";
+
+/// The version in a `releases/latest` redirect, only when it points into this repository's tags and
+/// is a plain version (it becomes part of the download address).
+pub fn version_from_redirect(location: &str) -> Option<String> {
+    // Only the form every release uses (`v1.2.3`): the download address is built from it.
+    let v = location.strip_prefix(TAG_PREFIX)?.strip_prefix('v')?;
+    let plain = !v.is_empty() && v.len() <= 20 && v.chars().all(|c| c.is_ascii_digit() || c == '.') && !v.starts_with('.') && !v.ends_with('.') && !v.contains("..");
+    plain.then(|| v.to_string())
+}
+
+/// The installer file every release carries for this system (the release script's names), or None.
+pub fn expected_asset(version: &str, os: &str, arch: &str, linux_rpm: bool) -> Option<String> {
+    let arm = matches!(arch, "aarch64" | "arm64");
+    Some(match os {
+        "macos" => format!("BHAI-{version}.pkg"),
+        "windows" => format!("BHAI_{version}_{}-setup.exe", if arm { "arm64" } else { "x64" }),
+        "linux" if linux_rpm => format!("BHAI-{version}-1.{}.rpm", if arm { "aarch64" } else { "x86_64" }),
+        "linux" => format!("BHAI_{version}_{}.deb", if arm { "arm64" } else { "amd64" }),
+        _ => return None,
+    })
+}
+
+/// The update offered for a version learned from the redirect. The size is unknown here: the download
+/// is still capped, and the BiswasHost signature decides whether it is ever opened.
+pub fn from_version(version: &str, current: &str, os: &str, arch: &str, linux_rpm: bool) -> Option<Available> {
+    if !is_newer(version, current) {
+        return None;
+    }
+    let name = expected_asset(version, os, arch, linux_rpm);
+    let url = name.as_ref().map(|n| format!("{ASSET_PREFIX}v{version}/{n}"));
+    Some(Available {
+        version: version.to_string(),
+        sig_url: url.as_ref().map(|u| format!("{u}.sig")),
+        asset_url: url,
+        asset_name: name,
+        asset_size: 0,
+        page_url: format!("{TAG_PREFIX}v{version}"),
+    })
+}
+
 /// Asks GitHub. `Ok(None)` = nothing newer; `Err` = the check did not complete (never "up to date").
+/// First the plain `releases/latest` page (its redirect names the newest version; GitHub does not count
+/// it against the small per-address API allowance that many people behind one ISP address share), and
+/// the API only when that page gives no usable answer.
 pub async fn fetch_latest(current: &str) -> crate::Result<Option<Available>> {
+    let rpm = cfg!(target_os = "linux") && !std::path::Path::new("/usr/bin/dpkg").exists() && std::path::Path::new("/usr/bin/rpm").exists();
+    if let Ok(v) = latest_by_redirect().await {
+        let Some(mut a) = from_version(&v, current, std::env::consts::OS, std::env::consts::ARCH, rpm) else {
+            return Ok(None);
+        };
+        // Install is offered only when the signature file is really there (a release still uploading,
+        // or one without an installer for this system, gets What's New only).
+        let signed = match a.sig_url.as_deref() {
+            Some(u) => https_client()?.head(u).timeout(std::time::Duration::from_secs(30)).send().await.is_ok_and(|r| r.status().is_success()),
+            None => false,
+        };
+        if !signed {
+            a.asset_name = None;
+            a.asset_url = None;
+            a.sig_url = None;
+        }
+        return Ok(Some(a));
+    }
+    fetch_latest_api(current, rpm).await
+}
+
+/// The newest version, from the page's redirect. Any other answer (a 404 included) is an error, so
+/// the API is asked instead: never "up to date" from a page that did not answer.
+async fn latest_by_redirect() -> crate::Result<String> {
+    let resp = https_client_with(reqwest::redirect::Policy::none())?
+        .head(RELEASES_PAGE)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| crate::Error::msg(format!("could not reach GitHub ({e})")))?;
+    match resp.status().as_u16() {
+        301 | 302 | 303 | 307 | 308 => {}
+        c => return Err(crate::Error::msg(format!("GitHub answered HTTP {c}"))),
+    }
+    let loc = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    version_from_redirect(loc).ok_or_else(|| crate::Error::msg("GitHub's answer named no version"))
+}
+
+async fn fetch_latest_api(current: &str, rpm: bool) -> crate::Result<Option<Available>> {
     let resp = https_client()?
         .get(RELEASES_API)
         .header("Accept", "application/vnd.github+json")
@@ -214,7 +303,6 @@ pub async fn fetch_latest(current: &str) -> crate::Result<Option<Available>> {
     if body.len() > 2_000_000 {
         return Err(crate::Error::msg("GitHub's reply was too large"));
     }
-    let rpm = cfg!(target_os = "linux") && !std::path::Path::new("/usr/bin/dpkg").exists() && std::path::Path::new("/usr/bin/rpm").exists();
     evaluate(&body, current, std::env::consts::OS, std::env::consts::ARCH, rpm).map_err(crate::Error::msg)
 }
 
@@ -300,6 +388,23 @@ mod tests {
         }
         v["assets"] = serde_json::Value::Array(all);
         v.to_string()
+    }
+
+    #[test]
+    fn the_latest_page_redirect_gives_a_safe_version() {
+        assert_eq!(version_from_redirect("https://github.com/wpexpertinbd/BHAI/releases/tag/v0.3.1").as_deref(), Some("0.3.1"));
+        assert_eq!(version_from_redirect("https://github.com/evil/BHAI/releases/tag/v9.0.0"), None);
+        assert_eq!(version_from_redirect("https://github.com/wpexpertinbd/BHAI/releases/tag/v1.0.0/../../x"), None);
+        assert_eq!(version_from_redirect("https://github.com/wpexpertinbd/BHAI/releases/tag/v1.0.0%2F..%2Fx"), None);
+        assert_eq!(version_from_redirect("https://github.com/wpexpertinbd/BHAI/releases"), None);
+        assert_eq!(version_from_redirect("https://github.com/wpexpertinbd/BHAI/releases/tag/V1.2.3"), None);
+        assert_eq!(version_from_redirect("https://github.com/wpexpertinbd/BHAI/releases/tag/1.2.3"), None);
+        let a = from_version("0.3.0", "0.2.0", "macos", "aarch64", false).unwrap();
+        assert_eq!(a.asset_url.as_deref(), Some("https://github.com/wpexpertinbd/BHAI/releases/download/v0.3.0/BHAI-0.3.0.pkg"));
+        assert_eq!(a.sig_url.as_deref(), Some("https://github.com/wpexpertinbd/BHAI/releases/download/v0.3.0/BHAI-0.3.0.pkg.sig"));
+        assert!(is_official_asset(a.asset_url.as_deref().unwrap()));
+        assert!(from_version("0.2.0", "0.2.0", "macos", "aarch64", false).is_none());
+        assert_eq!(expected_asset("1.2.0", "windows", "x86_64", false).as_deref(), Some("BHAI_1.2.0_x64-setup.exe"));
     }
 
     #[test]
