@@ -64,10 +64,12 @@ export function Sidebar(p: Props) {
   return (
     <nav className="sidebar" aria-label="Projects and chats">
       <div className="side-head">
-        <Wordmark />
         <div className="side-head-actions">
           <button className="btn sm" onClick={() => p.onNewChat(null)} title="New chat without a project">
             <SquarePen size={15} /> Chat
+          </button>
+          <button className="btn sm" onClick={p.onAddProject} title="Pick a project folder and start coding in it">
+            <Code2 size={15} /> Code
           </button>
           {p.onCollapse && (
             <button className="icon-btn" aria-label="Hide sidebar" title="Hide sidebar" aria-expanded={true} onClick={p.onCollapse}>

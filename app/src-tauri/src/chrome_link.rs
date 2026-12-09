@@ -82,10 +82,21 @@ impl ChromeLink {
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        // One BHAI owns the Chrome link: a lock held for as long as this one runs (the OS drops it on exit or
+        // crash), taken before the socket is looked at, so two starting together cannot unlink each other's.
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("chrome.lock"))?;
+        if lock.try_lock().is_err() {
+            return Err(std::io::Error::other("another BHAI is connected to Chrome"));
+        }
+        let _lock = lock;
         // A socket left by a crash: remove it (only a socket, never a file or link of something else).
         if let Ok(m) = std::fs::symlink_metadata(&path) {
             use std::os::unix::fs::FileTypeExt;
             if m.file_type().is_socket() {
+                // Another BHAI (a second copy, a test build) still listening keeps its link with Chrome.
+                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    return Err(std::io::Error::other("another BHAI is connected to Chrome"));
+                }
                 let _ = std::fs::remove_file(&path);
             } else {
                 return Err(std::io::Error::other("chrome.sock exists and is not a socket"));
@@ -267,6 +278,10 @@ impl Browser for ChromeLink {
         Box::pin(async move { self.request(json!({ "op": "eval", "js": js })).await.map(|v| v.to_string()) })
     }
 
+    fn peek<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
+        Box::pin(async move { self.request(json!({ "op": "eval", "js": js, "quick": true })).await.map(|v| v.to_string()) })
+    }
+
     fn current_url(&self) -> String {
         self.state.lock().unwrap().url.clone()
     }
@@ -277,6 +292,38 @@ impl Browser for ChromeLink {
     }
     fn is_users_chrome(&self) -> bool {
         true
+    }
+
+    fn connected(&self) -> bool {
+        self.state.lock().unwrap().connected
+    }
+
+    fn screenshot(&self) -> BoxFut<'_, (Vec<u8>, Option<(f64, f64)>)> {
+        Box::pin(async move {
+            use base64::Engine;
+            let v = self.request(json!({ "op": "screenshot" })).await?;
+            let b64 = v.get("data").and_then(Value::as_str).ok_or_else(|| Error::msg("Chrome sent no picture"))?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| Error::msg("Chrome sent a damaged picture"))?;
+            let size = v.get("w").and_then(Value::as_f64).zip(v.get("h").and_then(Value::as_f64));
+            Ok((bytes, size))
+        })
+    }
+
+    /// Real mouse and keyboard events (Chrome's own input, like a person's).
+    fn input<'a>(&'a self, ev: &'a bhai_core::browser::Input) -> BoxFut<'a, ()> {
+        use bhai_core::browser::Input;
+        // Typing and deleting are done inside the page on the approved field itself (never "whatever has
+        // focus" a moment later, which a page could switch to a password field between two commands).
+        if matches!(ev, Input::Text { .. }) || matches!(ev, Input::Key { key } if key == "Backspace" || key == "Delete") {
+            return bhai_core::browser::input_in_page(self, ev);
+        }
+        let msg = match ev {
+            Input::Click { x, y } => json!({ "op": "input", "kind": "click", "x": x, "y": y }),
+            Input::Scroll { x, y, dx, dy } => json!({ "op": "input", "kind": "scroll", "x": x, "y": y, "dx": dx, "dy": dy }),
+            Input::Key { key } => json!({ "op": "input", "kind": "key", "key": key }),
+            Input::Text { text, fid } => json!({ "op": "input", "kind": "text", "text": text, "fid": fid }),
+        };
+        Box::pin(async move { self.request(msg).await.map(|_| ()) })
     }
 }
 

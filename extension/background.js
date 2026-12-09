@@ -40,6 +40,9 @@ async function connect() {
   }
   port.onMessage.addListener((m) => void onMessage(m));
   port.onDisconnect.addListener(() => {
+    // Reading lastError marks it handled: "Native host has exited" only means BHAI is not running (or quit);
+    // we connect again on the next alarm.
+    void chrome.runtime.lastError;
     port = null;
     queue = [];
     // BHAI went away: let go of the tab (removes Chrome's debugging bar).
@@ -95,10 +98,10 @@ async function pump() {
   try {
     // A request never holds the queue longer than BHAI waits for it (a page script that never ends).
     while (queue.length) {
+      // One request at a time, to its very end (each step has its own time limit): a slow one must never
+      // overlap the next, whose approval check would otherwise race with it.
       const m = queue.shift();
-      let timer;
-      await Promise.race([run(m), new Promise((res) => (timer = setTimeout(res, 40000)))]);
-      clearTimeout(timer);
+      await run(m);
     }
   } finally {
     busy = false;
@@ -127,7 +130,9 @@ async function run(m) {
     let result = null;
     if (m.op === "navigate") result = await navigate(String(m.url || ""));
     else if (m.op === "back") result = await back();
-    else if (m.op === "eval") result = await evaluate(String(m.js || ""));
+    else if (m.op === "eval") result = await evaluate(String(m.js || ""), !!m.quick);
+    else if (m.op === "screenshot") result = await screenshot();
+    else if (m.op === "input") result = await input(m);
     else if (m.op === "state") result = null;
     else throw new Error("unknown request");
     send({ id: m.id, ok: true, result, url: await currentUrl() });
@@ -223,15 +228,94 @@ async function back() {
   return null;
 }
 
-async function evaluate(js) {
+// `quick`: a look-only check (no waiting for a page load afterwards), so it can run right before an action.
+async function evaluate(js, quick = false) {
   await ensureTab(false);
   // No synthetic user gesture: a page's own code that runs during a read must not gain popup/gesture powers.
-  const r = await cdp("Runtime.evaluate", { expression: js, returnByValue: true, awaitPromise: true, userGesture: false, timeout: 30000 });
+  const r = await Promise.race([
+    cdp("Runtime.evaluate", { expression: js, returnByValue: true, awaitPromise: true, userGesture: false, timeout: 30000 }),
+    sleep(35000).then(() => {
+      throw new Error("the page did not answer in time");
+    }),
+  ]);
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || "script error");
+  if (quick) return r.result?.value ?? null;
   // A click or Enter may start loading a new page: give it time to arrive.
   await sleep(600);
   if (loading) await waitLoad();
   return r.result?.value ?? null;
+}
+
+// A picture of the visible part of the BHAI tab (JPEG, base64). A tab Chrome is not drawing (another tab in
+// front) cannot be captured: then the BHAI tab is brought to the front once and captured again.
+async function screenshot() {
+  await ensureTab(false);
+  const shot = () =>
+    Promise.race([
+      cdp("Page.captureScreenshot", { format: "jpeg", quality: 85 }),
+      sleep(8000).then(() => {
+        throw new Error("timeout");
+      }),
+    ]);
+  let data;
+  try {
+    data = (await shot()).data;
+  } catch {
+    await chrome.tabs.update(tabId, { active: true });
+    await sleep(400);
+    data = (await shot()).data;
+  }
+  // The CSS size of the area the picture shows (BHAI turns screenshot pixels into click spots with it).
+  let w = null, h = null;
+  try {
+    const lm = await cdp("Page.getLayoutMetrics");
+    const v = lm.cssVisualViewport || lm.visualViewport;
+    if (v) { w = v.clientWidth; h = v.clientHeight; }
+  } catch { /* the page size is used instead */ }
+  return { data, w, h };
+}
+
+// Right before typing or deleting: the focused field must not be a password/token/card field (BHAI's page
+// guard decides, with functions the page cannot change) and, for typing, must be the very field approved.
+async function guardFocus(fid) {
+  const expr = `(function(){var K=window.__bhai;return !!(K&&K.guard&&K.guard(${JSON.stringify(String(fid || ""))}));})()`;
+  const r = await cdp("Runtime.evaluate", { expression: expr, returnByValue: true, userGesture: false });
+  if (r.result?.value !== true) throw new Error("the focused field changed or is a password field: nothing was typed");
+}
+
+const KEYS = {
+  Enter: [13, "\r"], Tab: [9, ""], Escape: [27, ""], Backspace: [8, ""], Delete: [46, ""],
+  ArrowUp: [38, ""], ArrowDown: [40, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""],
+  PageUp: [33, ""], PageDown: [34, ""], Home: [36, ""], End: [35, ""], Space: [32, " "],
+};
+
+// Real mouse and keyboard input (trusted events, like a person's) at CSS pixels of the visible page.
+async function input(m) {
+  await ensureTab(false);
+  const n = (v) => (Number.isFinite(+v) ? +v : 0);
+  const x = n(m.x), y = n(m.y);
+  if (m.kind === "click") {
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+  } else if (m.kind === "scroll") {
+    await cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: n(m.dx), deltaY: n(m.dy) });
+  } else if (m.kind === "key") {
+    const k = KEYS[String(m.key)];
+    if (!k) throw new Error("unknown key");
+    if (m.key === "Backspace" || m.key === "Delete") await guardFocus("");
+    const key = m.key === "Space" ? " " : m.key;
+    const code = m.key === "Space" ? "Space" : m.key;
+    await cdp("Input.dispatchKeyEvent", { type: k[1] ? "keyDown" : "rawKeyDown", key, code, windowsVirtualKeyCode: k[0], text: k[1] || undefined });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: k[0] });
+  } else if (m.kind === "text") {
+    await guardFocus(m.fid);
+    await cdp("Input.insertText", { text: String(m.text || "") });
+  } else throw new Error("unknown input");
+  // A click or Enter may start loading a new page: give it time to arrive.
+  await sleep(600);
+  if (loading) await waitLoad();
+  return null;
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {

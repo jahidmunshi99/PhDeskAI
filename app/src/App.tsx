@@ -8,7 +8,7 @@ import { UsageDialog, UsageStrip } from "./components/Usage";
 import { BrowserPane } from "./components/BrowserPane";
 import { api, errText } from "./lib/api";
 import type { AgentEvent, AppInfo, Chat, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, Project, SettingsView } from "./lib/types";
-import { Sidebar, Wordmark } from "./components/Sidebar";
+import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
 import { ActivityGroup, ApprovalCard, AssistantMessage, ToolCard, UserMessage } from "./components/Messages";
 import { Composer, type Outgoing } from "./components/Composer";
@@ -170,7 +170,7 @@ export default function App() {
           }
           break;
         case "approval":
-          patchLive(chatId, (r) => ({ ...r, approvals: [...r.approvals.filter((a) => a.approval_id !== e.approval_id), { approval_id: e.approval_id, kind: e.kind, summary: e.summary, diff: e.diff, command: e.command }] }));
+          patchLive(chatId, (r) => ({ ...r, approvals: [...r.approvals.filter((a) => a.approval_id !== e.approval_id), { approval_id: e.approval_id, kind: e.kind, summary: e.summary, diff: e.diff, command: e.command, image: e.image, point: e.point }] }));
           break;
         case "approval_cleared":
           patchLive(chatId, (r) => ({ ...r, approvals: r.approvals.filter((a) => a.approval_id !== e.approval_id) }));
@@ -575,9 +575,7 @@ export default function App() {
               </div>
             </>
           ) : (
-            <div className="title-block">
-              <Wordmark />
-            </div>
+            <div className="title-block" />
           )}
           {!browserOpen && (
           <button
@@ -606,9 +604,6 @@ export default function App() {
 
         {!chat ? (
           <div className="welcome">
-            <h1>
-              <Wordmark />
-            </h1>
             <p className="muted">Chat and code with your local model{activeModel ? ` · ${activeModel.id}` : ""}.</p>
             <UsageStrip onOpen={() => setDialog({ kind: "usage" })} />
             <div className="welcome-actions">

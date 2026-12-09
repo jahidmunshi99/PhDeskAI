@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { Brain, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
+import { Braces, Brain, Camera, ChevronDown, Download, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
 import type { Message, PendingApproval, ToolCall } from "../lib/types";
 import { Markdown } from "./Markdown";
 
@@ -31,6 +31,12 @@ const ICON: Record<string, LucideIcon> = {
   browser_back: Undo2,
   browser_click: MousePointerClick,
   browser_type: Keyboard,
+  browser_screenshot: Camera,
+  browser_click_at: MousePointerClick,
+  browser_scroll: MoveVertical,
+  browser_key: Keyboard,
+  browser_console: ScrollText,
+  browser_eval: Braces,
 };
 
 function ToolIcon({ name }: { name: string }) {
@@ -42,7 +48,7 @@ export function ToolCard({ m }: { m: Message }) {
   const t = m.tool;
   const [open, setOpen] = useState(false);
   if (!t) return null;
-  const hasBody = !!(t.diff || t.output);
+  const hasBody = !!(t.diff || t.output || m.images?.length);
   return (
     <div className={`tool tool-${t.status}`}>
       <button className="tool-head" onClick={() => hasBody && setOpen(!open)} aria-expanded={open} disabled={!hasBody}>
@@ -56,10 +62,23 @@ export function ToolCard({ m }: { m: Message }) {
       {open && (
         <div className="tool-body">
           {t.diff && <DiffView diff={t.diff} />}
+          <Shots m={m} />
           {t.output && <pre className="tool-output">{t.output}</pre>}
         </div>
       )}
     </div>
+  );
+}
+
+/** A browser screenshot the model saw, inside its step. */
+function Shots({ m }: { m: Message }) {
+  if (!m.images?.length) return null;
+  return (
+    <>
+      {m.images.map((u, i) => (
+        <img key={i} className="step-shot" src={u} alt="Screenshot the AI took" />
+      ))}
+    </>
   );
 }
 
@@ -75,6 +94,12 @@ const KIND: Record<string, [string, string]> = {
   browser_back: ["Went back", "time"],
   browser_click: ["Clicked", "time"],
   browser_type: ["Typed", "time"],
+  browser_screenshot: ["Took", "screenshot"],
+  browser_click_at: ["Clicked", "time"],
+  browser_scroll: ["Scrolled", "time"],
+  browser_key: ["Pressed", "key"],
+  browser_console: ["Read the console", "time"],
+  browser_eval: ["Ran", "script"],
 };
 
 /** "Read 3 files, ran 2 commands" — what a run of steps did, in words. */
@@ -96,7 +121,7 @@ export function activityTitle(tools: Message[]): string {
 function StepRow({ m }: { m: Message }) {
   const t = m.tool!;
   const [open, setOpen] = useState(false);
-  const hasBody = !!(t.diff || t.output);
+  const hasBody = !!(t.diff || t.output || m.images?.length);
   const raw = t.summary.startsWith("$ ");
   return (
     <div className="step">
@@ -111,7 +136,8 @@ function StepRow({ m }: { m: Message }) {
       {open && (
         <div className="tool-body">
           {t.diff && <DiffView diff={t.diff} />}
-          {t.output && <pre className="tool-output">{t.output}</pre>}
+          <Shots m={m} />
+          {t.output && t.name !== "browser_screenshot" && <pre className="tool-output">{t.output}</pre>}
         </div>
       )}
     </div>
@@ -254,8 +280,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?" };
-const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?" };
+const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", click: "Click", type: "Type", script: "Run" };
 
 export function ApprovalCard({
   a,
@@ -272,7 +298,14 @@ export function ApprovalCard({
         {TITLE[a.kind]} <span className="muted">{a.summary}</span>
       </div>
       {a.diff && <DiffView diff={a.diff} />}
-      {a.command && <pre className={a.kind === "command" ? "cmd" : "cmd soft"}>{a.command}</pre>}
+      {a.image && (
+        <div className="approval-shot">
+          <img src={a.image} alt="Where BHAI will click" />
+          {a.point && <span className="shot-mark" style={{ left: `${a.point[0] * 100}%`, top: `${a.point[1] * 100}%` }} aria-hidden />}
+        </div>
+      )}
+      {a.kind === "script" && <div className="approval-note">The script can read and change anything on this page with your sign-ins, password fields included (the other browser tools never touch those). Run it only if you understand it.</div>}
+      {a.command && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
       {denying ? (
         <div className="approval-actions">
           <input

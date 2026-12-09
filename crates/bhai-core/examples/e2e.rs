@@ -16,7 +16,7 @@ impl Host for Print {
     fn emit(&self, e: Event) {
         match &e {
             Event::Reasoning { .. } | Event::Content { .. } => {}
-            Event::Approval { approval_id, kind, summary, diff, command } => {
+            Event::Approval { approval_id, kind, summary, diff, command, .. } => {
                 println!("APPROVAL {kind}: {summary}\n{}", diff.clone().or(command.clone()).unwrap_or_default());
                 let a = self.approvals.lock().unwrap().clone().unwrap();
                 let id = approval_id.clone();
@@ -67,7 +67,7 @@ async fn main() {
     let chat = Chat { id: bhai_core::new_id(), project_id: Some(project.id.clone()), title: "t".into(), mode: Mode::Work, effort: Some("low".into()), created: 0, updated: 0, messages: vec![user], summary: None, overview: None, image_mode: false, image_size: String::new() };
     let approvals = Approvals::default();
     let host = Arc::new(Print { approvals: Mutex::new(Some(approvals.clone())), deny });
-    let mk_rc = |approvals: Approvals| RunCtx { cancel: CancellationToken::new(), approvals, perms: Default::default(), browser: None, sites: Default::default(), image: None };
+    let mk_rc = |approvals: Approvals| RunCtx { cancel: CancellationToken::new(), approvals, perms: Default::default(), browser: None, sites: Default::default(), chrome: None, chrome_default: false, chrome_sites: Default::default(), last_browser: Default::default(), image: None };
     let rc = mk_rc(approvals.clone());
     let mut s = Settings::default();
     s.max_steps = 12;

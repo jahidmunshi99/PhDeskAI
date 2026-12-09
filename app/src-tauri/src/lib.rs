@@ -47,6 +47,10 @@ struct AppState {
     perms: Mutex<HashMap<String, Arc<bhai_core::agent::Perms>>>,
     /// Browser sites allowed per chat (while BHAI runs).
     sites: Mutex<HashMap<String, bhai_core::browser::Sites>>,
+    /// The same for the user's Chrome (kept apart: Chrome has the user's sign-ins).
+    chrome_sites: Mutex<HashMap<String, bhai_core::browser::Sites>>,
+    /// The browser each chat used last (true = Chrome).
+    last_browser: Mutex<HashMap<String, Arc<Mutex<Option<bool>>>>>,
     client: bhai_core::reqwest::Client,
     /// Public web (Hugging Face): uses the system proxy. `client` (model server) never does.
     web: bhai_core::reqwest::Client,
@@ -819,13 +823,13 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         cancel: slot.cancel.clone(),
         approvals: slot.approvals.clone(),
         perms: run_perms.clone(),
-        // Settings › AI browser: BHAI's own panel, or the user's Chrome through the extension.
-        browser: if state.settings.lock().unwrap().ai_browser == "chrome" {
-            APP.get().and_then(|a| a.try_state::<Arc<chrome_link::ChromeLink>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>)
-        } else {
-            APP.get().and_then(|a| a.try_state::<Arc<browser_host::BrowserHost>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>)
-        },
+        // Both browsers: the model picks one from the user's words; Settings › AI browser is the default.
+        browser: APP.get().and_then(|a| a.try_state::<Arc<browser_host::BrowserHost>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>),
+        chrome: APP.get().and_then(|a| a.try_state::<Arc<chrome_link::ChromeLink>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>),
+        chrome_default: state.settings.lock().unwrap().ai_browser == "chrome",
         sites: state.sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
+        chrome_sites: state.chrome_sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
+        last_browser: state.last_browser.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
     };
     slot.armed = false;
     let done_channel = channel.clone();
@@ -1235,7 +1239,7 @@ async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -
         let dir = state.store.dir().join("tmp");
         store::make_private_dir(&dir).map_err(e2s)?;
         let file = dir.join(format!("shot-{}.png", new_id()));
-        let win = app.get_webview_window("main");
+        let win = app.get_window("main");
         if let Some(w) = &win {
             let _ = w.minimize();
         }
@@ -1307,7 +1311,7 @@ fn set_dock(app: &tauri::AppHandle, show: bool) {
 }
 
 fn show_main(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_window("main") {
         set_dock(app, true);
         let _ = w.unminimize();
         let _ = w.show();
@@ -1316,7 +1320,7 @@ fn show_main(app: &tauri::AppHandle) {
 }
 
 fn hide_main(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_window("main") {
         let _ = w.hide();
     }
     set_dock(app, false);
@@ -1397,6 +1401,8 @@ pub fn run() {
         runs: Arc::new(Mutex::new(HashMap::new())),
         perms: Mutex::new(HashMap::new()),
         sites: Mutex::new(HashMap::new()),
+        chrome_sites: Mutex::new(HashMap::new()),
+        last_browser: Mutex::new(HashMap::new()),
         client: llm::client(),
         web: llm::web_client(),
         engine: {

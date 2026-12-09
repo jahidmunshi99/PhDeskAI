@@ -17,6 +17,11 @@ export function ChromeSection({ value, onChange }: { value: "builtin" | "chrome"
     return () => void un.then((f) => f());
   }, []);
 
+  // Set up just now and the extension connected: that is what the user wanted, so pick Your Chrome.
+  useEffect(() => {
+    if (setup && st?.connected && value !== "chrome") onChange("chrome");
+  }, [setup, st?.connected, value, onChange]);
+
   return (
     <div className="chrome-box">
       <div className="seg">
@@ -29,8 +34,9 @@ export function ChromeSection({ value, onChange }: { value: "builtin" | "chrome"
       </div>
       <p className="muted small">
         {value === "chrome"
-          ? "The AI works in a blue “BHAI” tab group in your Chrome, with your sign-ins. It never reads your other tabs. New sites, clicks and typing still ask you first; press Cancel on Chrome's “debugging this browser” bar to stop it at any time."
-          : "The AI uses the browser panel inside BHAI (its own sign-ins, separate from your browsers)."}
+          ? "The AI starts in a blue “BHAI” tab group in your Chrome, with your sign-ins. It never reads your other tabs. New sites, clicks, typing and scripts still ask you first; press Cancel on Chrome's “debugging this browser” bar to stop it at any time."
+          : "The AI starts in the browser panel inside BHAI (its own sign-ins, separate from your browsers)."}{" "}
+        {st?.connected ? "Either way you can say “in my Chrome” or “in BHAI's browser” in a chat to pick the other one." : ""}
       </p>
       <div className="chrome-status">
         <Globe size={16} />

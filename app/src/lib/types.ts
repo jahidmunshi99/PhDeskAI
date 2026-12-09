@@ -109,7 +109,7 @@ export type AgentEvent =
   | { type: "content"; message_id: string; text: string }
   | { type: "tool_name"; message_id: string; name: string }
   | { type: "message"; message: Message }
-  | { type: "approval"; approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null }
+  | { type: "approval"; approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
   | { type: "approval_cleared"; approval_id: string }
   | { type: "usage"; estimated: number; limit: number; model: string; vision: boolean | null }
   | { type: "notice"; text: string }
@@ -118,8 +118,9 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type";
-export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null }
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script";
+/** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
+export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
 export interface ImageModelInfo { name: string; size_bytes: number }
 export interface UsageTotals { answers: number; messages: number; prompt_tokens: number; output_tokens: number; cached_tokens: number; ms: number; images: number }

@@ -22,6 +22,8 @@ pub struct ToolOutcome {
     /// What the model sees.
     pub model_text: String,
     pub record: ToolRecord,
+    /// Pictures the model sees with it (data: URLs), e.g. a browser screenshot.
+    pub images: Vec<String>,
 }
 
 impl ToolOutcome {
@@ -29,12 +31,14 @@ impl ToolOutcome {
         ToolOutcome {
             model_text,
             record: ToolRecord { name: name.into(), summary, status: ToolStatus::Ok, diff: None, output: cap_text(&display, 16_000) },
+            images: vec![],
         }
     }
     pub fn err(name: &str, summary: String, msg: String) -> Self {
         ToolOutcome {
             model_text: format!("Error: {msg}"),
             record: ToolRecord { name: name.into(), summary, status: ToolStatus::Error, diff: None, output: msg },
+            images: vec![],
         }
     }
     pub fn denied(name: &str, summary: String, reason: &str) -> Self {
@@ -47,6 +51,7 @@ impl ToolOutcome {
         ToolOutcome {
             model_text,
             record: ToolRecord { name: name.into(), summary, status: ToolStatus::Denied, diff: None, output: reason.to_string() },
+            images: vec![],
         }
     }
 }

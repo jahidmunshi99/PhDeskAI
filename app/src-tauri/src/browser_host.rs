@@ -377,6 +377,22 @@ impl BrowserHost {
     }
 }
 
+impl BrowserHost {
+    /// Runs a script in the tab and returns its answer (JSON text).
+    async fn run_js(t: &Tab, js: &str) -> Result<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let tx = Mutex::new(Some(tx));
+        t.view
+            .eval_with_callback(js, move |r| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(r);
+                }
+            })
+            .map_err(|e| Error::msg(e.to_string()))?;
+        tokio::time::timeout(EVAL_TIMEOUT, rx).await.map_err(|_| Error::msg("the page did not answer in time"))?.map_err(|_| Error::msg("the page closed"))
+    }
+}
+
 impl Browser for BrowserHost {
     fn navigate<'a>(&'a self, url: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
@@ -406,17 +422,8 @@ impl Browser for BrowserHost {
     fn eval<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
         Box::pin(async move {
             let t = self.view()?;
-            let v = t.view.clone();
             let before = t.loads.load(Ordering::SeqCst);
-            let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-            let tx = Mutex::new(Some(tx));
-            v.eval_with_callback(js, move |r| {
-                if let Some(tx) = tx.lock().unwrap().take() {
-                    let _ = tx.send(r);
-                }
-            })
-            .map_err(|e| Error::msg(e.to_string()))?;
-            let out = tokio::time::timeout(EVAL_TIMEOUT, rx).await.map_err(|_| Error::msg("the page did not answer in time"))?.map_err(|_| Error::msg("the page closed"))?;
+            let out = Self::run_js(&t, js).await?;
             // A click or Enter may start loading a new page: give it time to arrive.
             tokio::time::sleep(Duration::from_millis(600)).await;
             if t.loading.load(Ordering::SeqCst) {
@@ -432,6 +439,17 @@ impl Browser for BrowserHost {
 
     fn user_opened(&self, origin: &str) -> bool {
         self.user_origins.lock().unwrap().contains(origin)
+    }
+
+    fn screenshot(&self) -> BoxFut<'_, (Vec<u8>, Option<(f64, f64)>)> {
+        Box::pin(async move {
+            let t = self.view()?;
+            Ok((snapshot_png(&t.view).await?, None))
+        })
+    }
+
+    fn peek<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
+        Box::pin(async move { Self::run_js(&self.view()?, js).await })
     }
 }
 
