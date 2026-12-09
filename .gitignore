@@ -13,3 +13,6 @@ app/src-tauri/binaries/
 
 # Signing key of the Chrome extension (fixes its ID); never published.
 secrets/
+
+# Claude Code session settings (local only).
+.claude/

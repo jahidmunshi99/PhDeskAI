@@ -26,7 +26,10 @@ verify_src "$SRC" "$COMMIT"
 JOBS="${BHAI_BUILD_JOBS:-4}"
 TRIPLE="$(rustc -vV | /usr/bin/sed -n 's/^host: //p')"
 B="$SRC/build-$TRIPLE"
-FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
+# Never publish this Mac's folder paths: C/C++ record source paths (asserts, logs); map the home folder away.
+PREFIX_MAP="-ffile-prefix-map=$HOME=/build"
+NOPATH=(-DCMAKE_C_FLAGS="$PREFIX_MAP" -DCMAKE_CXX_FLAGS="$PREFIX_MAP" -DCMAKE_OBJC_FLAGS="$PREFIX_MAP" -DCMAKE_OBJCXX_FLAGS="$PREFIX_MAP")
+FLAGS=("${NOPATH[@]}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_HTML=OFF)
 case "$TRIPLE" in
   *apple-darwin) FLAGS+=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3) ;;
@@ -49,7 +52,7 @@ if [ ! -d "$WSRC/.git" ]; then
 fi
 verify_src "$WSRC" "$WCOMMIT"
 WB="$WSRC/build-$TRIPLE"
-WFLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_SDL2=OFF -DWHISPER_CURL=OFF)
+WFLAGS=("${NOPATH[@]}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_SDL2=OFF -DWHISPER_CURL=OFF)
 case "$TRIPLE" in
   *apple-darwin) WFLAGS+=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3) ;;
 esac
@@ -68,7 +71,7 @@ if [ ! -d "$SSRC/.git" ]; then
 fi
 verify_src "$SSRC" "$SCOMMIT"
 SB="$SSRC/build-$TRIPLE"
-SFLAGS=(-DCMAKE_BUILD_TYPE=Release -DSD_BUILD_SHARED_LIBS=OFF -DBUILD_SHARED_LIBS=OFF -DSD_OPENSSL=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF)
+SFLAGS=("${NOPATH[@]}" -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_SHARED_LIBS=OFF -DBUILD_SHARED_LIBS=OFF -DSD_OPENSSL=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF)
 case "$TRIPLE" in
   *apple-darwin) SFLAGS+=(-DSD_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3) ;;
 esac
@@ -79,7 +82,7 @@ mv "$OUT/sd-cli-$TRIPLE.new" "$OUT/sd-cli-$TRIPLE"
 echo "images: $OUT/sd-cli-$TRIPLE ($STAG)"
 
 # ---- bhai-chrome-bridge (BHAI for Chrome's native-messaging host): small Rust binary, std only ----
-CARGO_BUILD_JOBS="$JOBS" nice -n 10 cargo build --release -p bhai-bridge --manifest-path "$ROOT/Cargo.toml" >/dev/null
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" CARGO_BUILD_JOBS="$JOBS" nice -n 10 cargo build --release -p bhai-bridge --manifest-path "$ROOT/Cargo.toml" >/dev/null
 BB="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/release/bhai-chrome-bridge"
 cp "$BB" "$OUT/bhai-chrome-bridge-$TRIPLE.new"
 mv "$OUT/bhai-chrome-bridge-$TRIPLE.new" "$OUT/bhai-chrome-bridge-$TRIPLE"

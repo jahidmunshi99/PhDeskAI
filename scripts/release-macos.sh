@@ -20,6 +20,9 @@ done
 
 # Few parallel jobs, low priority: an unlimited build froze a 24 GB Mac (2026-12-09).
 export CARGO_BUILD_JOBS="${BHAI_BUILD_JOBS:-4}"
+# Never publish this Mac's folder paths (user name, folder layout): Rust records source paths for error
+# messages; map the home folder to a neutral name.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 cd "$HERE/app"
 nice -n 10 npx tauri build --target "$TRIPLE" --bundles app
 APP="$HERE/target.noindex/$TRIPLE/release/bundle/macos/BHAI.app"
@@ -28,6 +31,14 @@ APP="$HERE/target.noindex/$TRIPLE/release/bundle/macos/BHAI.app"
 for b in bhai llama-server whisper-cli sd-cli bhai-chrome-bridge; do
   [ -x "$APP/Contents/MacOS/$b" ] || { echo "bundle lacks $b" >&2; exit 1; }
 done
+
+# Release gate: nothing in the bundle may carry this Mac's home folder or user name.
+LEAKS=$(/usr/bin/grep -rlaF -e "$HOME" -e "/Users/$(/usr/bin/id -un)/" "$APP" || true)
+if [ -n "$LEAKS" ]; then
+  echo "refusing to package: these files contain $HOME:" >&2
+  echo "$LEAKS" >&2
+  exit 1
+fi
 [ -f "$APP/Contents/Resources/chrome-extension/manifest.json" ] || { echo "bundle lacks the Chrome extension" >&2; exit 1; }
 [ -f "$APP/Contents/Resources/licenses/NOTICE.txt" ] || { echo "bundle lacks the licences" >&2; exit 1; }
 
