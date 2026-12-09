@@ -1,3 +1,4 @@
+import { VoiceLearned } from "./VoiceLearned";
 import { AgentsSection } from "./AgentsSection";
 import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Cpu, Download, FilePlus2, Gauge, Server, X } from "lucide-react";
@@ -177,6 +178,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     engine_mtp: s.engine_mtp,
     ai_browser: s.ai_browser,
     brave_key: !keyToo ? null : clearBrave ? "" : brave.trim() ? brave.trim() : null,
+    voice_lang: s.voice_lang,
   };
   };
 
@@ -460,6 +462,16 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         </div>
         <h3>Other AIs (Claude Code, Codex, Gemini)</h3>
         <AgentsSection onSignIn={onAgentSignIn} />
+        <h3>Voice</h3>
+        <div className="seg" role="radiogroup" aria-label="Voice language">
+          {([["auto", "Auto (English / বাংলা)"], ["en", "English"], ["bn", "বাংলা"], ["any", "Any language"]] as const).map(([v, label]) => (
+            <button key={v} type="button" role="radio" aria-checked={s.voice_lang === v} className={s.voice_lang === v ? "on" : ""} onClick={() => setS({ ...s, voice_lang: v })}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="muted small">The language you speak into the mic. Auto writes English, or Bangla when it hears Bangla. Any language: Whisper decides (Hindi and others).</p>
+        <VoiceLearned onError={setError} />
         <h3>Internet</h3>
         <p className="muted small">
           The AI searches the web and reads pages directly, without a browser. Each new site asks once per chat. Searches use DuckDuckGo

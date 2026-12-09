@@ -5,6 +5,14 @@ import { api, errText } from "../lib/api";
 import { startRecording, type Recorder } from "../lib/voice";
 
 type Phase = "idle" | "recording" | "transcribing";
+type Stage = "download" | "convert" | "shrink" | "check";
+const STAGE: Record<Stage, string> = {
+  download: "Downloading the Bangla model from its authors…",
+  convert: "Converting it on this Mac…",
+  shrink: "Shrinking it…",
+  check: "Checking it…",
+};
+const NOT_NOW = "bhai.bnOfferNotNow";
 
 /** Microphone button: click to talk, click again to turn the speech into text in the message box. */
 export function VoiceButton({ onText, onError }: { onText: (t: string) => void; onError: (msg: string) => void }) {
@@ -12,12 +20,17 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
   const [secs, setSecs] = useState(0);
   const [offer, setOffer] = useState<{ size: number } | null>(null);
   const [dl, setDl] = useState<[number, number] | null>(null);
+  // The Bangla model offer: shown when বাংলা is chosen, or the first time Auto hears Bangla.
+  const [bn, setBn] = useState<{ size: number; afterText?: boolean } | null>(null);
+  const [bnProg, setBnProg] = useState<[Stage, number, number] | null>(null);
   const rec = useRef<Recorder | null>(null);
 
   useEffect(() => {
     const un = listen<[number, number]>("voice-download", (e) => setDl(e.payload));
+    const un2 = listen<[Stage, number, number]>("voice-bangla", (e) => setBnProg(e.payload));
     return () => {
       void un.then((f) => f());
+      void un2.then((f) => f());
       rec.current?.cancel();
     };
   }, []);
@@ -37,9 +50,14 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
       setPhase("transcribing");
       try {
         const wav = await r.stop();
-        const text = (await api.transcribe(wav)).trim();
+        const heard = await api.transcribe(wav);
+        const text = heard.text.trim();
         if (text) onText(text);
         else onError("No speech was heard. Check the microphone and try again.");
+        if (heard.bangla && localStorage.getItem(NOT_NOW) !== "1") {
+          const st = await api.voiceStatus();
+          if (!st.bn_ready) setBn({ size: st.bn_size, afterText: true });
+        }
       } catch (e) {
         onError(errText(e));
       } finally {
@@ -50,7 +68,12 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
     if (phase !== "idle") return;
     try {
       const st = await api.voiceStatus();
-      if (!st.ready) {
+      if (st.lang === "bn" && !st.bn_ready) {
+        setBn({ size: st.bn_size });
+        if (st.bn_downloading) setBnProg(["download", 0, st.bn_size]);
+        return;
+      }
+      if (st.lang !== "bn" && !st.ready) {
         setOffer({ size: st.size });
         if (st.downloading) setDl([0, st.size]);
         return;
@@ -76,7 +99,22 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
     }
   }
 
+  async function prepareBangla() {
+    setBnProg(["download", 0, bn?.size ?? 1]);
+    try {
+      await api.downloadBanglaModel();
+      const after = bn?.afterText;
+      setBn(null);
+      setBnProg(null);
+      if (!after) void click();
+    } catch (e) {
+      setBnProg(null);
+      if (!/download stopped|^stopped/.test(errText(e))) onError(errText(e));
+    }
+  }
+
   const mb = (n: number) => `${Math.round(n / 1e6)} MB`;
+  const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
   return (
     <>
       <button
@@ -92,6 +130,52 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
         <span className="small mic-time" aria-live="polite">
           {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}
         </span>
+      )}
+      {bn && !offer && (
+        <div className="voice-offer" role="dialog" aria-label="Bangla voice setup">
+          <div className="row">
+            <Mic size={16} />
+            <strong className="grow">বাংলা voice</strong>
+            <button className="icon-btn sm" aria-label="Close" onClick={() => (bnProg ? void api.cancelBanglaDownload() : setBn(null))}>
+              <X size={14} />
+            </button>
+          </div>
+          {bnProg ? (
+            <>
+              <p className="small muted">
+                {STAGE[bnProg[0]]}
+                {bnProg[0] === "download" ? ` ${gb(bnProg[1])} of ${gb(bnProg[2])}` : ""}
+              </p>
+              {bnProg[0] === "download" ? <progress max={bnProg[2]} value={bnProg[1]} /> : <progress />}
+              <button className="btn sm" onClick={() => void api.cancelBanglaDownload()}>
+                Stop (resumes later)
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="small muted">
+                {bn.afterText ? "That sounded like Bangla. " : ""}A Bangla-trained speech model understands Bangla far better. BHAI downloads it from its
+                authors (Bengali.AI, {gb(bn.size)}, one time), converts it on this Mac to about 0.5 GB and deletes the original.
+              </p>
+              <div className="row">
+                <button className="btn primary sm" onClick={() => void prepareBangla()}>
+                  <Download size={14} /> Get Bangla voice
+                </button>
+                {bn.afterText && (
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      localStorage.setItem(NOT_NOW, "1");
+                      setBn(null);
+                    }}
+                  >
+                    Not now
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
       )}
       {offer && (
         <div className="voice-offer" role="dialog" aria-label="Voice input setup">

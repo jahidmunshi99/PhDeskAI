@@ -143,6 +143,8 @@ pub struct RunCtx {
     pub servers: Option<Arc<crate::servers::Servers>>,
     /// The direct internet tools (web_search, web_fetch) are offered.
     pub web: bool,
+    /// `bhai-ocr` + a private temp folder: text in pictures for models that cannot see.
+    pub ocr: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// What the system prompt says about the browsers.
@@ -162,6 +164,40 @@ pub fn os_name() -> &'static str {
         "Windows (PowerShell)"
     } else {
         "Linux"
+    }
+}
+
+/// A model that cannot see gets the words in the latest message's pictures, read once with macOS's own text
+/// recognition and kept as attachments of that message (so they are not read again).
+async fn read_picture_text(host: &dyn Host, chat: &mut Chat, rc: &RunCtx) {
+    let Some((bin, tmp)) = rc.ocr.as_ref().filter(|(b, _)| b.is_file()) else {
+        host.emit(Event::Notice { text: "This model cannot see pictures. Use a model with image support (a vision file next to it).".into() });
+        return;
+    };
+    let Some(i) = chat.messages.len().checked_sub(1) else { return };
+    let pics = chat.messages[i].images.clone();
+    let mut found = 0;
+    for (n, url) in pics.iter().enumerate() {
+        let name = format!("Text read from picture {}", n + 1);
+        if chat.messages[i].attachments.iter().any(|a| a.name == name) {
+            found += 1;
+            continue;
+        }
+        host.emit(Event::Progress { text: format!("Reading the text in picture {}…", n + 1) });
+        let text = match crate::ocr::read(bin, tmp, url).await {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => "(no text found in this picture)".to_string(),
+            Err(e) => format!("(could not read this picture: {e})"),
+        };
+        let note = "This model cannot see pictures; this is the text macOS found in it (layout, colours and images are lost; Bangla text is not read).";
+        chat.messages[i].attachments.push(crate::model::Attachment { name, text: format!("{note}\n\n{text}") });
+        found += 1;
+    }
+    if found > 0 {
+        if let Err(e) = host.save(chat) {
+            host.emit(Event::Error { text: format!("could not save the chat: {e}") });
+        }
+        host.emit(Event::Notice { text: "This model cannot see pictures, so it got the text in them instead.".into() });
     }
 }
 
@@ -233,7 +269,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
     let ctx = ctx_len(s, &model);
     let vision = model.vision.unwrap_or(true);
     if !vision && chat.messages.last().map(|m| !m.images.is_empty()).unwrap_or(false) {
-        host.emit(Event::Notice { text: "This model is text-only, so it cannot see the attached image(s). Use a model with image support (an mmproj file next to it).".into() });
+        read_picture_text(host, chat, rc).await;
     }
     let root = match project {
         Some(p) => Some(ProjectRoot::new(&p.path)?),

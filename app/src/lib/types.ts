@@ -77,6 +77,7 @@ export interface SettingsView {
   engine_mtp: "auto" | "on" | "off";
   ai_browser: "builtin" | "chrome";
   has_brave_key: boolean;
+  voice_lang: "auto" | "en" | "bn" | "any";
 }
 
 export interface Tune {

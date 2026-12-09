@@ -22,6 +22,9 @@ pub mod store;
 pub mod tasks;
 pub mod tools;
 pub mod voice;
+pub mod voice_convert;
+pub mod voice_learn;
+pub mod ocr;
 pub mod web;
 
 pub use reqwest;

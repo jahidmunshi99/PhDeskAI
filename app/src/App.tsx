@@ -999,7 +999,7 @@ export default function App() {
                 projectId={project?.id ?? null}
                 running={running}
                 canCapture={!!info?.can_capture}
-                visionOff={activeModel?.vision === false}
+                visionOff={!chat.agent && activeModel?.vision === false}
                 onSend={send}
                 onQueue={(o) => setQueued((q) => ({ ...q, [chat.id]: [...(q[chat.id] ?? []), o] }))}
                 queued={queued[chat.id] ?? []}
@@ -1075,7 +1075,7 @@ export default function App() {
           chat={side}
           run={side ? live[side.id] : undefined}
           canCapture={!!info?.can_capture}
-          visionOff={activeModel?.vision === false}
+          visionOff={!side?.agent && activeModel?.vision === false}
           onSend={sendSide}
           onStop={() => side && void api.stop(side.id)}
           onAnswer={(aid, d, reason) => side && void api.answerApproval(side.id, aid, d as "allow" | "deny", reason).catch((e) => showError(errText(e)))}

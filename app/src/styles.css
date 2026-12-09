@@ -725,3 +725,9 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .usage-tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 12px; color: var(--fg-2); font: inherit; cursor: pointer; white-space: nowrap; min-height: 36px; }
 .usage-tabs button.on { color: var(--fg); border-bottom-color: var(--fg); font-weight: 600; }
 .usage-limit { margin: 8px 0 0; }
+
+/* Settings › Voice › Learned words */
+.voice-learned h4 { margin: 10px 0 2px; }
+.learned-list { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; max-height: 240px; overflow-y: auto; position: relative; }
+.learned-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.learned-row input { min-width: 0; min-height: 32px; }

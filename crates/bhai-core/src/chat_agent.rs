@@ -76,9 +76,7 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
         return Err(Error::msg(format!("Refused: the {name} found first on your PATH is inside this project ({}).", ag.path.display())));
     }
     let last = chat.messages.iter().rposition(|m| m.role == Role::User).ok_or_else(|| Error::msg("nothing to answer"))?;
-    if !chat.messages[last].images.is_empty() {
-        host.emit(Event::Notice { text: format!("Pictures are not sent to {name} yet: only the text.") });
-    }
+    let pics = pictures(&chat.messages[last].images);
     let text = user_text(&chat.messages[last]);
     let earlier = history(&chat.messages[..last], "Earlier in this conversation (for context; you may not have seen it):");
     let level = Level::of(&chat.mode);
@@ -100,9 +98,9 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
         let model = (!ca.model.is_empty()).then_some(ca.model.as_str());
         let effort = ca.effort.as_deref();
         out = match ag.id.as_str() {
-            "claude" => claude(host, chat, rc, &ag, &root, level, &prompt, model, effort, session.as_deref()).await?,
-            "gemini" => gemini(host, chat, rc, &ag, &root, level, &prompt, model, effort, session.as_deref()).await?,
-            _ => codex(host, chat, rc, &ag, &root, level, &prompt, model, effort, session.as_deref()).await?,
+            "claude" => claude(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref()).await?,
+            "gemini" => gemini(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref()).await?,
+            _ => codex(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref()).await?,
         };
         if out.resume_failed && attempt == 0 {
             host.emit(Event::Notice { text: format!("{name} could not continue its earlier session: starting a new one (with this chat as context).") });
@@ -554,10 +552,34 @@ fn tool_result_text(c: &Value) -> String {
     }
 }
 
+/// A picture for another AI: its type and base64 data, from the message's `data:` URL.
+pub struct Pic {
+    pub mime: String,
+    pub data: String,
+}
+
+/// The message's pictures that are images in a type all three AIs read (PNG, JPEG, GIF, WebP).
+fn pictures(urls: &[String]) -> Vec<Pic> {
+    urls.iter()
+        .filter_map(|u| {
+            let rest = u.strip_prefix("data:")?;
+            let (mime, data) = rest.split_once(";base64,")?;
+            matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp").then(|| Pic { mime: mime.to_string(), data: data.to_string() })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn claude(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
+async fn claude(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
     let mut p = spawn(ag, root, &claude_args(level, model, effort, session))?;
-    send(&mut p.stdin, &json!({ "type": "user", "message": { "role": "user", "content": prompt } })).await?;
+    let content = if pics.is_empty() {
+        json!(prompt)
+    } else {
+        let mut parts: Vec<Value> = pics.iter().map(|p| json!({ "type": "image", "source": { "type": "base64", "media_type": p.mime, "data": p.data } })).collect();
+        parts.push(json!({ "type": "text", "text": prompt }));
+        Value::Array(parts)
+    };
+    send(&mut p.stdin, &json!({ "type": "user", "message": { "role": "user", "content": content } })).await?;
     let mut out = Outcome { session: session.map(String::from), ..Default::default() };
     let mut steps = Steps::default();
     let mut started = false;
@@ -742,7 +764,7 @@ async fn codex_lockdown(ag: &AgentInfo, root: &ProjectRoot) -> Result<Vec<String
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
+async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
     let mut args = codex_lockdown(ag, root).await?;
     args.insert(0, "app-server".to_string());
     let mut p = spawn(ag, root, &args)?;
@@ -805,7 +827,9 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                 let tid = m.pointer("/result/thread/id").and_then(Value::as_str).ok_or_else(|| Error::msg("Codex did not open a thread"))?.to_string();
                 out.session = Some(tid.clone());
                 thread = Some(tid.clone());
-                let mut tp = json!({ "threadId": tid, "input": [{ "type": "text", "text": text }] });
+                let mut input: Vec<Value> = pics.iter().map(|p| json!({ "type": "image", "url": format!("data:{};base64,{}", p.mime, p.data) })).collect();
+                input.push(json!({ "type": "text", "text": text }));
+                let mut tp = json!({ "threadId": tid, "input": input });
                 if let Some(e) = effort {
                     tp["effort"] = json!(e);
                 }
@@ -1080,7 +1104,7 @@ fn gemini_changes(root: &ProjectRoot, tc: &Value) -> std::result::Result<Vec<Gem
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
+async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
     let mut p = spawn(ag, root, &["acp".to_string(), "--disable-telemetry".to_string()])?;
     let cwd = root.path().to_string_lossy().to_string();
     let text = if level == Level::Plan {
@@ -1095,7 +1119,9 @@ async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, r
     let mut sid: Option<String> = None;
     let mut ended = false;
     let (init_id, open_id, model_id, prompt_id) = (1, 2, 3, 4);
-    let prompt_msg = |s: &str| json!({ "jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": { "sessionId": s, "prompt": [{ "type": "text", "text": text }] } });
+    let mut blocks: Vec<Value> = pics.iter().map(|p| json!({ "type": "image", "mimeType": p.mime, "data": p.data })).collect();
+    blocks.push(json!({ "type": "text", "text": text }));
+    let prompt_msg = |s: &str| json!({ "jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": { "sessionId": s, "prompt": blocks } });
     send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": init_id, "method": "initialize", "params": { "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } } })).await?;
     loop {
         let line = tokio::select! {

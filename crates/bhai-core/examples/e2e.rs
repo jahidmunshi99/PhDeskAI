@@ -67,7 +67,7 @@ async fn main() {
     let chat = Chat { id: bhai_core::new_id(), project_id: Some(project.id.clone()), title: "t".into(), mode: Mode::Work, effort: Some("low".into()), created: 0, updated: 0, messages: vec![user], summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, pinned: false, archived: false };
     let approvals = Approvals::default();
     let host = Arc::new(Print { approvals: Mutex::new(Some(approvals.clone())), deny });
-    let mk_rc = |approvals: Approvals| RunCtx { cancel: CancellationToken::new(), approvals, perms: Default::default(), browser: None, sites: Default::default(), chrome: None, chrome_default: false, chrome_sites: Default::default(), last_browser: Default::default(), image: None, tasks: None, memory: None, tainted: Default::default(), servers: None, web: std::env::var("BHAI_WEB").is_ok() };
+    let mk_rc = |approvals: Approvals| RunCtx { cancel: CancellationToken::new(), approvals, perms: Default::default(), browser: None, sites: Default::default(), chrome: None, chrome_default: false, chrome_sites: Default::default(), last_browser: Default::default(), image: None, tasks: None, memory: None, tainted: Default::default(), servers: None, web: std::env::var("BHAI_WEB").is_ok(), ocr: std::env::var("BHAI_OCR").ok().map(|b| (b.into(), std::env::temp_dir().join("bhai-e2e-ocr"))) };
     let rc = mk_rc(approvals.clone());
     let mut s = Settings::default();
     s.max_steps = 12;

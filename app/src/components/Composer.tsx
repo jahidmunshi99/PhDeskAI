@@ -52,6 +52,8 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
+  // Voice transcripts inserted since the last send, to learn from what the user corrected.
+  const voiceHeard = useRef<string[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
   const suggestSeq = useRef(0);
 
@@ -161,10 +163,18 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
   }
 
   /** how: send now (or queue while answering), queue for later, or send in a forked chat. */
+  /** Learns from voice text the user corrected before sending (whatever way it is sent). */
+  function learnFrom(sent: string) {
+    const heard = voiceHeard.current.join(" ").trim();
+    voiceHeard.current = [];
+    if (heard && heard !== sent) void api.learnVoice(heard, sent).catch(() => {});
+  }
+
   async function send(how: "send" | "queue" | "fork" = "send") {
     if (busy) return;
     const t = text.trim();
     if (!t && !images.length && !files.length) return;
+    learnFrom(t);
     const mentions = [...mentioned].filter((p) => text.includes("@" + p));
     if (how === "fork" && onFork) {
       setBusy(true);
@@ -288,6 +298,8 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           placeholder={imageMode ? "Describe the picture (“words in quotes” go on it), or ask a question…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Write a message…"}
           onChange={(e) => {
             setText(e.target.value);
+            // A cleared draft is a new message, not a correction of what was spoken.
+            if (!e.target.value.trim()) voiceHeard.current = [];
             void updateSuggest(e.target.value, e.target.selectionStart);
           }}
           onPaste={(e) => {
@@ -378,6 +390,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
         <VoiceButton
           onError={onError}
           onText={(t) => {
+            voiceHeard.current.push(t);
             const el = ta.current;
             const pos = el ? el.selectionStart : text.length;
             const pre = text.slice(0, pos);

@@ -68,6 +68,7 @@ struct AppState {
     picked_models: Mutex<std::collections::HashSet<String>>,
     /// Set while the speech model downloads (Stop cancels it).
     voice_dl: Mutex<Option<CancellationToken>>,
+    bn_dl: Mutex<Option<CancellationToken>>,
     model_dl: Mutex<Option<CancellationToken>>,
     /// Long-running commands the AI started (Background tasks panel); all stopped on quit.
     tasks: Arc<bhai_core::tasks::Tasks>,
@@ -306,6 +307,10 @@ struct VoiceView {
     ready: bool,
     downloading: bool,
     size: u64,
+    lang: String,
+    bn_ready: bool,
+    bn_downloading: bool,
+    bn_size: u64,
 }
 
 #[tauri::command]
@@ -314,6 +319,88 @@ fn voice_status(state: State<'_, AppState>) -> VoiceView {
         ready: bhai_core::voice::model_ready(&data_root().join("voice")),
         downloading: state.voice_dl.lock().unwrap().is_some(),
         size: bhai_core::voice::MODEL_SIZE,
+        lang: state.settings.lock().unwrap().voice_lang.clone(),
+        bn_ready: bhai_core::voice::bn_ready(&data_root().join("voice")),
+        bn_downloading: state.bn_dl.lock().unwrap().is_some(),
+        bn_size: bhai_core::voice::BN_DOWNLOAD,
+    }
+}
+
+/// The Bangla speech model: downloaded from its authors, converted and shrunk on this Mac. Progress goes out as
+/// "voice-bangla" events: [stage, done, total].
+#[tauri::command]
+async fn download_bangla_model(state: State<'_, AppState>) -> CmdResult<()> {
+    let cancel = {
+        let mut d = state.bn_dl.lock().unwrap();
+        if d.is_some() {
+            return Err("The Bangla speech model is already being prepared.".into());
+        }
+        let c = CancellationToken::new();
+        *d = Some(c.clone());
+        c
+    };
+    let last = Mutex::new((None, 0u64));
+    let r = bhai_core::voice::prepare_bangla(
+        &state.web,
+        &data_root().join("voice"),
+        &engine_host::sidecar("whisper-quantize"),
+        |stage, done, total| {
+            let mut l = last.lock().unwrap();
+            if l.0 != Some(stage) || done == total || done.saturating_sub(l.1) >= 8 << 20 {
+                *l = (Some(stage), done);
+                if let Some(app) = APP.get() {
+                    use tauri::Emitter;
+                    let _ = app.emit("voice-bangla", (stage, done, total));
+                }
+            }
+        },
+        &cancel,
+    )
+    .await;
+    *state.bn_dl.lock().unwrap() = None;
+    r.map(|_| ()).map_err(e2s)
+}
+
+/// One writer at a time for learned.json (learning and the Settings list).
+static LEARNED_LOCK: Mutex<()> = Mutex::new(());
+
+/// Learns from a voice transcript the user corrected before sending; returns the new or changed fixes.
+#[tauri::command]
+fn learn_voice(heard: String, sent: String) -> CmdResult<Vec<bhai_core::voice_learn::Fix>> {
+    if heard.len() > 20_000 || sent.len() > 200_000 {
+        return Ok(Vec::new());
+    }
+    let dir = data_root().join("voice");
+    let _g = LEARNED_LOCK.lock().unwrap();
+    let mut l = bhai_core::voice_learn::load(&dir);
+    let changed = l.learn(&heard, &sent);
+    if !changed.is_empty() || !l.fixes.is_empty() {
+        bhai_core::voice_learn::save(&dir, &l).map_err(e2s)?;
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+fn voice_learned() -> Vec<bhai_core::voice_learn::Fix> {
+    bhai_core::voice_learn::load(&data_root().join("voice")).fixes
+}
+
+/// Saves the list as edited in Settings › Voice (cleaned: no blanks, no duplicates, capped).
+#[tauri::command]
+fn set_voice_learned(fixes: Vec<bhai_core::voice_learn::Fix>) -> CmdResult<Vec<bhai_core::voice_learn::Fix>> {
+    if fixes.len() > bhai_core::voice_learn::MAX_FIXES * 2 {
+        return Err("Too many entries.".into());
+    }
+    let _g = LEARNED_LOCK.lock().unwrap();
+    let l = bhai_core::voice_learn::Learned { fixes: bhai_core::voice_learn::clean(fixes) };
+    bhai_core::voice_learn::save(&data_root().join("voice"), &l).map_err(e2s)?;
+    Ok(l.fixes)
+}
+
+#[tauri::command]
+fn cancel_bangla_download(state: State<'_, AppState>) {
+    if let Some(c) = state.bn_dl.lock().unwrap().as_ref() {
+        c.cancel();
     }
 }
 
@@ -469,7 +556,7 @@ async fn delete_model(state: State<'_, AppState>, path: String) -> CmdResult<()>
 
 /// Speech to text. The recording arrives as the raw request body (a 16 kHz mono WAV).
 #[tauri::command]
-async fn transcribe(request: tauri::ipc::Request<'_>) -> CmdResult<String> {
+async fn transcribe(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CmdResult<bhai_core::voice::Heard> {
     let tauri::ipc::InvokeBody::Raw(wav) = request.body() else {
         return Err("Expected the recording as raw bytes.".into());
     };
@@ -479,11 +566,15 @@ async fn transcribe(request: tauri::ipc::Request<'_>) -> CmdResult<String> {
         return Err("Still turning the last recording into text.".into());
     };
     let voice = data_root().join("voice");
-    if !bhai_core::voice::model_ready(&voice) {
+    let lang = state.settings.lock().unwrap().voice_lang.clone();
+    let general = bhai_core::voice::model_ready(&voice).then(|| bhai_core::voice::model_path(&voice));
+    let bangla = bhai_core::voice::bn_ready(&voice).then(|| bhai_core::voice::bn_path(&voice));
+    if general.is_none() && !(lang == "bn" && bangla.is_some()) {
         return Err("Download the speech model first.".into());
     }
     let cancel = CancellationToken::new();
-    bhai_core::voice::transcribe(&engine_host::whisper_binary(), &bhai_core::voice::model_path(&voice), &data_root().join("tmp"), wav, "auto", &cancel)
+    let learned = bhai_core::voice_learn::load(&voice);
+    bhai_core::voice::transcribe(&engine_host::whisper_binary(), general.as_deref(), bangla.as_deref(), &data_root().join("tmp"), wav, &lang, &learned, &cancel)
         .await
         .map_err(e2s)
 }
@@ -1384,6 +1475,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         tainted: Default::default(),
         servers: Some(state.servers.clone()),
         web: true,
+        ocr: Some((engine_host::sidecar("bhai-ocr"), data_root().join("tmp"))),
     };
     slot.armed = false;
     let done_channel = channel.clone();
@@ -2009,6 +2101,7 @@ pub fn run() {
         tuning: Mutex::new(None),
         picked_models: Mutex::new(Default::default()),
         voice_dl: Mutex::new(None),
+        bn_dl: Mutex::new(None),
         model_dl: Mutex::new(None),
     };
 
@@ -2126,6 +2219,11 @@ pub fn run() {
             voice_status,
             download_voice_model,
             cancel_voice_download,
+            download_bangla_model,
+            cancel_bangla_download,
+            learn_voice,
+            voice_learned,
+            set_voice_learned,
             hub_search,
             hub_files,
             hub_download,

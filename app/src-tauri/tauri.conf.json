@@ -44,8 +44,10 @@
     "externalBin": [
       "binaries/llama-server",
       "binaries/whisper-cli",
+      "binaries/whisper-quantize",
       "binaries/sd-cli",
-      "binaries/bhai-chrome-bridge"
+      "binaries/bhai-chrome-bridge",
+      "binaries/bhai-ocr"
     ],
     "resources": {
       "../../extension/": "chrome-extension/",

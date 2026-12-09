@@ -358,6 +358,9 @@ pub struct Settings {
     /// Brave Search API key for web_search; empty = DuckDuckGo. Never sent to the UI.
     #[serde(default)]
     pub brave_key: String,
+    /// Voice input language: "auto" (English, or Bangla when it hears Bangla), "en", "bn", "any" (Whisper decides).
+    #[serde(default = "auto")]
+    pub voice_lang: String,
 }
 
 fn auto() -> String {
@@ -394,6 +397,7 @@ impl Default for Settings {
             engine_mtp: auto(),
             ai_browser: builtin(),
             brave_key: String::new(),
+            voice_lang: auto(),
         }
     }
 }
@@ -423,6 +427,7 @@ pub struct SettingsView {
     pub engine_mtp: String,
     pub ai_browser: String,
     pub has_brave_key: bool,
+    pub voice_lang: String,
 }
 
 /// What the UI sends back. `api_key`: None = keep the stored one; Some("") = delete it; Some(k) = replace.
@@ -457,6 +462,8 @@ pub struct SettingsUpdate {
     /// None = keep the stored Brave key; Some("") = delete it; Some(k) = replace.
     #[serde(default)]
     pub brave_key: Option<String>,
+    #[serde(default = "auto")]
+    pub voice_lang: String,
 }
 
 /// scheme://host:port, lowercased ("http://127.0.0.1:8000/v1" → "http://127.0.0.1:8000").
@@ -490,6 +497,7 @@ impl Settings {
             engine_mtp: self.engine_mtp.clone(),
             ai_browser: self.ai_browser.clone(),
             has_brave_key: !self.brave_key.is_empty(),
+            voice_lang: self.voice_lang.clone(),
         }
     }
 
@@ -548,6 +556,7 @@ impl Settings {
             }
             self.brave_key = k.to_string();
         }
+        self.voice_lang = if matches!(u.voice_lang.as_str(), "en" | "bn" | "any") { u.voice_lang } else { "auto".into() };
         Ok(())
     }
 }
@@ -591,6 +600,7 @@ mod tests {
             engine_mtp: "auto".into(),
             ai_browser: "builtin".into(),
             brave_key: None,
+            voice_lang: "auto".into(),
         }
     }
 

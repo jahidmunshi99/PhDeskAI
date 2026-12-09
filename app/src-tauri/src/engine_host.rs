@@ -37,6 +37,13 @@ pub fn whisper_binary() -> PathBuf {
     exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// A helper program shipped next to BHAI's executable (`Contents/MacOS` on macOS).
+pub fn sidecar(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    exe.parent().map(|d| d.join(&file)).unwrap_or_else(|| PathBuf::from(file))
+}
+
 /// sd-cli (stable-diffusion.cpp), shipped next to BHAI's executable like the engine.
 pub fn sd_binary() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();

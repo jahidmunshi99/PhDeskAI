@@ -57,10 +57,12 @@ case "$TRIPLE" in
   *apple-darwin) WFLAGS+=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3) ;;
 esac
 cmake -S "$WSRC" -B "$WB" "${WFLAGS[@]}" >/dev/null
-nice -n 19 cmake --build "$WB" --config Release -j "$JOBS" --target whisper-cli >/dev/null
-cp "$WB/bin/whisper-cli" "$OUT/whisper-cli-$TRIPLE.new"
-mv "$OUT/whisper-cli-$TRIPLE.new" "$OUT/whisper-cli-$TRIPLE"
-echo "voice:  $OUT/whisper-cli-$TRIPLE ($WTAG)"
+nice -n 19 cmake --build "$WB" --config Release -j "$JOBS" --target whisper-cli whisper-quantize >/dev/null
+for b in whisper-cli whisper-quantize; do
+  cp "$WB/bin/$b" "$OUT/$b-$TRIPLE.new"
+  mv "$OUT/$b-$TRIPLE.new" "$OUT/$b-$TRIPLE"
+done
+echo "voice:  $OUT/whisper-cli-$TRIPLE + whisper-quantize ($WTAG; the quantizer shrinks the Bangla model built on the Mac)"
 
 # ---- stable-diffusion.cpp (pictures): sd-cli, self-contained, no network/video features ----
 SSRC="$ROOT/third_party/stable-diffusion.cpp"
@@ -87,3 +89,13 @@ BB="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.t
 cp "$BB" "$OUT/bhai-chrome-bridge-$TRIPLE.new"
 mv "$OUT/bhai-chrome-bridge-$TRIPLE.new" "$OUT/bhai-chrome-bridge-$TRIPLE"
 echo "chrome: $OUT/bhai-chrome-bridge-$TRIPLE"
+
+# ---- bhai-ocr (text in pictures for models that cannot see): macOS Vision, Swift, no home paths ----
+case "$TRIPLE" in
+  *apple-darwin)
+    /usr/bin/xcrun swiftc -O -file-prefix-map "$HOME=/build" -debug-prefix-map "$HOME=/build" -target "${TRIPLE%%-*}-apple-macos13.3" \
+      "$ROOT/tools/bhai-ocr/main.swift" -o "$OUT/bhai-ocr-$TRIPLE.new"
+    mv "$OUT/bhai-ocr-$TRIPLE.new" "$OUT/bhai-ocr-$TRIPLE"
+    echo "ocr:    $OUT/bhai-ocr-$TRIPLE"
+    ;;
+esac

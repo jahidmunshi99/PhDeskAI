@@ -121,6 +121,18 @@ pub fn make_private_dir(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Makes an existing file owner-only (0600).
+pub fn set_private(p: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+    Ok(())
+}
+
 /// Atomic, owner-only write.
 pub fn write_private(p: &Path, data: &[u8]) -> Result<()> {
     let dir = p.parent().ok_or_else(|| Error::msg("no parent dir"))?;
