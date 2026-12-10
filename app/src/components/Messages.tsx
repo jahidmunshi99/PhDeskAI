@@ -108,6 +108,21 @@ function StepPictures({ t }: { t: ToolRecord }) {
   );
 }
 
+/** Small previews of the page screenshots a step took (kept in the chat), opening full size on click. */
+function ShotThumbs({ m }: { m: Message }) {
+  const ctx = useContext(StepContext);
+  if (!m.images?.length) return null;
+  return (
+    <div className="step-pics">
+      {m.images.map((u, i) => (
+        <button key={i} className="step-pic" onClick={() => ctx?.onImage?.(u)} aria-label="Open the screenshot" title="Screenshot the AI took">
+          <img src={u} alt="" />
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function ToolCard({ m }: { m: Message }) {
   const t = m.tool;
   const [open, setOpen] = useState(false);
@@ -231,6 +246,8 @@ export const ActivityGroup = memo(function ActivityGroup({ tools, thoughts, live
   const failed = tools.filter((m) => m.tool?.status === "error" && exitCodeOf(m.tool) === null).length;
   const declined = tools.filter((m) => m.tool?.status === "denied").length;
   const withPictures = tools.filter((m) => m.tool && picturePaths(m.tool).length).slice(-3);
+  // Page screenshots it took show too (the last two), so the user sees what the AI looked at.
+  const withShots = tools.filter((m) => m.images?.length).slice(-2);
   // One step: its own description is the clearest title.
   const title = tools.length === 1 ? tools[0]!.tool!.summary : activityTitle(tools);
   return (
@@ -244,6 +261,7 @@ export const ActivityGroup = memo(function ActivityGroup({ tools, thoughts, live
       </button>
       {/* Folded: the pictures its steps read or wrote still show (the last few), so the user sees what it checked. */}
       {!open && withPictures.map((m) => <StepPictures key={m.id} t={m.tool!} />)}
+      {!open && withShots.map((m) => <ShotThumbs key={`shot-${m.id}`} m={m} />)}
       {open && (
         <div className="activity-body">
           {thoughts.trim() && <Thinking text={thoughts} live={false} />}
