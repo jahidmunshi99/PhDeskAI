@@ -14,7 +14,9 @@ verify_src() { # <dir> <commit>
   got=$(/usr/bin/git -C "$1" rev-parse HEAD)
   [ "$got" = "$2" ] || { echo "$1 is at $got, expected $2" >&2; exit 1; }
   [ -z "$(/usr/bin/git -C "$1" status --porcelain --untracked-files=no --ignore-submodules=none)" ] || { echo "$1 has local changes; refusing to build" >&2; exit 1; }
-  if /usr/bin/git -C "$1" submodule status --recursive | /usr/bin/grep -q '^[+U-]'; then
+  # "+" = checked out at another commit, "U" = conflict. A submodule that is not checked out at all ("-",
+  # e.g. a project's test data) has no files, so nothing of it can reach the build.
+  if /usr/bin/git -C "$1" submodule status --recursive | /usr/bin/grep -q '^[+U]'; then
     echo "$1: a submodule is not at its recorded commit" >&2; exit 1
   fi
 }
