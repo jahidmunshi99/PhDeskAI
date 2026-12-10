@@ -1735,7 +1735,9 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         if settings.engine == "builtin" && !matches!(engine.status(), EngineStatus::Ready { .. }) {
             host.emit(Event::Notice { text: "Loading the model…".into() });
         }
-        match engine_host::resolve(&engine, &tunes, &settings, &models, &rc.cancel).await {
+        // Pictures in this chat, or a browser the AI already used here (its screenshots): load the vision file.
+        let wants_vision = chat.messages.iter().any(|m| !m.images.is_empty()) || rc.last_browser.lock().unwrap().is_some();
+        match engine_host::resolve(&engine, &tunes, &settings, &models, wants_vision, &rc.cancel).await {
             Ok((settings, lease)) => {
                 if lease.is_some() {
                     // Right after a load, a long chat gets its saved prompt cache back.
@@ -2327,7 +2329,7 @@ async fn compact_chat(state: State<'_, AppState>, chat_id: String) -> CmdResult<
         g = state.heavy.read() => g,
         _ = slot.cancel.cancelled() => return Err("Stopped.".into()),
     };
-    let (s, _lease) = engine_host::resolve(&state.engine, &state.tunes, &s, &state.models, &slot.cancel).await?;
+    let (s, _lease) = engine_host::resolve(&state.engine, &state.tunes, &s, &state.models, false, &slot.cancel).await?;
     agent::compact(&state.client, &s, &mut chat, &slot.cancel).await.map_err(e2s)?;
     state.store.save_chat(&chat).map_err(e2s)?;
     drop(slot);

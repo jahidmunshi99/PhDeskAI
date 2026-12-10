@@ -169,13 +169,17 @@ pub fn model_info(s: &Settings, models: &Path, tunes: &Tunes) -> Result<ModelInf
 }
 
 /// The settings a run uses. Built-in engine: start it if needed (stoppable through `cancel`) and hold a
-/// lease so it is not unloaded mid-answer.
-pub async fn resolve(engine: &Arc<Engine>, tunes: &Tunes, s: &Settings, models: &Path, cancel: &CancellationToken) -> Result<(Settings, Option<Lease>), String> {
+/// lease so it is not unloaded mid-answer. The model's vision file (~0.9 GB of RAM) is loaded only when
+/// `vision` says the chat needs pictures; a server already running with it keeps it (no reload).
+pub async fn resolve(engine: &Arc<Engine>, tunes: &Tunes, s: &Settings, models: &Path, vision: bool, cancel: &CancellationToken) -> Result<(Settings, Option<Lease>), String> {
     if s.engine != "builtin" {
         return Ok((s.clone(), None));
     }
     let m = chosen_model(s, models)?;
-    let sp = spec(s, &m, tunes);
+    let mut sp = spec(s, &m, tunes);
+    if !vision && sp.mmproj.is_some() && !engine.runs(&sp).await {
+        sp.mmproj = None;
+    }
     let (ep, lease) = tokio::select! {
         r = engine.ensure(&sp) => r.map_err(|e| e.to_string())?,
         _ = cancel.cancelled() => return Err("Stopped while the model was loading.".into()),

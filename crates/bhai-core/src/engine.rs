@@ -322,6 +322,13 @@ impl Engine {
         self.status.lock().unwrap().clone()
     }
 
+    /// True when a server with exactly this spec is running (used to keep a loaded vision file instead of
+    /// reloading the model without it).
+    pub async fn runs(&self, spec: &EngineSpec) -> bool {
+        let mut slot = self.running.lock().await;
+        slot.as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None)) && r.spec == *spec && !r.broken.load(Ordering::SeqCst))
+    }
+
     fn set_status(&self, s: EngineStatus) {
         let changed = {
             let mut cur = self.status.lock().unwrap();
@@ -443,6 +450,9 @@ impl Engine {
             "-a".into(),
             spec.alias.clone(),
         ];
+        // llama-server keeps earlier prompts in RAM to switch chats fast; its default lets that grow to 8 GiB
+        // over a long session. 2 GiB keeps the last chats or two (big chats also have the disk cache).
+        args.extend(["--cache-ram", "2048"].map(String::from));
         if spec.kv_q8 {
             // 8-bit V cache needs flash attention.
             args.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"].map(String::from));
