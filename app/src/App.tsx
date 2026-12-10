@@ -31,6 +31,9 @@ import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/D
 
 /** Must match bhai_core::mac::CONTROL_PROGRESS. */
 const CONTROL_PROGRESS = "BHAI is controlling ";
+/** "Loading the model…" and "Loading the model with picture support…": progress lines, gone once the model answers. */
+const isLoadingNotice = (n: string) => n.startsWith("Loading the model");
+
 const emptyLive = (): LiveRun => ({ streaming: null, toolName: null, approvals: [], usage: null, notices: [], error: null, running: true });
 
 type Dialog =
@@ -193,8 +196,8 @@ export default function App() {
     (chatId: string) => (e: AgentEvent) => {
       switch (e.type) {
         case "started":
-          // The model is answering, so "Loading the model…" is over.
-          patchLive(chatId, (r) => ({ ...r, notices: r.notices.filter((n) => n !== "Loading the model…"), streaming: { id: e.message_id, role: "assistant", content: "", reasoning: "", created: Date.now() }, toolName: null }));
+          // The model is answering, so any "Loading the model…" line is over.
+          patchLive(chatId, (r) => ({ ...r, notices: r.notices.filter((n) => !isLoadingNotice(n)), streaming: { id: e.message_id, role: "assistant", content: "", reasoning: "", created: Date.now() }, toolName: null }));
           break;
         case "reasoning":
           patchLive(chatId, (r) => (r.streaming?.id === e.message_id ? { ...r, streaming: { ...r.streaming, reasoning: (r.streaming.reasoning ?? "") + e.text } } : r));
@@ -253,7 +256,7 @@ export default function App() {
           patchLive(chatId, (r) => ({ ...r, error: e.text }));
           break;
         case "done":
-          patchLive(chatId, (r) => ({ ...r, running: false, streaming: null, approvals: [], toolName: null, control: undefined }));
+          patchLive(chatId, (r) => ({ ...r, running: false, streaming: null, approvals: [], toolName: null, control: undefined, notices: r.notices.filter((n) => !isLoadingNotice(n)) }));
           refreshChats();
           if (sideId.current === chatId) api.getChat(chatId).then((c) => sideId.current === chatId && setSide(c)).catch(() => {});
           if (currentId.current === chatId) {
