@@ -3,6 +3,7 @@ import { BarChart3 } from "lucide-react";
 import { api } from "../lib/api";
 import type { AgentTotals, AgentUsage, UsageSummary, UsageTotals } from "../lib/types";
 import { Modal } from "./Dialogs";
+import { LimitBar, type LimitInfo } from "./LimitBar";
 
 type Range = "today" | "week" | "month" | "year" | "all";
 const RANGES: { id: Range; label: string }[] = [
@@ -112,7 +113,7 @@ function limitLine(l: AgentUsage["limit"]): string | null {
   return `${kind[0].toUpperCase()}${kind.slice(1)} limit: ${status}${reset} (reported ${new Date(l.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })})`;
 }
 
-function AgentTab({ u }: { u: AgentUsage }) {
+function AgentTab({ u, limitInfo }: { u: AgentUsage; limitInfo?: LimitInfo }) {
   const [range, setRange] = useState<Range>("week");
   const t = u[range];
   // Same chart rule as "This Mac": Today/7 days show the last 7 days; Month only this month's days.
@@ -154,7 +155,7 @@ function AgentTab({ u }: { u: AgentUsage }) {
           <span className="muted small">{u.id === "claude" ? "your subscription covers it" : `not reported by ${name}`}</span>
         </div>
       </div>
-      {limit && <p className="small usage-limit">{limit}</p>}
+      {limitInfo && limitInfo.windows.length > 0 ? <LimitBar limit={limitInfo} /> : limit && <p className="small usage-limit">{limit}</p>}
       {(range === "today" || range === "week" || range === "month") && rows.length > 0 && <Bars rows={rows} label={keyLabel} />}
       <p className="muted small">
         What {name} reported for the chats that use it as their model in BHAI (not its use outside BHAI{` or through /${u.id}`}).
@@ -169,9 +170,11 @@ export function UsageDialog({ onClose }: { onClose: () => void }) {
   const [err, setErr] = useState<string | null>(null);
   const [agents, setAgents] = useState<AgentUsage[]>([]);
   const [tab, setTab] = useState("local");
+  const [limits, setLimits] = useState<LimitInfo[]>([]);
   useEffect(() => {
     api.usageSummary().then(setS).catch((e) => setErr(String(e)));
     api.agentsUsage().then(setAgents).catch(() => {});
+    api.agentLimits(true).then(setLimits).catch(() => {});
   }, []);
   const agentTab = agents.find((a) => a.id === tab);
   const t = s?.[range];
@@ -199,7 +202,7 @@ export function UsageDialog({ onClose }: { onClose: () => void }) {
           ))}
         </div>
       )}
-      {agentTab && <AgentTab u={agentTab} />}
+      {agentTab && <AgentTab u={agentTab} limitInfo={limits.find((l) => l.agent === agentTab.id)} />}
       {!agentTab && s && t && (
         <>
           <div className="seg usage-ranges" role="tablist">

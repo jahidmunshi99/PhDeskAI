@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhai_core::browser::{BoxFut, Browser};
+use bhai_core::browser::{BoxFut, Browser, Dialog, TabEntry, UploadFile};
 use bhai_core::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -48,6 +48,10 @@ pub struct ChromeLink {
     pending: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
     next: AtomicU64,
     state: Mutex<ChromeState>,
+    /// A confirm / prompt / leave-page dialog waiting in BHAI's tab (the extension reports it).
+    dialog: Mutex<Option<Dialog>>,
+    /// New tabs and downloads the extension reported since the agent last looked.
+    notes: Mutex<Vec<String>>,
 }
 
 /// Where the bridge looks for BHAI: always the real data folder (Chrome starts the bridge without our env).
@@ -57,7 +61,7 @@ pub fn socket_path() -> PathBuf {
 
 impl ChromeLink {
     pub fn start(app: AppHandle) -> Arc<Self> {
-        let link = Arc::new(ChromeLink { app, conn: Mutex::new(None), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), state: Mutex::new(ChromeState::default()) });
+        let link = Arc::new(ChromeLink { app, conn: Mutex::new(None), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), state: Mutex::new(ChromeState::default()), dialog: Mutex::new(None), notes: Mutex::new(Vec::new()) });
         let l = link.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(e) = l.listen().await {
@@ -165,6 +169,19 @@ impl ChromeLink {
         if let Some(url) = v.get("url").and_then(Value::as_str) {
             self.state.lock().unwrap().url = url.to_string();
         }
+        // The extension says with every answer and state change whether a dialog waits (null = none).
+        if let Some(d) = v.get("dialog") {
+            *self.dialog.lock().unwrap() = Dialog::from_value(d);
+        }
+        if let Some(list) = v.get("notes").and_then(Value::as_array) {
+            let mut n = self.notes.lock().unwrap();
+            for item in list.iter().filter_map(Value::as_str).take(20) {
+                if n.len() >= 40 {
+                    n.remove(0);
+                }
+                n.push(item.chars().take(400).collect());
+            }
+        }
         match v.get("ev").and_then(Value::as_str) {
             Some("hello") => {
                 {
@@ -205,6 +222,7 @@ impl ChromeLink {
             let mut s = self.state.lock().unwrap();
             s.connected = false;
         }
+        *self.dialog.lock().unwrap() = None;
         self.emit();
     }
 
@@ -215,6 +233,13 @@ impl ChromeLink {
     }
 
     async fn request(&self, mut msg: Value) -> Result<Value> {
+        // Part of every safety check lives in the extension: an older one is not used at all.
+        {
+            let s = self.state.lock().unwrap();
+            if s.connected && !bhai_core::browser::extension_ok(&s.version) {
+                return Err(Error::msg(bhai_core::browser::OLD_EXTENSION));
+            }
+        }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         msg["id"] = json!(id);
         let (tx, rx) = oneshot::channel();
@@ -282,6 +307,16 @@ impl Browser for ChromeLink {
         Box::pin(async move { self.request(json!({ "op": "eval", "js": js, "quick": true })).await.map(|v| v.to_string()) })
     }
 
+    // The extension runs BHAI's scripts in a world of BHAI's own (the page cannot reach it); only these two
+    // run where the page's own scripts run ("page": true): the approved browser_eval code and the console log.
+    fn eval_page<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
+        Box::pin(async move { self.request(json!({ "op": "eval", "js": js, "page": true })).await.map(|v| v.to_string()) })
+    }
+
+    fn peek_page<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
+        Box::pin(async move { self.request(json!({ "op": "eval", "js": js, "quick": true, "page": true })).await.map(|v| v.to_string()) })
+    }
+
     fn current_url(&self) -> String {
         self.state.lock().unwrap().url.clone()
     }
@@ -311,19 +346,82 @@ impl Browser for ChromeLink {
 
     /// Real mouse and keyboard events (Chrome's own input, like a person's).
     fn input<'a>(&'a self, ev: &'a bhai_core::browser::Input) -> BoxFut<'a, ()> {
-        use bhai_core::browser::Input;
+        use bhai_core::browser::{Input, KeySpec};
         // Typing and deleting are done inside the page on the approved field itself (never "whatever has
         // focus" a moment later, which a page could switch to a password field between two commands).
-        if matches!(ev, Input::Text { .. }) || matches!(ev, Input::Key { key } if key == "Backspace" || key == "Delete") {
+        // Real typing (`Insert`) is checked by the extension right before it: the field must still be `fid`.
+        let edits = |key: &str, mods: u8| KeySpec { key: key.to_string(), mods }.edits_text();
+        if matches!(ev, Input::Text { .. }) || matches!(ev, Input::Key { key, mods, .. } if edits(key, *mods)) {
             return bhai_core::browser::input_in_page(self, ev);
         }
         let msg = match ev {
-            Input::Click { x, y } => json!({ "op": "input", "kind": "click", "x": x, "y": y }),
+            Input::Pointer { x, y, act, to } => {
+                let mut m = json!({ "op": "input", "kind": "pointer", "act": act.js(), "x": x, "y": y });
+                if let Some((tx, ty)) = to {
+                    m["tx"] = json!(tx);
+                    m["ty"] = json!(ty);
+                }
+                m
+            }
             Input::Scroll { x, y, dx, dy } => json!({ "op": "input", "kind": "scroll", "x": x, "y": y, "dx": dx, "dy": dy }),
-            Input::Key { key } => json!({ "op": "input", "kind": "key", "key": key }),
-            Input::Text { text, fid } => json!({ "op": "input", "kind": "text", "text": text, "fid": fid }),
+            Input::Key { key, mods, repeat } => json!({ "op": "input", "kind": "key", "key": key, "mods": mods, "repeat": repeat }),
+            Input::Text { text, fid } | Input::Insert { text, fid } => json!({ "op": "input", "kind": "text", "text": text, "fid": fid }),
         };
         Box::pin(async move { self.request(msg).await.map(|_| ()) })
+    }
+
+    fn trusted_input(&self) -> bool {
+        true
+    }
+
+    fn tabs(&self) -> BoxFut<'_, Vec<TabEntry>> {
+        Box::pin(async move {
+            let v = self.request(json!({ "op": "tabs" })).await?;
+            let list = v.as_array().ok_or_else(|| Error::msg("Chrome sent no tab list"))?;
+            Ok(list.iter().take(30).filter_map(|t| serde_json::from_value::<TabEntry>(t.clone()).ok()).collect())
+        })
+    }
+
+    fn tab_switch(&self, id: u64) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.request(json!({ "op": "tab_switch", "tab": id })).await.map(|_| ()) })
+    }
+
+    fn tab_close(&self, id: u64) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.request(json!({ "op": "tab_close", "tab": id })).await.map(|_| ()) })
+    }
+
+    fn tab_new(&self) -> BoxFut<'_, ()> {
+        Box::pin(async move { self.request(json!({ "op": "tab_new" })).await.map(|_| ()) })
+    }
+
+    fn dialog(&self) -> Option<Dialog> {
+        self.dialog.lock().unwrap().clone()
+    }
+
+    fn answer_dialog<'a>(&'a self, accept: bool, text: Option<&'a str>, expect: &'a Dialog) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            // The extension answers only the dialog the user approved: that very opening (its number), in that
+            // tab, with the same kind and message.
+            let mut m = json!({ "op": "dialog", "accept": accept, "expect": { "type": expect.kind, "message": expect.message, "id": expect.id, "tab": expect.tab } });
+            if let Some(t) = text {
+                m["text"] = json!(t);
+            }
+            self.request(m).await.map(|_| ())
+        })
+    }
+
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap())
+    }
+
+    fn upload<'a>(&'a self, id: u32, tok: &'a str, fp: &'a str, files: &'a [UploadFile]) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            // Chrome reads the files itself (DOM.setFileInputFiles), when the page sends them: `files` are BHAI's
+            // private copies (made and hashed before the card, checked again after it), never project paths.
+            let paths: Vec<String> = files.iter().map(|f| f.path.to_string_lossy().to_string()).collect();
+            let js = bhai_core::browser::upload_find_js(id, tok, fp);
+            self.request(json!({ "op": "upload", "js": js, "files": paths })).await.map(|_| ())
+        })
     }
 }
 

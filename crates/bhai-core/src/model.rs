@@ -176,6 +176,9 @@ pub struct Chat {
     /// Hidden from the date groups (kept; listed under "Archived", found by Search, restorable).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// What the user would probably send next (the AI's own guess, see `suggest`): ghost text in the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggest: Option<String>,
 }
 
 /// The other AI a chat talks to, with its model, thinking level and its own ongoing session.
@@ -189,6 +192,9 @@ pub struct ChatAgent {
     /// None = that model's own default.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Claude Code's fast mode for this chat (uses the limit faster). Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
     /// Claude's session id / Codex's thread id, so follow-ups continue the same conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -337,6 +343,9 @@ pub struct Settings {
     /// Summarise older messages on its own when the chat nears the context limit.
     #[serde(default = "yes")]
     pub auto_compact: bool,
+    /// Show a suggested next message in the box after each answer.
+    #[serde(default = "yes")]
+    pub suggest_next: bool,
     /// "builtin" = BHAI runs the model itself; "external" = use `base_url` (LM Studio, Ollama, …).
     #[serde(default = "builtin")]
     pub engine: String,
@@ -390,6 +399,7 @@ impl Default for Settings {
             theme: "system".into(),
             default_mode: Mode::Work,
             auto_compact: true,
+            suggest_next: true,
             engine: builtin(),
             local_model: String::new(),
             engine_ctx: 0,
@@ -420,6 +430,7 @@ pub struct SettingsView {
     pub theme: String,
     pub default_mode: Mode,
     pub auto_compact: bool,
+    pub suggest_next: bool,
     pub engine: String,
     pub local_model: String,
     pub engine_ctx: u32,
@@ -446,6 +457,9 @@ pub struct SettingsUpdate {
     pub default_mode: Mode,
     #[serde(default = "yes")]
     pub auto_compact: bool,
+    /// Show a suggested next message in the box after each answer.
+    #[serde(default = "yes")]
+    pub suggest_next: bool,
     #[serde(default = "builtin")]
     pub engine: String,
     #[serde(default)]
@@ -490,6 +504,7 @@ impl Settings {
             theme: self.theme.clone(),
             default_mode: self.default_mode.clone(),
             auto_compact: self.auto_compact,
+            suggest_next: self.suggest_next,
             engine: self.engine.clone(),
             local_model: self.local_model.clone(),
             engine_ctx: self.engine_ctx,
@@ -543,6 +558,7 @@ impl Settings {
         self.theme = u.theme;
         self.default_mode = u.default_mode;
         self.auto_compact = u.auto_compact;
+        self.suggest_next = u.suggest_next;
         self.engine = u.engine;
         self.local_model = local_model;
         self.engine_ctx = if u.engine_ctx == 0 { 0 } else { u.engine_ctx.clamp(2048, 1_048_576) };
@@ -593,6 +609,7 @@ mod tests {
             theme: "system".into(),
             default_mode: Mode::Work,
             auto_compact: true,
+            suggest_next: true,
             engine: "builtin".into(),
             local_model: String::new(),
             engine_ctx: 0,

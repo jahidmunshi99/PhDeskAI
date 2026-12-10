@@ -1,5 +1,7 @@
 // Turning pasted/dropped/picked files into attachments, in the webview (no file paths reach Rust).
 
+import { api } from "./api";
+
 const MAX_SIDE = 1600;
 const MAX_TEXT = 400 * 1024;
 
@@ -42,7 +44,17 @@ export function dataUrlToScaled(dataUrl: string): Promise<string> {
   return scaleFromSrc(dataUrl);
 }
 
+/** PDF, Word, Excel, PowerPoint, RTF and zip files: Rust reads their text. */
+export function isDocument(name: string) {
+  return /\.(pdf|docx|docm|xlsx|xlsm|xls|xlsb|ods|pptx|pptm|rtf|zip)$/i.test(name);
+}
+
 export async function fileToText(f: File): Promise<string> {
+  if (isDocument(f.name)) {
+    const max = /\.zip$/i.test(f.name) ? 256 : 64;
+    if (f.size > max * 1024 * 1024) throw new Error(`${f.name} is larger than ${max} MB`);
+    return api.readDocument(f.name, new Uint8Array(await f.arrayBuffer()));
+  }
   if (f.size > MAX_TEXT) throw new Error(`${f.name} is larger than 400 KB`);
   const buf = new Uint8Array(await f.arrayBuffer());
   if (buf.subarray(0, 8192).includes(0)) throw new Error(`${f.name} is not a text file`);

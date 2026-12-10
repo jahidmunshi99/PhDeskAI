@@ -33,6 +33,10 @@ interface Props {
   takesMentions?: boolean;
   /** Send in a forked chat (a copy of this conversation). */
   onFork?: (o: Outgoing) => Promise<boolean>;
+  /** A suggested reply ("1/a, 2/b"), shown as ghost text while the box is empty: Tab or → takes it, Enter sends it. */
+  suggestion?: string | null;
+  /** The AI's guess at the user's next message: ghost text too, but only Tab or → takes it (Enter never sends it). */
+  guess?: string | null;
 }
 
 /** The @word being typed at the caret, if any. */
@@ -43,7 +47,7 @@ function mentionAt(text: string, caret: number): { start: number; query: string 
   return { start: caret - m[2].length - 1, query: m[2] };
 }
 
-export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork }: Props) {
+export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess }: Props) {
   const [text, setText] = useState("");
   const [images, setImages] = useState<DraftImage[]>([]);
   const [files, setFiles] = useState<DraftFile[]>([]);
@@ -170,9 +174,9 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
     if (heard && heard !== sent) void api.learnVoice(heard, sent).catch(() => {});
   }
 
-  async function send(how: "send" | "queue" | "fork" = "send") {
+  async function send(how: "send" | "queue" | "fork" = "send", typed?: string) {
     if (busy) return;
-    const t = text.trim();
+    const t = (typed ?? text).trim();
     if (!t && !images.length && !files.length) return;
     learnFrom(t);
     const mentions = [...mentioned].filter((p) => text.includes("@" + p));
@@ -206,6 +210,12 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
       setMentioned(new Set());
     }
   }
+
+  // Ghost text only while nothing is drafted and nothing is answering.
+  const idle = !text && !images.length && !files.length && !running;
+  const ghost = idle ? suggestion || guess || null : null;
+  // Only an answer to the question card goes out on Enter; a guess has to be taken into the box first.
+  const ghostSends = !!(ghost && suggestion);
 
   return (
     <div
@@ -295,7 +305,8 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           aria-label="Message"
           rows={1}
           value={text}
-          placeholder={imageMode ? "Describe the picture (“words in quotes” go on it), or ask a question…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Write a message…"}
+          data-ghost={ghost ? "" : undefined}
+          placeholder={ghost ? (ghostSends ? `${ghost}   — Tab to edit, ↵ to send` : `${ghost}   — Tab to use`) : imageMode ? "Describe the picture (“words in quotes” go on it), or ask a question…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Write a message…"}
           onChange={(e) => {
             setText(e.target.value);
             // A cleared draft is a new message, not a correction of what was spoken.
@@ -329,6 +340,20 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
               if (e.key === "Escape") {
                 e.stopPropagation();
                 setSuggest(null);
+                return;
+              }
+            }
+            // The suggested reply: Tab / → put it in the box; Enter sends it as it is.
+            if (ghost && !e.nativeEvent.isComposing && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              if (e.key === "Tab" || e.key === "ArrowRight") {
+                e.preventDefault();
+                setText(ghost);
+                requestAnimationFrame(() => ta.current?.setSelectionRange(ghost.length, ghost.length));
+                return;
+              }
+              if (e.key === "Enter" && ghostSends) {
+                e.preventDefault();
+                void send("send", ghost);
                 return;
               }
             }

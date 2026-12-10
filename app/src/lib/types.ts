@@ -35,13 +35,14 @@ export interface Message {
 }
 
 /** Claude Code / Codex as a chat's model (model "" = its default; effort null = the model's default). */
-export interface ChatAgent { id: string; model: string; effort: string | null; session?: string | null }
+export interface ChatAgent { id: string; model: string; effort: string | null; fast?: boolean; session?: string | null }
 
 export interface Chat {
   agent?: ChatAgent | null;
   side_of?: string;
   pinned?: boolean;
   archived?: boolean;
+  suggest?: string | null;
   image_mode?: boolean;
   image_size?: string;
   id: string;
@@ -70,6 +71,7 @@ export interface SettingsView {
   theme: "system" | "light" | "dark";
   default_mode: Mode;
   auto_compact: boolean;
+  suggest_next: boolean;
   engine: "builtin" | "external";
   local_model: string;
   engine_ctx: number;
@@ -86,6 +88,9 @@ export interface Tune {
   tps: number;
   base_tps: number;
   ubatch?: number;
+  ngram?: boolean;
+  edit_tps?: number;
+  base_edit_tps?: number;
   prompt_tps?: number;
   base_prompt_tps?: number;
   at: number;
@@ -132,7 +137,7 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch";
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch" | "outside" | "extract" | "mac" | "mac_app";
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
@@ -153,6 +158,8 @@ export interface LiveRun {
   usage: { estimated: number; limit: number; model: string; vision: boolean | null } | null;
   notices: string[];
   progress?: string;
+  /** The app BHAI is acting in right now (Mac app control), for the "BHAI is controlling …" bar. */
+  control?: string;
   error: string | null;
   running: boolean;
 }
@@ -222,4 +229,45 @@ export interface AgentUsage {
   all: AgentTotals;
   daily: [string, AgentTotals][];
   limit: { at: number; info: Record<string, unknown> } | null;
+}
+
+/**
+ * The exit code of a command step that ran and ended with a non-zero code: not a failure of BHAI, shown as a
+ * quiet grey "exit N". BHAI's own commands carry it in `meta.exit`; a paid AI's command steps may only have it
+ * in the output's first line ("Exit code 2", as Claude Code reports it). Null for anything else (refused,
+ * crashed, timed out, could not start: those stay red).
+ */
+export function exitCodeOf(t: Pick<ToolRecord, "name" | "status" | "output" | "meta">): number | null {
+  if (t.status !== "error" || (t.name !== "run_command" && t.name !== "server_run")) return null;
+  const m = t.meta?.exit;
+  if (typeof m === "number" && Number.isInteger(m) && m !== 0) return m;
+  const first = (t.output ?? "").trimStart().split("\n", 1)[0] ?? "";
+  const x = /^(?:Error:\s*)?(?:Exit code|exit code|exit status)\s+(-?\d{1,4})\b/.exec(first);
+  if (x) {
+    const n = Number(x[1]);
+    return n !== 0 ? n : null;
+  }
+  return null;
+}
+
+/** Steps that read or write files; their summaries name the file ("Read shots/home.png", "Write a.png, b.png"). */
+const FILE_STEP = /^(?:Read|Write|Wrote|Edit|Edited|Created)\s+(.+)$/;
+const PICTURE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+/**
+ * Picture files a step read or wrote, from its summary (at most 4). Only a hint for the preview: the app checks
+ * every path itself (inside the chat's project or scratch folder, real picture bytes).
+ */
+export function picturePaths(t: Pick<ToolRecord, "name" | "summary" | "status">): string[] {
+  if (t.status === "denied" || !["read_file", "write_file", "edit_file"].includes(t.name)) return [];
+  const m = FILE_STEP.exec(t.summary.trim());
+  if (!m) return [];
+  // "Read x.png (lines 1-20)" → "x.png"; several files are listed with ", ".
+  const rest = m[1]!.replace(/\s+\(lines [^)]*\)$/, "");
+  const parts = PICTURE.test(rest) ? [rest] : [];
+  if (!parts.length || rest.includes(", ")) {
+    parts.length = 0;
+    for (const p of rest.split(", ")) if (PICTURE.test(p.trim())) parts.push(p.trim());
+  }
+  return [...new Set(parts)].slice(0, 4);
 }

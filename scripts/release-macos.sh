@@ -14,7 +14,7 @@ IDENTITY="BHTerminal Dev"
 BUNDLE_ID=com.biswashost.bhai
 TRIPLE=aarch64-apple-darwin
 
-for b in llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr; do
+for b in llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr bhai-pdf bhai-control tesseract; do
   [ -x "$HERE/app/src-tauri/binaries/$b-$TRIPLE" ] || { echo "missing engine $b: run scripts/build-engine.sh" >&2; exit 1; }
 done
 
@@ -28,7 +28,7 @@ nice -n 10 npx tauri build --target "$TRIPLE" --bundles app
 APP="$HERE/target.noindex/$TRIPLE/release/bundle/macos/BHAI.app"
 [ -d "$APP" ] || { echo "no app bundle at $APP" >&2; exit 1; }
 
-for b in bhai llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr; do
+for b in bhai llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr bhai-pdf bhai-control tesseract; do
   [ -x "$APP/Contents/MacOS/$b" ] || { echo "bundle lacks $b" >&2; exit 1; }
 done
 
@@ -41,10 +41,11 @@ if [ -n "$LEAKS" ]; then
 fi
 [ -f "$APP/Contents/Resources/chrome-extension/manifest.json" ] || { echo "bundle lacks the Chrome extension" >&2; exit 1; }
 [ -f "$APP/Contents/Resources/licenses/NOTICE.txt" ] || { echo "bundle lacks the licences" >&2; exit 1; }
+[ -f "$APP/Contents/Resources/tessdata/ben.traineddata" ] || { echo "bundle lacks the Bangla text data" >&2; exit 1; }
 
 # Hardened runtime (no injected libraries, no debugger attach), each binary signed on its own, the app last.
 ENT="$HERE/app/src-tauri/Entitlements.plist"
-for b in llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr; do
+for b in llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr bhai-pdf bhai-control tesseract; do
   codesign --force --options runtime --sign "$IDENTITY" --identifier "com.biswashost.bhai.$b" --timestamp=none "$APP/Contents/MacOS/$b"
 done
 codesign --force --options runtime --entitlements "$ENT" --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"

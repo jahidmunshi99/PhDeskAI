@@ -205,9 +205,17 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .md a { color: var(--accent); }
 .md :not(pre) > code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 5px; padding: 0 4px; font-size: 12.5px; }
 .md blockquote { margin: 0.5em 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--fg-2); }
-.table-wrap { overflow-x: auto; position: relative; max-width: 100%; }
-.md table { border-collapse: collapse; font-size: 13px; }
-.md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+.table-wrap { overflow-x: auto; position: relative; max-width: 100%; margin: 0.7em 0; border: 1px solid var(--line); border-radius: 8px; }
+.md table { border-collapse: collapse; font-size: 13px; width: 100%; }
+/* Words stay whole (the chat's "break anywhere" squeezed a narrow column to one letter per line); a table that is
+   too wide scrolls inside its own box. */
+.md th, .md td { border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; overflow-wrap: normal; word-break: normal; line-height: 1.5; }
+.md th { white-space: nowrap; background: var(--code-bg); font-weight: 600; }
+.md td { min-width: 5.5em; }
+.md td.wide { min-width: min(20em, 70vw); }
+.md th:last-child, .md td:last-child { border-right: none; }
+.md tr:last-child > td { border-bottom: none; }
+.md td :not(pre) > code, .md td > code { overflow-wrap: anywhere; }
 .codeblock { border: 1px solid var(--line); border-radius: 8px; margin: 0.6em 0; overflow: hidden; background: var(--code-bg); position: relative; }
 .codeblock-bar { display: flex; justify-content: space-between; align-items: center; padding: 0 8px 0 12px; font-size: 11.5px; color: var(--fg-2); border-bottom: 1px solid var(--line); }
 .codeblock pre { margin: 0; padding: 10px 12px; overflow-x: auto; line-height: 1.45; }
@@ -266,8 +274,27 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .error-card { background: var(--bad-bg); color: var(--bad); border-radius: 8px; padding: 10px 12px; margin: 8px 0; font-size: 13px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
 .divider { text-align: center; color: var(--fg-2); font-size: 12px; margin: 16px 0; display: flex; align-items: center; gap: 10px; }
 .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
-.after-actions { display: flex; gap: 14px; flex-wrap: wrap; margin: 4px 0 10px; }
-.after-actions .link-btn { font-size: 12.5px; color: var(--fg-2); }
+/* The icon row under a message: fades in on hover / keyboard focus, always there for the last message and on touch screens. */
+.msg-item { min-width: 0; }
+.msg-item.has-actions > .msg { margin-bottom: 2px; }
+.msg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; max-width: 100%; margin: 0 0 10px -6px; opacity: 0; transition: opacity 0.12s; }
+.msg-actions.of-user { justify-content: flex-end; margin-left: 0; margin-right: -4px; }
+.msg-item:hover > .msg-actions, .msg-item:focus-within > .msg-actions, .msg-actions.always { opacity: 1; }
+.msg-act { border: none; background: transparent; border-radius: 7px; min-width: 28px; min-height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--fg-2); cursor: pointer; }
+.msg-act:hover, .msg-act[aria-pressed="true"] { color: var(--fg); background: var(--bg-3); }
+.msg-act:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 30%, transparent); outline-offset: 0; }
+.msg-when { font-size: 11.5px; color: var(--fg-2); padding: 0 6px; white-space: nowrap; }
+@media (hover: none) {
+  .msg-actions { opacity: 1; }
+  .msg-act { min-width: 36px; min-height: 36px; }
+}
+@media (prefers-reduced-motion: reduce) { .msg-actions { transition: none; } }
+.bubble.editing { width: min(640px, 92%); }
+.msg-edit { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.msg-edit-box { width: 100%; min-width: 0; resize: none; font: inherit; line-height: 1.45; box-sizing: border-box; }
+.msg-edit-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.msg-edit-warn { flex: 1 1 160px; min-width: 0; font-size: 12px; color: var(--fg-2); }
+@media (hover: none) { .msg-edit-foot .btn.sm { min-height: 36px; } }
 
 /* ---------- composer ---------- */
 .composer-wrap { padding: 6px 18px 14px; }
@@ -731,3 +758,73 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .learned-list { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; max-height: 240px; overflow-y: auto; position: relative; }
 .learned-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
 .learned-row input { min-width: 0; min-height: 32px; }
+
+/* Code block "Run" (shell blocks) */
+.codeblock-actions { display: inline-flex; align-items: center; gap: 6px; }
+.codeblock-actions .link-btn { min-height: 36px; padding: 4px 6px; font-size: 12px; }
+.codeblock-actions .link-btn:disabled { opacity: 0.5; text-decoration: none; cursor: default; }
+.run-cmd { max-height: 40vh; overflow: auto; font-family: var(--mono); font-size: 12.5px; }
+
+/* Question card under the last answer */
+.qcard { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); padding: 10px 12px; margin: 4px 0 10px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.qcard-q { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.qcard-text { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.qcard-n { color: var(--fg-2); font-weight: 500; }
+.qcard-opts { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.qchip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; max-width: 100%; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font-size: 13px; text-align: left; cursor: pointer; }
+.qchip:hover { background: var(--bg-3); }
+.qchip.on { border-color: var(--fg-2); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--fg-2); }
+.qchip-key { color: var(--fg-2); font-family: var(--mono); font-size: 12px; flex-shrink: 0; }
+.qchip-label { min-width: 0; overflow-wrap: anywhere; }
+.qchip-rec { font-size: 11px; color: var(--fg-2); border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; flex-shrink: 0; }
+.qcard-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.btn.qcard-send { min-height: 36px; max-width: 100%; white-space: normal; text-align: left; }
+/* The suggested reply: italic and lighter than typed text. */
+.composer-input[data-ghost]::placeholder { color: color-mix(in srgb, var(--fg) 55%, transparent); font-style: italic; opacity: 1; }
+
+/* File card: a file the model created (make_file). */
+.file-card { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; margin: 6px 0 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); }
+.file-card-icon { flex: none; color: var(--fg-2); }
+.file-card-text { flex: 1 1 160px; min-width: 0; }
+.file-card-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.file-card-actions .btn { min-height: 36px; display: inline-flex; align-items: center; gap: 6px; }
+
+/* Asks whether to update the project's handoff note. */
+.handoff-ask { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); color: var(--fg-2); font-size: 13px; }
+.handoff-ask .grow { flex: 1 1 220px; min-width: 0; }
+.handoff-ask .btn { min-height: 36px; }
+
+/* Step badges: a command that ended with its own exit code is quiet grey; failures stay red (beats the later
+   generic .badge colour). */
+.badge.badge-ok { color: var(--add-fg); }
+.badge.badge-error { color: var(--bad); }
+.badge.badge-exit { background: var(--bg-3); color: var(--fg-2); font-weight: 500; font-family: var(--mono); font-size: 11px; }
+.tool-exit .tool-head { color: var(--fg); }
+
+/* Picture previews of a step (pictures an AI read or wrote): small thumbs, click = full size. */
+.step-pics { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 8px 8px 32px; min-width: 0; }
+.step-pic { display: inline-flex; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-2); overflow: hidden; cursor: zoom-in; min-width: 36px; min-height: 36px; max-width: 100%; line-height: 0; }
+.step-pic img { display: block; height: auto; width: auto; max-height: 160px; max-width: min(240px, 100%); object-fit: contain; }
+.step-pic:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 520px) {
+  .step-pics { padding-left: 8px; }
+  .step-pic img { max-height: 120px; max-width: 100%; }
+  .handoff-ask .btn, .file-card-actions .btn { flex: 1 1 auto; justify-content: center; }
+}
+
+/* Mac app control: the "BHAI is controlling …" bar, the risk line on its cards, Settings › Mac app control. */
+.control-bar { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 16px); min-width: 0; box-sizing: border-box; padding: 6px 8px 6px 12px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); font-size: 13px; font-weight: 600; }
+.control-bar-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.control-bar .btn { min-height: 36px; min-width: 64px; flex: none; }
+.approval-note.mac-risk { font-weight: 600; border-left: 3px solid var(--warn); }
+.mac-box { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.mac-perm { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; flex-wrap: wrap; min-width: 0; }
+.mac-perm .btn, .mac-actions .btn { min-height: 36px; }
+.mac-why { display: block; }
+.mac-ok { color: var(--ok); font-weight: 600; }
+.mac-no { color: var(--bad); font-weight: 600; }
+@media (max-width: 520px) {
+  .control-bar { left: 8px; right: 8px; transform: none; }
+  .mac-perm .btn { flex: 1 1 100%; justify-content: center; }
+}

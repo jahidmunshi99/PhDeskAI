@@ -16,3 +16,4 @@ secrets/
 
 # Claude Code session settings (local only).
 .claude/
+app/src-tauri/tessdata/

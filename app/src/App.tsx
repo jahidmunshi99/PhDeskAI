@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { Download, Folder, FolderOpen, MessageSquare, PanelLeft, PanelLeftOpen, PanelRight, RotateCcw } from "lucide-react";
+import { Download, Folder, FolderOpen, MessageSquare, PanelLeft, PanelLeftOpen, PanelRight } from "lucide-react";
 import { ModelsDialog } from "./components/Models";
 import { UpdateBanner } from "./components/Updates";
 import { UsageDialog, UsageStrip } from "./components/Usage";
@@ -16,12 +16,21 @@ import { api, errText } from "./lib/api";
 import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
-import { ActivityGroup, ApprovalCard, AssistantMessage, MemoryNote, ToolCard, UserMessage } from "./components/Messages";
+import type { LimitInfo } from "./components/LimitBar";
+import { ActivityGroup, ApprovalCard, AssistantMessage, FileCard, MemoryNote, StepContext, ToolCard, UserMessage } from "./components/Messages";
+import { MessageActions, MessageEditor } from "./components/MessageActions";
 import { ImageText } from "./components/ImageText";
+import { ControlBar } from "./components/ControlBar";
 import { Composer, type Outgoing } from "./components/Composer";
+import { RunCodeContext, type RunCode } from "./components/RunCode";
+import { QuestionCard } from "./components/QuestionCard";
+import { askUserAtEnd, parseQuestions, replyFor } from "./lib/questions";
+import { handoffAsk, handoffRewind } from "./lib/handoff";
 import { ComposerBar, modeOf, type Permission } from "./components/ComposerBar";
 import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/Dialogs";
 
+/** Must match bhai_core::mac::CONTROL_PROGRESS. */
+const CONTROL_PROGRESS = "BHAI is controlling ";
 const emptyLive = (): LiveRun => ({ streaming: null, toolName: null, approvals: [], usage: null, notices: [], error: null, running: true });
 
 type Dialog =
@@ -46,6 +55,7 @@ export default function App() {
   }, []);
   // Claude Code / Codex for the model menu: only the installed, signed-in ones the user did not hide.
   const [agentList, setAgentList] = useState<AgentStatus[]>([]);
+  const [limits, setLimits] = useState<LimitInfo[]>([]);
   const refreshAgents = useCallback(() => {
     api
       .agentsStatus()
@@ -85,6 +95,8 @@ export default function App() {
   const [serverErr, setServerErr] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
+  /** The user's message being edited (its id), if any. */
+  const [editing, setEditing] = useState<string | null>(null);
   const [drawer, setDrawer] = useState(false);
   // The right side panel: one of the panels, the panel list ("menu"), or hidden.
   const [panel, setPanelRaw] = useState<PanelKind | "menu" | null>(null);
@@ -227,7 +239,9 @@ export default function App() {
           else patchLive(chatId, (r) => ({ ...r, notices: [...r.notices, e.text] }));
           break;
         case "progress":
-          patchLive(chatId, (r) => ({ ...r, progress: e.text }));
+          // "BHAI is controlling <app>" starts the control bar; the next progress line (empty) ends it.
+          if (e.text.startsWith(CONTROL_PROGRESS)) patchLive(chatId, (r) => ({ ...r, control: e.text.slice(CONTROL_PROGRESS.length) }));
+          else patchLive(chatId, (r) => ({ ...r, progress: e.text, control: undefined }));
           break;
         case "compacted":
           // Show the summary divider right away (the chat on disk now has the summary).
@@ -239,7 +253,7 @@ export default function App() {
           patchLive(chatId, (r) => ({ ...r, error: e.text }));
           break;
         case "done":
-          patchLive(chatId, (r) => ({ ...r, running: false, streaming: null, approvals: [], toolName: null }));
+          patchLive(chatId, (r) => ({ ...r, running: false, streaming: null, approvals: [], toolName: null, control: undefined }));
           refreshChats();
           if (sideId.current === chatId) api.getChat(chatId).then((c) => sideId.current === chatId && setSide(c)).catch(() => {});
           if (currentId.current === chatId) {
@@ -354,6 +368,71 @@ export default function App() {
   // ---- sending
   const run = chat ? live[chat.id] : undefined;
   const running = !!run?.running;
+  // Paid AI limits: read when the list of AIs is known and again after each of their answers (free to read).
+  const warnedLimit = useRef<Set<string>>(new Set());
+  const paidId = chat?.agent?.id;
+  useEffect(() => {
+    if (running || agentList.length === 0) return;
+    let dead = false;
+    api
+      .agentLimits(true)
+      .then((v) => {
+        if (dead) return;
+        setLimits(v);
+        const mine = v.find((l) => l.agent === paidId);
+        const used = mine ? Math.max(0, ...mine.windows.map((w) => w.used_percent)) : 0;
+        if (mine && used >= 90 && !warnedLimit.current.has(mine.agent)) {
+          warnedLimit.current.add(mine.agent);
+          showError(`${agentList.find((a) => a.id === mine.agent)?.name ?? "This AI"} has used ${Math.round(used)}% of its limit. See Usage for when it resets.`);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      dead = true;
+    };
+  }, [running, agentList, paidId, showError]);
+  // Handoff note: after work that changed something, ask once whether to update it (never updated unasked).
+  const [handoffSkip, setHandoffSkip] = useState<Record<string, number>>({});
+  // Where each chat stood when it was opened: old work never brings the bar back, only work done since.
+  const handoffSeen = useRef<Record<string, number>>({});
+  // Messages a rewind removed from before those checkpoints: still old work if they come back (no new answer).
+  const handoffOld = useRef<Record<string, Set<string>>>({});
+  const askHandoff = useMemo(() => {
+    if (!chat || !chat.project_id || chat.messages.length === 0) return false;
+    if (!(chat.id in handoffSeen.current)) handoffSeen.current[chat.id] = running ? 0 : chat.messages.length;
+    if (running) return false;
+    // Only changes made since the chat was opened, the last "Not now" or the last handoff update.
+    const from = Math.max(handoffSkip[chat.id] ?? -1, handoffSeen.current[chat.id], 0);
+    return handoffAsk(chat.messages, from, handoffOld.current[chat.id]);
+  }, [chat, running, handoffSkip]);
+  /** A rewind made the chat shorter: its checkpoints move back to the cut, or the new answer's work would not count. */
+  function handoffRewound(id: string, messages: Message[], at: number) {
+    if (!(id in handoffSeen.current)) return;
+    const from = Math.max(handoffSkip[id] ?? -1, handoffSeen.current[id], 0);
+    const r = handoffRewind(from, messages, at);
+    if (r.from === from) return;
+    const old = (handoffOld.current[id] ??= new Set());
+    r.old.forEach((m) => old.add(m));
+    handoffSeen.current[id] = Math.min(handoffSeen.current[id], r.from);
+    setHandoffSkip((s) => (id in s && s[id] > r.from ? { ...s, [id]: r.from } : s));
+  }
+  // The project's own switch: update the handoff note without asking.
+  const [handoffAuto, setHandoffAuto] = useState<Record<string, boolean>>({});
+  const projId = chat?.project_id ?? null;
+  useEffect(() => {
+    if (!projId || projId in handoffAuto) return;
+    api.handoffAuto(projId).then((on) => setHandoffAuto((a) => ({ ...a, [projId]: on }))).catch(() => {});
+  }, [projId, handoffAuto]);
+  const handoffSent = useRef("");
+  useEffect(() => {
+    if (!chat || askHandoff !== "files" || !projId || !handoffAuto[projId]) return;
+    // By the last message, not by the count: after a rewind a new answer can end at the same length.
+    const key = `${chat.id}:${chat.messages[chat.messages.length - 1]?.id}`;
+    if (handoffSent.current === key) return;
+    handoffSent.current = key;
+    void send({ text: "/handoff", images: [], files: [], mentions: [] });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [askHandoff, chat, projId, handoffAuto]);
   const stopRef = useRef<(() => void) | null>(null);
   stopRef.current = running && chat ? () => void api.stop(chat.id) : null;
 
@@ -451,6 +530,24 @@ export default function App() {
   async function send(o: Outgoing): Promise<boolean> {
     if (!chat) return false;
     const id = chat.id;
+    const sw = /^\s*\/handoff\s+(auto|manual)\s*$/i.exec(o.text);
+    if (sw) {
+      if (!chat.project_id) {
+        showError("The handoff note belongs to a project: open this chat in a project folder first.");
+        return true;
+      }
+      const pid = chat.project_id;
+      const on = sw[1].toLowerCase() === "auto";
+      try {
+        const now = await api.handoffAuto(pid, on);
+        setHandoffAuto((a) => ({ ...a, [pid]: now }));
+        setHandoffSkip((s) => ({ ...s, [id]: chat.messages.length }));
+        showError(now ? "Handoff note: updated automatically for this project from now on. /handoff manual turns it off." : "Handoff note: updated only when you ask (/handoff).");
+      } catch (e) {
+        showError(String(e));
+      }
+      return true;
+    }
     setLive((all) => ({ ...all, [id]: emptyLive() }));
     stick.current = true;
     try {
@@ -475,18 +572,64 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chat?.id, running, queued]);
 
+  /** After a rewind: what approval cards allowed in the chat is forgotten, so the permission menu may show less. */
+  function afterRewind(id: string, before: Message[], at: number) {
+    handoffRewound(id, before, at);
+    if (currentId.current === id) api.permissionState(id).then((p) => currentId.current === id && setPerm(p)).catch(() => {});
+  }
+
   async function regenerate() {
     if (!chat) return;
     const id = chat.id;
+    const before = chat.messages;
     setLive((all) => ({ ...all, [id]: emptyLive() }));
     try {
       const c = await api.regenerate(id, handlerFor(id));
+      afterRewind(id, before, before.map((m) => m.role).lastIndexOf("user"));
       // The run may already have finished and reloaded a newer copy: never go back to this snapshot.
       setChat((prev) => (prev && prev.id === id && prev.updated > c.updated ? prev : c));
     } catch (e) {
       setLive((all) => ({ ...all, [id]: { ...emptyLive(), running: false } }));
       showError(errText(e));
     }
+  }
+
+  /** Back to one of the user's messages: later messages go, `text` (when given) replaces it, and it is asked again. */
+  async function rewind(messageId: string, text: string | null, inSide = false) {
+    const target = inSide ? side : chat;
+    if (!target) return;
+    const id = target.id;
+    if (text !== null && /^\s*\/handoff\s+(auto|manual)\s*$/i.test(text)) {
+      showError("That is a switch, not a message: type it in the message box below instead.");
+      return;
+    }
+    if (!inSide) setEditing(null);
+    setLive((all) => ({ ...all, [id]: emptyLive() }));
+    if (!inSide) stick.current = true;
+    try {
+      const c = await api.rewind(id, messageId, text, handlerFor(id));
+      afterRewind(id, target.messages, target.messages.findIndex((m) => m.id === messageId));
+      // The run may already have finished and reloaded a newer copy: never go back to this snapshot.
+      if (inSide) setSide((prev) => (prev && prev.id === id && prev.updated > c.updated ? prev : c));
+      else setChat((prev) => (prev && prev.id === id && prev.updated > c.updated ? prev : c));
+      refreshChats();
+    } catch (e) {
+      setLive((all) => ({ ...all, [id]: { ...emptyLive(), running: false } }));
+      showError(errText(e));
+    }
+  }
+
+  /** Fork from here: a new chat with the messages up to and including this one, opened like any fork. */
+  function forkFrom(messageId: string, inSide = false) {
+    const target = inSide ? side : chat;
+    if (!target) return;
+    void api
+      .forkChat(target.id, messageId)
+      .then((f) => {
+        refreshChats();
+        void openChat(f.id);
+      })
+      .catch((e) => showError(errText(e)));
   }
 
   async function saveImage(url: string) {
@@ -597,9 +740,44 @@ export default function App() {
   const ctxLimit = usage?.limit ?? (settings?.context_override || activeModel?.context_length || 0);
   const runningSet = useMemo(() => new Set(Object.entries(live).filter(([, r]) => r.running).map(([k]) => k)), [live]);
   const lastAssistantId = useMemo(() => [...(chat?.messages ?? [])].reverse().find((m) => m.role === "assistant")?.id, [chat?.messages]);
+
+  // "Run" on a shell code block: a new terminal in this chat's project folder (home folder for a plain chat),
+  // the command typed into it, and the Terminal panel shown. Only ever called from the user's own click.
+  const runProject = useRef<string | null>(null);
+  runProject.current = project?.id ?? null;
+  const runInTerminal = useCallback(
+    (command: string) => {
+      void (async () => {
+        try {
+          const id = await api.termOpen(runProject.current, 80, 24);
+          await api.termWrite(id, command.replace(/\r?\n/g, "\r") + "\r");
+          setTermKey((k) => k + 1);
+          setPanel("terminal");
+        } catch (e) {
+          showError(errText(e));
+        }
+      })();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [setPanel],
+  );
+  const runCode = useMemo<RunCode>(() => ({ run: runInTerminal, where: project ? `in ${project.name}` : "in your home folder" }), [runInTerminal, project?.name]);
+
+  // Closing multiple-choice questions of the last answer: a card, and a suggested reply for the composer.
+  const lastMsg = chat?.messages[chat.messages.length - 1];
+  // Typed in the answer ("1. … a) … b)"), or asked with the ask_user tool (that step ends the answer).
+  const questions = useMemo(
+    () => (running || !lastMsg ? null : lastMsg.role === "assistant" && lastMsg.content ? parseQuestions(lastMsg.content) : lastMsg.role === "tool" ? askUserAtEnd(chat?.messages ?? []) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [running, lastMsg],
+  );
+  const stepCtx = useMemo(() => (chat ? { chat: chat.id, onImage: (url: string) => setDialog({ kind: "image", url }) } : null), [chat?.id]);
+  const [qPicks, setQPicks] = useState<{ id: string; picks: Record<number, string> }>({ id: "", picks: {} });
+  const picks = lastMsg && qPicks.id === lastMsg.id ? qPicks.picks : {};
+  const suggestion = questions ? replyFor(questions.questions, picks) : null;
   /** Messages with each run of tool steps folded into one readable activity line (silent "calling tools" turns fold in too). */
   const items = useMemo(() => {
-    type Item = { kind: "msg"; m: Message; i: number } | { kind: "group"; tools: Message[]; thoughts: string; i: number; key: string; end: boolean } | { kind: "memory"; m: Message };
+    type Item = { kind: "msg"; m: Message; i: number } | { kind: "group"; tools: Message[]; thoughts: string; i: number; key: string; end: boolean } | { kind: "memory"; m: Message } | { kind: "file"; m: Message };
     const out: Item[] = [];
     const msgs = chat?.messages ?? [];
     let tools: Message[] = [];
@@ -611,6 +789,7 @@ export default function App() {
       else for (const x of silent) out.push({ kind: "msg", ...x });
       // Memory saves stay visible (with Undo) instead of folding into the steps.
       for (const t of tools) if (t.tool?.name === "memory_save" && t.tool.status === "ok" && t.tool.meta) out.push({ kind: "memory", m: t });
+      for (const t of tools) if (t.tool?.name === "make_file" && t.tool.status === "ok" && t.tool.meta) out.push({ kind: "file", m: t });
       tools = [];
       thoughts = "";
       silent = [];
@@ -753,6 +932,12 @@ export default function App() {
       )}
       <main className="main">
         <UpdateBanner onOpen={() => setDialog({ kind: "settings" })} />
+        {Object.entries(live)
+          .filter(([, r]) => r.running && r.control)
+          .slice(0, 1)
+          .map(([id, r]) => (
+            <ControlBar key={id} app={r.control!} onStop={() => void api.stop(id)} />
+          ))}
         <header className="topbar">
           {narrow ? (
             <button className="icon-btn" aria-label="Open projects and chats" onClick={() => setDrawer(true)}>
@@ -860,6 +1045,7 @@ export default function App() {
           </div>
         ) : (
           <>
+            <RunCodeContext.Provider value={runCode}>
             <div
               className="thread"
               ref={scroller}
@@ -869,6 +1055,7 @@ export default function App() {
               }}
             >
               <div className="thread-inner">
+                <StepContext.Provider value={stepCtx}>
                 {chat.messages.length === 0 && !running && (
                   <div className="empty-chat muted">
                     {project
@@ -893,6 +1080,9 @@ export default function App() {
                     const meta = it.m.tool!.meta as { scope: "global" | "project"; name: string; project: string | null; stamp?: string | null };
                     return <MemoryNote key={`mem-${it.m.id}`} m={it.m} onUndo={() => api.memoryUndo(meta.scope, meta.project, meta.name, meta.stamp ?? null).catch((e) => { showError(errText(e)); throw e; })} />;
                   }
+                  if (it.kind === "file") {
+                    return <FileCard key={`file-${it.m.id}`} chat={chat.id} m={it.m} onError={(e) => showError(errText(e))} />;
+                  }
                   if (it.kind === "group") {
                     return (
                       <div key={it.key}>
@@ -906,24 +1096,68 @@ export default function App() {
                     );
                   }
                   const { m, i } = it;
+                  const isEditing = m.role === "user" && editing === m.id && !running;
+                  // The icon row: under the user's messages and under final answers (not steps, not tool-calling turns).
+                  const hasRow = !isEditing && (m.role === "user" || (m.role === "assistant" && (!!m.content.trim() || !!m.images?.length) && !m.tool_calls?.length && !(running && m.id === lastAssistantId)));
                   return (
-                  <div key={m.id}>
+                  <div key={m.id} className={hasRow ? "msg-item has-actions" : "msg-item"}>
                     {chat.summary && chat.summary.upto === i && i > 0 && (
                       <div className="divider" title={chat.summary.text}>
                         Earlier messages summarised to save context
                       </div>
                     )}
                     {m.role === "user" ? (
-                      <UserMessage m={m} onImage={(url) => setDialog({ kind: "image", url })} />
+                      <UserMessage
+                        m={m}
+                        onImage={(url) => setDialog({ kind: "image", url })}
+                        editor={
+                          isEditing ? (
+                            <MessageEditor
+                              initial={m.content}
+                              onCancel={() => setEditing(null)}
+                              // Unchanged text = the same as Retry (the old answer returns if no new one arrives).
+                              onSave={(text) => void rewind(m.id, text.trim() === m.content.trim() ? null : text)}
+                            />
+                          ) : undefined
+                        }
+                      />
                     ) : m.role === "assistant" ? (
                       <AssistantMessage m={m} live={false} answeredCalls={answered} showPending={running && m.id === lastAssistantId && !run?.approvals.length} onImage={(url) => setDialog({ kind: "image", url })} onSaveImage={(url) => void saveImage(url)} onEditText={chat ? (msg) => setDialog({ kind: "imagetext", chatId: chat.id, message: msg }) : undefined} />
                     ) : (
                       <ToolCard m={m} />
                     )}
+                    {hasRow && (
+                      <MessageActions
+                        m={m}
+                        always={m.id === lastMsg?.id}
+                        onEdit={!running && m.role === "user" ? () => setEditing(m.id) : undefined}
+                        onRetry={!running && m.role === "user" ? () => void rewind(m.id, null) : undefined}
+                        onFork={!running ? () => forkFrom(m.id) : undefined}
+                        onRegenerate={!running && m.role === "assistant" && m.id === lastMsg?.id ? () => void regenerate() : undefined}
+                        onError={(e) => showError(errText(e))}
+                      />
+                    )}
                   </div>
                   );
                 })}
+                </StepContext.Provider>
                 {chat.summary && chat.summary.upto >= chat.messages.length && <div className="divider">Conversation summarised — new messages build on the summary</div>}
+                {askHandoff && !(askHandoff === "files" && projId && handoffAuto[projId]) && (
+                  <div className="handoff-ask" role="group" aria-label="Handoff note">
+                    <span className="grow">Things changed in this chat. Update the project's handoff note, so the next AI knows where it stands?</span>
+                    <button className="btn" onClick={() => void send({ text: "/handoff", images: [], files: [], mentions: [] })}>Update</button>
+                    <button className="btn ghost" title="Update it automatically for this project from now on (/handoff manual turns it off)" onClick={() => void send({ text: "/handoff auto", images: [], files: [], mentions: [] }).then(() => send({ text: "/handoff", images: [], files: [], mentions: [] }))}>Always</button>
+                    <button className="btn ghost" onClick={() => setHandoffSkip({ ...handoffSkip, [chat.id]: chat.messages.length })}>Not now</button>
+                  </div>
+                )}
+                {questions && lastMsg && (
+                  <QuestionCard
+                    parsed={questions}
+                    picks={picks}
+                    onPick={(n, key) => setQPicks({ id: lastMsg.id, picks: { ...picks, [n]: key } })}
+                    onSend={(text) => void send({ text, images: [], files: [], mentions: [] })}
+                  />
+                )}
                 {run?.streaming && <AssistantMessage m={run.streaming as Message} live answeredCalls={answered} showPending={false} />}
                 {run?.toolName && (
                   <div className="activity-head live-step">
@@ -984,16 +1218,10 @@ export default function App() {
                     </div>
                   </div>
                 )}
-                {!running && !run?.error && chat.messages.length > 0 && chat.messages[chat.messages.length - 1]!.role !== "user" && (
-                  <div className="after-actions">
-                    <button className="link-btn" onClick={() => void regenerate()}>
-                      <RotateCcw size={13} /> Regenerate
-                    </button>
-                  </div>
-                )}
                 {running && chat.messages[chat.messages.length - 1]?.role === "user" && !run?.streaming && <div className="typing pad-l"><span /><span /><span /></div>}
               </div>
             </div>
+            </RunCodeContext.Provider>
             <div className="composer-wrap">
               <Composer
                 projectId={project?.id ?? null}
@@ -1011,6 +1239,8 @@ export default function App() {
                 takesMentions
                 onFork={chat.messages.length ? sendFork : undefined}
                 imageMode={!!chat.image_mode && !!imageModel}
+                suggestion={suggestion}
+                guess={chat.suggest ?? null}
               />
               <ComposerBar
                 running={running}
@@ -1044,6 +1274,7 @@ export default function App() {
                 imageSize={chat.image_size ?? ""}
                 onImage={(on, size) => void setImage(on, size)}
                 agents={agentList}
+                limits={limits}
                 chatAgent={chat.agent ?? null}
                 inProject={!!project}
                 onAgent={(a) => void setAgent(a)}
@@ -1077,6 +1308,8 @@ export default function App() {
           canCapture={!!info?.can_capture}
           visionOff={!side?.agent && activeModel?.vision === false}
           onSend={sendSide}
+          onRewind={(mid, text) => void rewind(mid, text, true)}
+          onFork={(mid) => forkFrom(mid, true)}
           onStop={() => side && void api.stop(side.id)}
           onAnswer={(aid, d, reason) => side && void api.answerApproval(side.id, aid, d as "allow" | "deny", reason).catch((e) => showError(errText(e)))}
           onNew={() => void newSide(true)}

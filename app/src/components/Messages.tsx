@@ -1,7 +1,8 @@
-import { memo, useState } from "react";
-import { BookOpen, Bot, Braces, Brain, Server, Camera, ChevronDown, Download, Type, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
-import type { Message, PendingApproval, TextOverlay, ToolCall } from "../lib/types";
+import { createContext, memo, useContext, useEffect, useState, type ReactNode } from "react";
+import { BookOpen, Bot, CircleHelp, Braces, Brain, Server, Camera, ChevronDown, Download, Type, ChevronRight, FilePen, FilePlus2, FileText, FolderTree, Globe, Keyboard, MousePointerClick, MoveVertical, ScrollText, Search, SquareTerminal, Undo2, Wrench, type LucideIcon } from "lucide-react";
+import { exitCodeOf, picturePaths, type Message, type PendingApproval, type TextOverlay, type ToolCall, type ToolRecord } from "../lib/types";
 import { useComposed } from "../lib/overlay";
+import { api } from "../lib/api";
 import { Markdown } from "./Markdown";
 
 export function DiffView({ diff }: { diff: string }) {
@@ -38,6 +39,11 @@ const ICON: Record<string, LucideIcon> = {
   browser_key: Keyboard,
   browser_console: ScrollText,
   browser_eval: Braces,
+  browser_fill: Keyboard,
+  browser_wait: Globe,
+  browser_tabs: Globe,
+  browser_dialog: CircleHelp,
+  browser_upload: FilePlus2,
   memory_save: Brain,
   memory_read: Brain,
   memory_delete: Brain,
@@ -47,11 +53,59 @@ const ICON: Record<string, LucideIcon> = {
   task_stop: SquareTerminal,
   server_run: Server,
   ask_agent: Bot,
+  ask_user: CircleHelp,
+  mac_apps: Search,
+  mac_look: Camera,
+  mac_press: MousePointerClick,
+  mac_click_at: MousePointerClick,
+  mac_set_text: Keyboard,
+  mac_type: Keyboard,
+  mac_key: Keyboard,
+  mac_scroll: MoveVertical,
 };
 
 function ToolIcon({ name }: { name: string }) {
   const I = ICON[name] ?? Wrench;
   return <I size={15} />;
+}
+
+/** Which chat the steps belong to (for picture previews) and how a picture opens full size. */
+export const StepContext = createContext<{ chat: string; onImage?: (url: string) => void } | null>(null);
+
+/** The step's state as a badge: a command that ended with its own exit code is a quiet grey "exit N". */
+function StepBadge({ t, okText }: { t: ToolRecord; okText?: string }) {
+  const exit = exitCodeOf(t);
+  if (exit !== null) return <span className="badge badge-exit" title="The command ran and ended with this exit code">exit {exit}</span>;
+  if (t.status === "ok") return okText ? <span className="badge badge-ok">{okText}</span> : null;
+  return <span className={`badge badge-${t.status}`}>{t.status === "denied" ? "declined" : okText ? "error" : "failed"}</span>;
+}
+
+/** Small previews of the pictures a step read or wrote (asked from the app, which checks every path). */
+function StepPictures({ t }: { t: ToolRecord }) {
+  const ctx = useContext(StepContext);
+  const paths = picturePaths(t);
+  const key = paths.join("\n");
+  const [urls, setUrls] = useState<{ path: string; url: string }[]>([]);
+  useEffect(() => {
+    if (!ctx?.chat || !key) return;
+    let live = true;
+    void Promise.all(key.split("\n").map((p) => api.stepPicture(ctx.chat, p).then((url) => ({ path: p, url })).catch(() => null))).then((r) => {
+      if (live) setUrls(r.filter((x): x is { path: string; url: string } => !!x));
+    });
+    return () => {
+      live = false;
+    };
+  }, [ctx?.chat, key]);
+  if (!urls.length) return null;
+  return (
+    <div className="step-pics">
+      {urls.map((u) => (
+        <button key={u.path} className="step-pic" onClick={() => ctx?.onImage?.(u.url)} aria-label={`Open ${u.path.split("/").pop()}`} title={u.path}>
+          <img src={u.url} alt="" />
+        </button>
+      ))}
+    </div>
+  );
 }
 
 export function ToolCard({ m }: { m: Message }) {
@@ -60,15 +114,16 @@ export function ToolCard({ m }: { m: Message }) {
   if (!t) return null;
   const hasBody = !!(t.diff || t.output || m.images?.length);
   return (
-    <div className={`tool tool-${t.status}`}>
+    <div className={`tool tool-${exitCodeOf(t) !== null ? "exit" : t.status}`}>
       <button className="tool-head" onClick={() => hasBody && setOpen(!open)} aria-expanded={open} disabled={!hasBody}>
         <span className="tool-icon" aria-hidden>
           <ToolIcon name={t.name} />
         </span>
         <span className="tool-summary">{t.summary}</span>
-        <span className={`badge badge-${t.status}`}>{t.status === "ok" ? "done" : t.status === "denied" ? "declined" : "error"}</span>
+        <StepBadge t={t} okText="done" />
         {hasBody && <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>}
       </button>
+      <StepPictures t={t} />
       {open && (
         <div className="tool-body">
           {t.diff && <DiffView diff={t.diff} />}
@@ -110,6 +165,20 @@ const KIND: Record<string, [string, string]> = {
   browser_key: ["Pressed", "key"],
   browser_console: ["Read the console", "time"],
   browser_eval: ["Ran", "script"],
+  browser_fill: ["Filled in", "form"],
+  browser_wait: ["Waited", "time"],
+  browser_tabs: ["Used tabs", "time"],
+  browser_dialog: ["Answered", "dialog"],
+  browser_upload: ["Uploaded", "time"],
+  ask_user: ["Asked", "time"],
+  mac_apps: ["Listed open apps", "time"],
+  mac_look: ["Looked at an app", "time"],
+  mac_press: ["Clicked in an app", "time"],
+  mac_click_at: ["Clicked in an app", "time"],
+  mac_set_text: ["Filled a field", "time"],
+  mac_type: ["Typed in an app", "time"],
+  mac_key: ["Pressed", "key"],
+  mac_scroll: ["Scrolled", "time"],
 };
 
 /** "Read 3 files, ran 2 commands" — what a run of steps did, in words. */
@@ -140,9 +209,10 @@ function StepRow({ m }: { m: Message }) {
           <ToolIcon name={t.name} />
         </span>
         <span className={`step-text${raw ? " mono" : ""}`}>{t.summary}</span>
-        {t.status !== "ok" && <span className={`badge badge-${t.status}`}>{t.status === "denied" ? "declined" : "failed"}</span>}
+        <StepBadge t={t} />
         {hasBody && <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>}
       </button>
+      <StepPictures t={t} />
       {open && (
         <div className="tool-body">
           {t.diff && <DiffView diff={t.diff} />}
@@ -157,8 +227,10 @@ function StepRow({ m }: { m: Message }) {
 /** A run of tool steps shown as one readable line ("Ran 2 commands ›"); opens to the steps, each opens to its detail. */
 export const ActivityGroup = memo(function ActivityGroup({ tools, thoughts, live }: { tools: Message[]; thoughts: string; live: boolean }) {
   const [open, setOpen] = useState(false);
-  const failed = tools.filter((m) => m.tool?.status === "error").length;
+  // A command that ended with its own exit code is not counted as failed (its step shows a grey "exit N").
+  const failed = tools.filter((m) => m.tool?.status === "error" && exitCodeOf(m.tool) === null).length;
   const declined = tools.filter((m) => m.tool?.status === "denied").length;
+  const withPictures = tools.filter((m) => m.tool && picturePaths(m.tool).length).slice(-3);
   // One step: its own description is the clearest title.
   const title = tools.length === 1 ? tools[0]!.tool!.summary : activityTitle(tools);
   return (
@@ -170,6 +242,8 @@ export const ActivityGroup = memo(function ActivityGroup({ tools, thoughts, live
         {declined > 0 && <span className="activity-flag">{declined} declined</span>}
         <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
       </button>
+      {/* Folded: the pictures its steps read or wrote still show (the last few), so the user sees what it checked. */}
+      {!open && withPictures.map((m) => <StepPictures key={m.id} t={m.tool!} />)}
       {open && (
         <div className="activity-body">
           {thoughts.trim() && <Thinking text={thoughts} live={false} />}
@@ -222,10 +296,10 @@ function PendingCall({ call }: { call: ToolCall }) {
   );
 }
 
-export const UserMessage = memo(function UserMessage({ m, onImage }: { m: Message; onImage: (u: string) => void }) {
+export const UserMessage = memo(function UserMessage({ m, onImage, editor }: { m: Message; onImage: (u: string) => void; /** Shown in place of the text while the message is being edited. */ editor?: ReactNode }) {
   return (
     <div className="msg msg-user">
-      <div className="bubble">
+      <div className={`bubble${editor ? " editing" : ""}`}>
         {!!m.images?.length && (
           <div className="thumbs">
             {m.images.map((u, i) => (
@@ -244,7 +318,7 @@ export const UserMessage = memo(function UserMessage({ m, onImage }: { m: Messag
             ))}
           </div>
         )}
-        {m.content && <div className="user-text">{m.content}</div>}
+        {editor ?? (m.content && <div className="user-text">{m.content}</div>)}
       </div>
     </div>
   );
@@ -317,8 +391,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", click: "Click this?", type: "Type this text?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?" };
-const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", fetch: "Read", click: "Click", type: "Type", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", outside: "Let BHAI read this? It is outside the project.", extract: "Unpack this zip?", click: "Click this?", type: "Type this text?", fill: "Fill in these fields?", upload: "Upload these files?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?", mac: "Act in another app?", mac_app: "Mac app control:" };
+const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", fetch: "Read", outside: "Allow for this chat", extract: "Unpack", click: "Click", type: "Type", fill: "Fill in", upload: "Upload", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits", mac: "Allow", mac_app: "Allow in this chat" };
 
 export function ApprovalCard({
   a,
@@ -332,7 +406,7 @@ export function ApprovalCard({
   return (
     <div className="approval" role="group" aria-label="Approval needed">
       <div className="approval-title">
-        {TITLE[a.kind]} <span className="muted">{a.summary}</span>
+        {TITLE[a.kind]} <span className="muted">{a.kind === "mac" ? a.summary.split("\n")[0] : a.summary}</span>
       </div>
       {a.diff && <DiffView diff={a.diff} />}
       {a.image && (
@@ -341,8 +415,12 @@ export function ApprovalCard({
           {a.point && <span className="shot-mark" style={{ left: `${a.point[0] * 100}%`, top: `${a.point[1] * 100}%` }} aria-hidden />}
         </div>
       )}
+      {(a.kind as string) === "upload" && <div className="approval-note">These files will be sent to the website.</div>}
       {a.kind === "script" && <div className="approval-note">The script can read and change anything on this page with your sign-ins, password fields included (the other browser tools never touch those). Run it only if you understand it.</div>}
-      {a.command && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
+      {a.kind === "mac" && a.summary.includes("\n") && <div className="approval-note mac-risk">{a.summary.split("\n").slice(1).join(" ")}</div>}
+      {a.kind === "mac_app" && a.command && <div className="approval-note">{a.command}</div>}
+      {a.kind === "mac" && a.command && <div className="muted small">The full text BHAI will type:</div>}
+      {a.command && a.kind !== "mac_app" && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
       {a.kind.startsWith("agent") && (
         <div className="approval-note">
           {a.kind === "agent_edit"
@@ -405,6 +483,42 @@ export function ApprovalCard({
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+function sizeText(n: number): string {
+  if (n < 1024) return `${n} bytes`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+const FILE_KIND: Record<string, string> = { word: "Word document", excel: "Excel workbook", pdf: "PDF", text: "Text file", code: "File" };
+
+/** A file the model created for the user (make_file): save it, open it, or show it in Finder. */
+export function FileCard({ chat, m, onError }: { chat: string; m: Message; onError: (e: unknown) => void }) {
+  const meta = m.tool?.meta as { file?: string; bytes?: number; kind?: string; opens?: boolean } | undefined;
+  const [saved, setSaved] = useState(false);
+  if (!meta?.file) return null;
+  const name = meta.file;
+  return (
+    <div className="file-card">
+      <FileText size={22} className="file-card-icon" />
+      <div className="file-card-text">
+        <div className="file-card-name" title={name}>{name}</div>
+        <div className="muted small">
+          {FILE_KIND[meta.kind ?? "code"] ?? "File"} · {sizeText(meta.bytes ?? 0)}{saved ? " · saved" : ""}
+        </div>
+      </div>
+      <div className="file-card-actions">
+        <button className="btn" onClick={() => api.madeSave(chat, name).then((ok) => ok && setSaved(true)).catch(onError)}>
+          <Download size={14} /> Save as…
+        </button>
+        {meta.opens && (
+          <button className="btn" onClick={() => api.madeOpen(chat, name).catch(onError)}>Open</button>
+        )}
+        <button className="btn" onClick={() => api.madeReveal(chat, name).catch(onError)}>Show in Finder</button>
+      </div>
     </div>
   );
 }

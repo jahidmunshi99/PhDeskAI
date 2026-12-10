@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { PopMenu, type MenuItem } from "./PopMenu";
 import { api } from "../lib/api";
+import type { LimitInfo } from "./LimitBar";
 import type { AgentStatus, ChatAgent, ImageModelInfo, LocalModel, ModelInfo } from "../lib/types";
 
 export type Permission = "read" | "plan" | "ask" | "accept" | "auto" | "bypass";
@@ -35,6 +36,8 @@ interface Props {
   onImage: (on: boolean, size: string) => void;
   /** Claude Code / Codex: installed, signed in and shown (Settings). */
   agents: AgentStatus[];
+  /** Subscription limits of the paid AIs, when known. */
+  limits?: LimitInfo[];
   /** The other AI answering this chat (null = BHAI's own model). */
   chatAgent: ChatAgent | null;
   /** They work in a folder: only chats in a project can use them. */
@@ -136,9 +139,10 @@ export function ComposerBar(p: Props) {
           },
         }));
     for (const a of p.agents) {
+      const used = Math.max(-1, ...(p.limits?.find((l) => l.agent === a.id)?.windows.map((w) => w.used_percent) ?? []));
       list.push({
         key: `__agent_${a.id}`,
-        label: a.name,
+        label: used >= 0 ? `${a.name} · ${Math.round(used)}% used${used >= 90 ? " (almost out)" : ""}` : a.name,
         desc: p.inProject
           ? `${a.method ? (a.method.toLowerCase().includes("subscription") || a.method.toLowerCase().includes("key") || a.method.toLowerCase().includes("account") ? a.method : `${a.method} subscription`) : "Your own account"} · ${a.version.replace(/\s*\(.*\)$/, "").replace(/^codex-cli\s+/, "")}`
           : "Works in a project folder: start a chat with Code",
@@ -240,7 +244,10 @@ export function ComposerBar(p: Props) {
           align="right"
           trigger={
             <>
-              <span className="status-soft">{ca.effort ? cap(ca.effort) : agent?.default_effort ? cap(agent.default_effort) : agentModelInfo?.default_effort ? cap(agentModelInfo.default_effort) : "Default"}</span>
+              <span className="status-soft">
+                {ca.effort ? cap(ca.effort) : agent?.default_effort ? cap(agent.default_effort) : agentModelInfo?.default_effort ? cap(agentModelInfo.default_effort) : "Default"}
+                {ca.id === "claude" && ca.fast ? " · Fast" : ""}
+              </span>
               <ChevronDown size={13} />
             </>
           }
@@ -249,6 +256,9 @@ export function ComposerBar(p: Props) {
             return [
               { key: "", label: `Default${def ? ` (${cap(def)})` : ""}`, desc: `What ${agentName} uses unless told otherwise`, checked: !ca.effort, onPick: () => p.onAgent({ ...ca, effort: null }) },
               ...(agentModelInfo?.efforts ?? []).map((e) => ({ key: e, label: cap(e), desc: EFFORT_DESC[e], checked: ca.effort === e, onPick: () => p.onAgent({ ...ca, effort: e }) })),
+              ...(ca.id === "claude"
+                ? [{ key: "__fast", label: "Fast", desc: "Faster answers; uses your limit faster. Needs extra usage switched on in your Claude account.", checked: !!ca.fast, onPick: () => p.onAgent({ ...ca, fast: !ca.fast }) }]
+                : []),
             ];
           }}
         />

@@ -32,6 +32,9 @@ pub struct EngineSpec {
     pub mtp: bool,
     /// Prompt tokens processed per GPU pass (llama.cpp `-ub`); 0 = llama.cpp's default (512).
     pub ubatch: u32,
+    /// Draft from text already in the chat (llama.cpp `ngram-mod`): rewriting a file with a small change goes
+    /// several times faster, every draft is checked by the model, and it needs no extra memory.
+    pub ngram: bool,
     /// The KV cache in 8-bit (half the memory per token; measured 2026-12-10: same answers, ~5% slower reading).
     pub kv_q8: bool,
     /// `ctx` is the automatic size: at start it is lowered when other apps hold the memory it needs.
@@ -444,9 +447,10 @@ impl Engine {
             // 8-bit V cache needs flash attention.
             args.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"].map(String::from));
         }
-        if spec.mtp {
+        let spec_types: Vec<&str> = [(spec.mtp, "draft-mtp"), (spec.ngram, "ngram-mod")].iter().filter(|(on, _)| *on).map(|(_, t)| *t).collect();
+        if !spec_types.is_empty() {
             args.push("--spec-type".into());
-            args.push("draft-mtp".into());
+            args.push(spec_types.join(","));
         }
         if let Some(dir) = self.kv_dir.lock().unwrap().clone() {
             args.push("--slot-save-path".into());
@@ -966,19 +970,39 @@ pub struct Tune {
     pub prompt_tps: f64,
     #[serde(default)]
     pub base_prompt_tps: f64,
+    /// Drafting from the chat's own text (see `EngineSpec::ngram`), and the speed of rewriting a file with and
+    /// without it.
+    #[serde(default)]
+    pub ngram: bool,
+    #[serde(default)]
+    pub edit_tps: f64,
+    #[serde(default)]
+    pub base_edit_tps: f64,
     /// Tune format; older tunes are measured again (see `TUNE_VERSION`).
     #[serde(default)]
     pub version: u32,
 }
 
-/// 2: prompt batch size measured too.
-pub const TUNE_VERSION: u32 = 2;
+/// 2: prompt batch size measured too. 3: drafting from the chat's own text measured too.
+pub const TUNE_VERSION: u32 = 3;
 
 /// Generation and prompt-reading speed of one setup.
 #[derive(Debug, Clone, Copy)]
 pub struct Speed {
     pub gen: f64,
     pub prompt: f64,
+    /// Writing speed while rewriting a file with one small change (what an edit of a whole file looks like).
+    pub edit: f64,
+}
+
+/// A small source file (~700 tokens) and the request to write it out again with one rename.
+fn edit_prompt() -> String {
+    let mut s = String::from("Return this whole file unchanged except rename the function `total` to `cartTotal` everywhere. Output only the code.\n\n// cart helpers\n");
+    for i in 0..14u32 {
+        s.push_str(&format!("function item{i}(cart, sku) {{\n  const found = cart.items.find((x) => x.sku === sku && x.n === {i});\n  if (!found) return null;\n  return {{ ...found, price: found.price * {} }};\n}}\n\n", i + 1));
+    }
+    s.push_str("function total(cart) {\n  return cart.items.reduce((s, x) => s + x.price * x.qty, 0);\n}\nmodule.exports = { total };\n");
+    s
 }
 
 /// A long prompt (~3,000 tokens) of varied text, read without the cache to time prompt reading.
@@ -993,7 +1017,8 @@ fn long_prompt() -> String {
 const BENCH_PROMPT: &str = "Write a Python function that parses a CSV file of orders (id, customer, amount, date) and returns the total amount per customer per month, with type hints and a docstring. Code only.";
 
 /// Generation and prompt-reading speed (tokens/s) of `spec`, on the shared engine so two models are never
-/// loaded at once. The first request warms the model up; the second times generation, the third prompt reading.
+/// loaded at once. The first request warms the model up; the second times generation, the third prompt reading,
+/// the fourth rewriting a file.
 pub async fn measure(engine: &Arc<Engine>, spec: &EngineSpec, cancel: &tokio_util::sync::CancellationToken) -> Result<Speed> {
     let (ep, _lease) = tokio::select! {
         r = engine.ensure(spec) => r?,
@@ -1001,13 +1026,16 @@ pub async fn measure(engine: &Arc<Engine>, spec: &EngineSpec, cancel: &tokio_uti
     };
     // The benchmark overwrites the slot: never save it as a chat's cache.
     engine.slot_not_a_chat();
-    let (mut best, mut prompt) = (0.0f64, 0.0f64);
+    let (mut best, mut prompt, mut edit) = (0.0f64, 0.0f64, 0.0f64);
     let long = long_prompt();
-    for round in 0..3 {
+    let rewrite = edit_prompt();
+    // The rewrite runs twice and the second counts: in real use the file is already in the chat (it was read
+    // first), which is when drafting from the chat's own text pays off.
+    for round in 0..5 {
         let body = serde_json::json!({
             "model": ep.model,
-            "messages": [{"role": "user", "content": if round == 2 { long.as_str() } else { BENCH_PROMPT }}],
-            "max_tokens": match round { 0 => 32, 1 => 256, _ => 1 },
+            "messages": [{"role": "user", "content": match round { 2 => long.as_str(), 3 | 4 => rewrite.as_str(), _ => BENCH_PROMPT }}],
+            "max_tokens": match round { 0 => 32, 1 => 256, 2 => 1, _ => 400 },
             "temperature": 0,
             "reasoning_effort": "off",
             "cache_prompt": false,
@@ -1027,17 +1055,20 @@ pub async fn measure(engine: &Arc<Engine>, spec: &EngineSpec, cancel: &tokio_uti
         if round == 2 {
             prompt = v.pointer("/timings/prompt_per_second").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
         }
+        if round == 4 {
+            edit = v.pointer("/timings/predicted_per_second").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        }
     }
     if best <= 0.0 || prompt <= 0.0 {
         return Err(Error::msg("the engine reported no speed"));
     }
-    Ok(Speed { gen: best, prompt })
+    Ok(Speed { gen: best, prompt, edit })
 }
 
 /// Measures the model plain and with each speed-up it supports, and keeps the fastest. A speed-up must win
 /// by 5% to be kept, so noise never turns on something that does not help.
 pub async fn auto_tune(engine: &Arc<Engine>, base: &EngineSpec, can_mtp: bool, cancel: &tokio_util::sync::CancellationToken) -> Result<Tune> {
-    let plain = EngineSpec { mtp: false, ubatch: 0, ..base.clone() };
+    let plain = EngineSpec { mtp: false, ubatch: 0, ngram: false, ..base.clone() };
     let base_speed = measure(engine, &plain, cancel).await?;
     let (mut mtp, mut speed) = (false, base_speed);
     if can_mtp {
@@ -1065,9 +1096,32 @@ pub async fn auto_tune(engine: &Arc<Engine>, base: &EngineSpec, can_mtp: bool, c
             Err(_) => {}
         }
     }
+    // Drafting from the chat's own text: kept when rewriting a file is clearly faster and normal writing is not slower.
+    let base_edit = speed.edit;
+    let mut ngram = false;
+    let s = EngineSpec { mtp, ubatch, ngram: true, ..plain.clone() };
+    let tried = measure(engine, &s, cancel).await;
+    if std::env::var_os("BHAI_TUNE_LOG").is_some() {
+        eprintln!("tune: before {speed:?}; with ngram {tried:?}");
+    }
+    match tried {
+        // Kept when rewriting is much faster (measured on Glimmer: 100 vs 14 tokens/s). Drafting does not touch
+        // prompt reading, and that number swings 20% between runs, so it is not part of the rule; normal writing
+        // may lose a little (its own noise is about 10%).
+        Ok(t) if t.edit > speed.edit * 1.5 && t.gen > speed.gen * 0.85 => {
+            ngram = true;
+            speed = Speed { edit: t.edit, gen: t.gen, ..speed };
+        }
+        Ok(_) => {}
+        Err(e) if cancel.is_cancelled() => return Err(e),
+        Err(_) => {}
+    }
     Ok(Tune {
         ctx: base.ctx,
         mtp,
+        ngram,
+        edit_tps: speed.edit,
+        base_edit_tps: base_edit,
         tps: speed.gen,
         base_tps: base_speed.gen,
         at: crate::now_ms(),

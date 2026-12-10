@@ -81,7 +81,9 @@ pub fn spec(s: &Settings, m: &LocalModel, tunes: &Tunes) -> EngineSpec {
         _ => tune.as_ref().map(|t| t.mtp).unwrap_or_else(|| mtp_capable(&m.path)),
     };
     let ubatch = tune.as_ref().map(|t| t.ubatch).unwrap_or(0);
-    EngineSpec { binary: engine_binary(), model: m.path.clone(), mmproj: m.mmproj.clone(), ctx, alias: m.name.clone(), mtp, ubatch, kv_q8: true, ctx_auto: s.engine_ctx == 0, stamp: m.stamp }
+    // Only when measured as a win on this model (auto-tune).
+    let ngram = tune.as_ref().is_some_and(|t| t.ngram);
+    EngineSpec { ngram, binary: engine_binary(), model: m.path.clone(), mmproj: m.mmproj.clone(), ctx, alias: m.name.clone(), mtp, ubatch, kv_q8: true, ctx_auto: s.engine_ctx == 0, stamp: m.stamp }
 }
 
 /// Cache key for facts read from a model file: its path and identity (a replaced file is re-read).

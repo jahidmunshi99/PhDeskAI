@@ -25,12 +25,15 @@ async fn main() {
     let m = engine::describe_model(&model).expect("model");
     let engine = Engine::new(|s| println!("  status: {s:?}"));
     engine.set_kv_dir(dir.join("kvcache"));
-    let spec = EngineSpec { binary: bin, model: model.clone(), mmproj: None, ctx: 32768, alias: m.name.clone(), mtp: true, ubatch: 0, kv_q8: std::env::var("BHAI_KV_Q8").map(|v| v != "0").unwrap_or(true), ctx_auto: false, stamp: m.stamp };
+    let spec = EngineSpec { binary: bin, model: model.clone(), mmproj: None, ctx: 32768, alias: m.name.clone(), mtp: engine::has_mtp(&model), ubatch: 0, ngram: false, kv_q8: std::env::var("BHAI_KV_Q8").map(|v| v != "0").unwrap_or(true), ctx_auto: false, stamp: m.stamp };
 
     if a.get(4).map(String::as_str) == Some("tune") {
         let t0 = Instant::now();
-        let t = engine::auto_tune(&engine, &spec, true, &CancellationToken::new()).await.expect("tune");
+        let t = engine::auto_tune(&engine, &spec, engine::has_mtp(&model), &CancellationToken::new()).await.expect("tune");
         println!("TUNE {:?} in {:.0}s", t, t0.elapsed().as_secs_f64());
+        if a.get(5).map(String::as_str) == Some("only") {
+            return;
+        }
     }
 
     let chat = "enginecheckchat1";

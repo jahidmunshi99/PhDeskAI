@@ -24,8 +24,18 @@ pub mod tools;
 pub mod voice;
 pub mod voice_convert;
 pub mod voice_learn;
+pub mod docs;
+pub mod made;
+pub mod suggest;
+pub mod limits;
+pub mod outside;
+pub mod unzip;
+pub mod web_render;
+pub mod docs_write;
 pub mod ocr;
 pub mod web;
+pub mod control;
+pub mod mac;
 
 pub use reqwest;
 

@@ -180,6 +180,82 @@ pub struct AgentStatus {
     pub error: Option<String>,
 }
 
+/// The subscription limits that cost nothing to read: Codex (its app server's account call) and Gemini
+/// (`agy usage`). Claude Code reports its limit only with a run, so it is not asked here. Blocking, a few seconds.
+pub fn read_limits(now_ms: i64) -> Vec<crate::limits::Limit> {
+    let mut out = vec![];
+    for a in detect() {
+        let l = match a.id.as_str() {
+            "gemini" => quiet(&a, &["usage"], Duration::from_secs(20)).filter(|(_, ok)| *ok).and_then(|(text, _)| crate::limits::parse_gemini(&text, now_ms)),
+            "codex" => codex_limits(&a).and_then(|v| crate::limits::parse_codex(&v, now_ms)),
+            _ => None,
+        };
+        out.extend(l);
+    }
+    out
+}
+
+/// `account/rateLimits/read` over a short-lived `codex app-server`: no model call, no thread.
+fn codex_limits(agent: &AgentInfo) -> Option<serde_json::Value> {
+    use std::io::{BufRead, Write};
+    let mut c = Command::new(&agent.path);
+    c.arg("app-server").env_clear().env("PATH", login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("HOME") {
+        c.current_dir(home);
+    }
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(|k| env_allowed(&agent.id, k)) {
+            c.env(k, v);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = c.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        // Lines are capped: a runaway line ends the read.
+        let mut r = std::io::BufReader::new(stdout.take(4 << 20));
+        let mut line = String::new();
+        while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+            line.clear();
+        }
+    });
+    let say = |stdin: &mut std::process::ChildStdin, v: serde_json::Value| writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_ok();
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    let mut answer = None;
+    if say(&mut stdin, serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "bhai", "version": env!("CARGO_PKG_VERSION") } } })) {
+        while let Ok(v) = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            let id = v.get("id").and_then(serde_json::Value::as_i64);
+            let is_answer = v.get("method").is_none();
+            if is_answer && id == Some(1) {
+                if v.get("error").is_some()
+                    || !say(&mut stdin, serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" }))
+                    || !say(&mut stdin, serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read" }))
+                {
+                    break;
+                }
+            } else if is_answer && id == Some(2) {
+                answer = v.get("result").cloned();
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    answer
+}
+
 /// A short command with a time limit and the same trimmed environment as a run. (stdout, success)
 fn quiet(agent: &AgentInfo, args: &[&str], limit: Duration) -> Option<(String, bool)> {
     let mut c = Command::new(&agent.path);

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -54,14 +54,20 @@ pub struct Outcome {
     pub usage: Option<Value>,
     /// The saved session could not be resumed (deleted or expired): the caller starts a new one.
     resume_failed: bool,
+    /// The session has grown large and this AI cannot shorten it itself (Gemini): the next message starts a
+    /// new session, with the latest part of the chat as context.
+    fresh_next: bool,
 }
 
 pub async fn run(host: Arc<dyn Host>, mut chat: Chat, project: Option<Project>, rc: RunCtx, usage: Arc<crate::usage::Ledger>) -> Chat {
+    let from = chat.messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+    chat.suggest = None;
     let res = run_inner(host.as_ref(), &mut chat, project, &rc, &usage).await;
     host.emit(Event::Progress { text: String::new() });
     if let Err(e) = res {
         host.emit(Event::Error { text: e.to_string() });
     }
+    crate::agent::finish_suggestion(host.as_ref(), &mut chat, from, &rc);
     host.emit(Event::Done);
     chat
 }
@@ -69,8 +75,8 @@ pub async fn run(host: Arc<dyn Host>, mut chat: Chat, project: Option<Project>, 
 async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, rc: &RunCtx, usage: &crate::usage::Ledger) -> Result<()> {
     let ca = chat.agent.clone().ok_or_else(|| Error::msg("this chat has no other AI chosen"))?;
     let p = project.ok_or_else(|| Error::msg("Open a project folder first: Claude Code, Codex and Gemini work in a folder."))?;
-    let root = ProjectRoot::new(&p.path)?;
     let name = agents::name_of(&ca.id).unwrap_or("That AI");
+    let root = Roots { project: ProjectRoot::new(&p.path)?, scratch: open_scratch(host, rc, name) };
     let ag = agents::find(&ca.id).ok_or_else(|| Error::msg(format!("{name} is not installed on this computer any more. See Settings › Other AIs.")))?;
     if agents::inside_project(&ag, root.path()) {
         return Err(Error::msg(format!("Refused: the {name} found first on your PATH is inside this project ({}).", ag.path.display())));
@@ -80,6 +86,7 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
     let text = user_text(&chat.messages[last]);
     let earlier = history(&chat.messages[..last], "Earlier in this conversation (for context; you may not have seen it):");
     let level = Level::of(&chat.mode);
+    let asked_handoff = crate::memory::wants_handoff(&chat.messages[last].content);
     let mut session = ca.session.clone();
     let seen = ca.upto.unwrap_or(last);
     if session.is_some() && last < seen {
@@ -91,16 +98,31 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
     host.emit(Event::Progress { text: format!("{name} is working…") });
     let mut out = Outcome::default();
     let t0 = std::time::Instant::now();
+    // Only pictures written from here on count as made in this run (see `generated_picture`).
+    let started = SystemTime::now();
     for attempt in 0..2 {
         // A new session gets the earlier messages as context; a resumed one already has them.
         let before = if session.is_none() { &earlier } else { &meanwhile };
         let prompt = if before.is_empty() { text.clone() } else { format!("{before}\n\nThe user's new message:\n{text}") };
+        let prompt = match &root.scratch {
+            Some(s) => format!("{}\n\n{prompt}", scratch_line(s.path())),
+            None => prompt,
+        };
+        let prompt = if rc.suggest { format!("({})\n\n{prompt}", crate::suggest::INSTRUCTION) } else { prompt };
+        // The project's handoff note (what the other AIs did and what is next) and how to update it.
+        let prompt = match &rc.memory {
+            Some(m) => match m.handoff_section(&p.id, false, asked_handoff) {
+                s if s.is_empty() => prompt,
+                s => format!("{}\n\n---\n\n{prompt}", s.trim()),
+            },
+            None => prompt,
+        };
         let model = (!ca.model.is_empty()).then_some(ca.model.as_str());
         let effort = ca.effort.as_deref();
         out = match ag.id.as_str() {
             "claude" => claude(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref()).await?,
             "gemini" => gemini(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref()).await?,
-            _ => codex(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref()).await?,
+            _ => codex(host, chat, rc, &ag, &root, level, &prompt, &pics, model, effort, session.as_deref(), started).await?,
         };
         if out.resume_failed && attempt == 0 {
             host.emit(Event::Notice { text: format!("{name} could not continue its earlier session: starting a new one (with this chat as context).") });
@@ -109,7 +131,43 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
         }
         break;
     }
+    // Pictures the answer points at by file path (any of the AIs may make one and only say where it is):
+    // shown in the chat, when the file was made in this run and is in the project, this chat's scratch
+    // folder or that AI's own folder for made pictures.
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let mut folders = vec![PathBuf::from(&p.path), home.join(".codex").join("generated_images"), home.join(".gemini").join("antigravity-cli").join("brain")];
+        folders.extend(rc.scratch.clone());
+        if attach_named_pictures(&mut chat.messages, last, &folders, started) {
+            if let Err(e) = host.save(chat) {
+                host.emit(Event::Error { text: format!("could not save the chat: {e}") });
+            }
+        }
+    }
+    // The updated handoff note, written at the end of the answer: saved. It stays in the answer, so the user
+    // reads exactly what the next AI will be shown.
+    if let Some(m) = rc.memory.as_ref().filter(|_| asked_handoff) {
+        if let Some(i) = chat.messages.iter().rposition(|x| x.role == Role::Assistant && !x.content.trim().is_empty()).filter(|i| *i > last) {
+            if let Some((_, note)) = crate::memory::split_handoff(&chat.messages[i].content) {
+                match m.save_handoff(&p.id, &note) {
+                    Ok(_) => host.emit(Event::Notice { text: "Saved the project's handoff note (Settings › Memory shows and edits it).".into() }),
+                    Err(e) => host.emit(Event::Notice { text: format!("The handoff note could not be saved: {e}") }),
+                }
+            }
+        }
+    }
     let len = chat.messages.len();
+    if out.fresh_next && out.session.is_some() {
+        out.session = None;
+        if let Some(a) = chat.agent.as_mut().filter(|a| a.id == ca.id) {
+            a.session = None;
+            a.upto = None;
+            if let Err(e) = host.save(chat) {
+                host.emit(Event::Error { text: format!("could not save the chat: {e}") });
+            }
+        }
+        host.emit(Event::Notice { text: format!("This chat had grown large for {name}: its next message starts a fresh session with the latest part of this chat (auto-compact), which uses less of your limit.") });
+    }
     if let Some(a) = chat.agent.as_mut().filter(|a| a.id == ca.id) {
         if out.session.is_some() && (a.session != out.session || a.upto != Some(len)) {
             a.session = out.session.clone();
@@ -122,6 +180,25 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
     let u = out.usage.take().unwrap_or(Value::Null);
     usage.agent(&ca.id, totals(&u, t0.elapsed().as_millis() as u64), u.get("limit").cloned());
     Ok(())
+}
+
+/// This chat's scratch folder, made private (0700) before the run. None (with a notice) if it can't be made: the
+/// AI then works in the project only.
+fn open_scratch(host: &dyn Host, rc: &RunCtx, name: &str) -> Option<ProjectRoot> {
+    let dir = rc.scratch.as_ref()?;
+    let made = crate::store::make_private_dir(dir).and_then(|_| ProjectRoot::new(&dir.to_string_lossy()));
+    match made {
+        Ok(r) => Some(r),
+        Err(e) => {
+            host.emit(Event::Notice { text: format!("This chat's scratch folder could not be made ({e}): {name} works in the project folder only.") });
+            None
+        }
+    }
+}
+
+/// The one line each AI is told about the scratch folder.
+fn scratch_line(dir: &Path) -> String {
+    format!("Working files (screenshots, notes, temp files) go in {}, not /tmp.", dir.display())
 }
 
 /// Claude's and Codex's usage reports, as one shape.
@@ -270,15 +347,48 @@ async fn send_or_stop(stdin: &mut ChildStdin, v: &Value, rc: &RunCtx) -> Result<
     }
 }
 
-/// A path the other AI named, as (project-relative path, checked absolute path); None = outside the project.
-fn in_project(root: &ProjectRoot, p: &str, write: bool) -> Option<(String, PathBuf)> {
+/// Where the other AI may work: the project folder, plus this chat's scratch folder in BHAI's data (working files
+/// such as screenshots and notes). Derefs to the project, which is what everything else is about.
+struct Roots {
+    project: ProjectRoot,
+    scratch: Option<ProjectRoot>,
+}
+
+impl std::ops::Deref for Roots {
+    type Target = ProjectRoot;
+    fn deref(&self) -> &ProjectRoot {
+        &self.project
+    }
+}
+
+/// How a scratch file is named on cards and steps (never confused with a project file of the same name).
+const SCRATCH_LABEL: &str = "(scratch)";
+
+/// A path inside one confinement root, as (root-relative path, checked absolute path). Absolute paths must already
+/// be under the root; relative ones are taken from it. Links are followed and the REAL target must stay inside.
+fn under(root: &ProjectRoot, p: &str, write: bool, relative_ok: bool) -> Option<(String, PathBuf)> {
     let path = Path::new(p);
+    if !path.is_absolute() && !relative_ok {
+        return None;
+    }
     let abs = if path.is_absolute() { path.to_path_buf() } else { root.path().join(path) };
     let rel = abs.strip_prefix(root.path()).ok()?.to_string_lossy().to_string();
     let rel = if rel.is_empty() { ".".to_string() } else { rel };
     let checked = if write { root.resolve_for_write(&rel) } else { root.resolve_existing(&rel) };
     // The name of the REAL file (links followed): protected-file checks and cards must judge what is written.
     checked.ok().map(|c| (root.rel(&c), c))
+}
+
+/// A path inside this chat's scratch folder (absolute paths only: a relative path always means the project), shown
+/// as "(scratch)/name". Same care as the project: `..`, links pointing out and broken links are refused.
+fn in_scratch(scratch: &ProjectRoot, p: &str, write: bool) -> Option<(String, PathBuf)> {
+    under(scratch, p, write, false).map(|(rel, abs)| (if rel == "." { SCRATCH_LABEL.to_string() } else { format!("{SCRATCH_LABEL}/{rel}") }, abs))
+}
+
+/// A path the other AI named, as (display path, checked absolute path): inside the project (project-relative name)
+/// or inside the chat's scratch folder ("(scratch)/…"). None = anywhere else.
+fn in_project(roots: &Roots, p: &str, write: bool) -> Option<(String, PathBuf)> {
+    under(&roots.project, p, write, true).or_else(|| roots.scratch.as_ref().and_then(|s| in_scratch(s, p, write)))
 }
 
 /// The steps of one run: started (shown as a BHAI tool step) and finished (its result).
@@ -329,6 +439,114 @@ impl Steps {
             self.finish(host, chat, &id, false, why);
         }
     }
+}
+
+/// Absolute paths of picture files named in an answer (in a link, in backticks or bare), in order, no repeats.
+fn picture_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for (i, _) in text.match_indices('/') {
+        // A path starts at a "/" that follows a bracket, quote, backtick, space or the start of the text.
+        if i > 0 && !text[..i].ends_with(|c: char| c.is_whitespace() || "(<`\"'[".contains(c)) {
+            continue;
+        }
+        let rest = &text[i..];
+        // Inside a link, quotes or backticks a path may hold spaces; a bare one ends at the first space.
+        let bare = i == 0 || text[..i].ends_with(char::is_whitespace);
+        let end = rest.find(|c: char| c == '\n' || ")>`\"'".contains(c) || (bare && c.is_whitespace())).unwrap_or(rest.len());
+        let cand = rest[..end].trim_end_matches(|c: char| c == '.' || c == ',' || c.is_whitespace()).replace("%20", " ");
+        let low = cand.to_lowercase();
+        if cand.len() <= 1024 && [".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| low.ends_with(e)) && !out.contains(&cand) {
+            out.push(cand);
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// Puts the pictures that this run's answers (the messages after `last`) name by file path into those
+/// answers: at most 4, each only when `generated_picture` accepts it for one of `folders`. True when a
+/// message changed.
+fn attach_named_pictures(messages: &mut [Message], last: usize, folders: &[PathBuf], since: SystemTime) -> bool {
+    let have: Vec<String> = messages[last..].iter().flat_map(|m| m.images.iter().cloned()).collect();
+    let mut added = 0;
+    for m in messages.iter_mut().skip(last + 1) {
+        if m.role != Role::Assistant || !m.images.is_empty() {
+            continue;
+        }
+        for path in picture_paths(&m.content) {
+            if added >= 4 {
+                break;
+            }
+            if let Some(data) = folders.iter().find_map(|f| generated_picture(Path::new(&path), f, since).ok()) {
+                if !have.contains(&data) && !m.images.contains(&data) {
+                    m.images.push(data);
+                    added += 1;
+                }
+            }
+        }
+    }
+    added > 0
+}
+
+/// Whether a file last written at `modified` was written during the run that started at `since`. Compared
+/// in whole seconds (some disks keep file times no finer); a time in the future does not count either.
+fn made_since(modified: SystemTime, since: SystemTime, now: SystemTime) -> bool {
+    let secs = |t: SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).ok();
+    match (secs(modified), secs(since), secs(now)) {
+        (Some(m), Some(s), Some(n)) => m >= s && m <= n.saturating_add(2),
+        _ => false,
+    }
+}
+
+/// A picture another AI made during this run, as a data URL for the chat. Only a real picture file (PNG,
+/// JPEG or WebP, at most 20 MB, not a link) that really lies inside `folder` (the project, the chat's
+/// scratch folder or that AI's folder for made pictures) and was written since `since`, the moment the run
+/// started: a picture that was already there is never copied into the chat because an answer names it.
+/// The kind of file and its time are read from the opened file, so they are those of the bytes copied.
+fn generated_picture(path: &Path, folder: &Path, since: SystemTime) -> Result<String> {
+    use base64::Engine;
+    use std::io::Read;
+    const MAX: u64 = 20 * 1024 * 1024;
+    let bad = |m: &str| Error::msg(m);
+    let folder = folder.canonicalize().map_err(|_| bad("its pictures folder was not found"))?;
+    // The named file itself must not be a link (a folder above it may be one: /tmp is, on macOS).
+    if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+        return Err(bad("the file was not found (or is a link)"));
+    }
+    let real = path.canonicalize().map_err(|_| bad("the file was not found"))?;
+    if !real.starts_with(&folder) {
+        return Err(bad("the file is outside its pictures folder"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        // Never through a link put there after the checks above, and never waiting on a pipe.
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(&real)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return Err(bad("not a picture file BHAI can show (over 20 MB?)"));
+    }
+    if !meta.modified().map(|t| made_since(t, since, SystemTime::now())).unwrap_or(false) {
+        return Err(bad("the file was not made in this answer"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    f.take(MAX + 1).read_to_end(&mut bytes)?;
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Err(bad("the file is not a PNG, JPEG or WebP picture"));
+    };
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
 }
 
 fn say(host: &dyn Host, chat: &mut Chat, text: &str) {
@@ -404,11 +622,20 @@ fn first_line(s: &str, n: usize) -> String {
 const CLAUDE_READ: &[&str] = &["Read", "Grep", "Glob"];
 const CLAUDE_WORK: &[&str] = &["Read", "Grep", "Glob", "Edit", "Write", "Bash"];
 
-fn claude_args(level: Level, model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Vec<String> {
+/// A paid AI's session is shortened (by that AI itself) once one model call reads this many tokens: every later
+/// message would send them again and count against the subscription. Claude Code accepts no less than 100k.
+pub const COMPACT_AT: u64 = 120_000;
+
+fn claude_args(level: Level, model: Option<&str>, effort: Option<&str>, session: Option<&str>, compact: bool, scratch: Option<&Path>, fast: bool) -> Vec<String> {
     let tools = if level == Level::Work { CLAUDE_WORK } else { CLAUDE_READ };
     // Every tool asks BHAI (an "ask" rule beats Claude's own "this command is read-only" judgement), hooks off,
     // only the user's own settings (a project's .claude settings could grant itself permissions or hooks).
-    let settings = json!({ "disableAllHooks": true, "permissions": { "ask": tools } });
+    let mut settings = json!({ "disableAllHooks": true, "permissions": { "ask": tools } });
+    if fast {
+        // Claude Code's own fast mode (it needs extra usage switched on in the user's Claude account; without
+        // that Claude Code simply stays at normal speed).
+        settings["fastMode"] = json!(true);
+    }
     let mut a: Vec<String> = [
         "-p",
         "--input-format",
@@ -437,15 +664,31 @@ fn claude_args(level: Level, model: Option<&str>, effort: Option<&str>, session:
     if let Some(s) = session {
         a.extend(["--resume".into(), s.into()]);
     }
+    if compact {
+        a.extend(["--autocompact".into(), COMPACT_AT.to_string()]);
+    }
+    // The chat's scratch folder as a second working folder (its tools still ask BHAI for every use). One `=` form:
+    // the option takes several values and must not swallow what follows.
+    if let Some(s) = scratch {
+        a.push(format!("--add-dir={}", s.display()));
+    }
     a
 }
 
-fn rel_of(root: &ProjectRoot, p: &str) -> String {
-    Path::new(p).strip_prefix(root.path()).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
+/// A path for a step's title: project-relative, "(scratch)/…" in the scratch folder, else as given.
+fn rel_of(root: &Roots, p: &str) -> String {
+    let path = Path::new(p);
+    if let Ok(r) = path.strip_prefix(root.path()) {
+        return r.to_string_lossy().to_string();
+    }
+    match root.scratch.as_ref().and_then(|s| path.strip_prefix(s.path()).ok()) {
+        Some(r) => format!("{SCRATCH_LABEL}/{}", r.to_string_lossy()),
+        None => p.to_string(),
+    }
 }
 
 /// BHAI's step for one of Claude's tool uses: (tool name, summary).
-fn claude_step(root: &ProjectRoot, tool: &str, input: &Value) -> (&'static str, String) {
+fn claude_step(root: &Roots, tool: &str, input: &Value) -> (&'static str, String) {
     let g = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match tool {
         "Read" => ("read_file", format!("Read {}", rel_of(root, &g("file_path")))),
@@ -478,7 +721,7 @@ fn claude_new_text(tool: &str, old: &str, input: &Value) -> Option<String> {
 }
 
 /// Decides one of Claude's permission requests. Ok(()) = allow.
-async fn claude_permission(host: &dyn Host, rc: &RunCtx, root: &ProjectRoot, level: Level, tool: &str, input: &Value) -> std::result::Result<Option<PathBuf>, String> {
+async fn claude_permission(host: &dyn Host, rc: &RunCtx, root: &Roots, level: Level, tool: &str, input: &Value) -> std::result::Result<Option<PathBuf>, String> {
     let g = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match tool {
         "Read" | "Glob" | "Grep" => {
@@ -570,8 +813,8 @@ fn pictures(urls: &[String]) -> Vec<Pic> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn claude(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
-    let mut p = spawn(ag, root, &claude_args(level, model, effort, session))?;
+async fn claude(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &Roots, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
+    let mut p = spawn(ag, root, &claude_args(level, model, effort, session, rc.agent_compact, root.scratch.as_ref().map(|s| s.path()), chat.agent.as_ref().is_some_and(|a| a.fast)))?;
     let content = if pics.is_empty() {
         json!(prompt)
     } else {
@@ -710,6 +953,11 @@ async fn claude(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, r
 // ───────────────────────────── Codex ─────────────────────────────
 
 /// "/bin/zsh -lc 'ls -la'" → "ls -la" (what the user reads on the card; the risk check sees both).
+/// The context size at which a Codex thread is compacted: `COMPACT_AT`, or 70% of a smaller model window.
+fn codex_compact_at(window: u64) -> u64 {
+    if window == 0 { COMPACT_AT } else { COMPACT_AT.min(window * 7 / 10) }
+}
+
 fn codex_inner_command(c: &str) -> String {
     for sh in ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c ", "bash -lc ", "zsh -lc ", "sh -c "] {
         if let Some(rest) = c.strip_prefix(sh) {
@@ -728,6 +976,19 @@ fn codex_command_of(v: &Value) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
         _ => String::new(),
+    }
+}
+
+/// The sandbox Codex runs its commands in (`turn/start` `sandboxPolicy`, codex-cli 0.170.0 schema
+/// `WorkspaceWriteSandboxPolicy` / `ReadOnlySandboxPolicy`). Work (Ask first, Accept edits, Auto, Bypass; every
+/// command still passes BHAI's approvals): the project plus the chat's scratch folder are writable, and the network
+/// is on (local database, .test sites, the internet). Read only / Plan: nothing writable, no network.
+fn codex_sandbox_policy(level: Level, scratch: Option<&Path>) -> Value {
+    if level == Level::Work {
+        let roots: Vec<String> = scratch.map(|s| s.to_string_lossy().to_string()).into_iter().collect();
+        json!({ "type": "workspaceWrite", "writableRoots": roots, "networkAccess": true })
+    } else {
+        json!({ "type": "readOnly", "networkAccess": false })
     }
 }
 
@@ -764,7 +1025,7 @@ async fn codex_lockdown(ag: &AgentInfo, root: &ProjectRoot) -> Result<Vec<String
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
+async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &Roots, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>, started: SystemTime) -> Result<Outcome> {
     let mut args = codex_lockdown(ag, root).await?;
     args.insert(0, "app-server".to_string());
     let mut p = spawn(ag, root, &args)?;
@@ -786,6 +1047,7 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
     let mut thread: Option<String> = None;
     let mut turn: Option<String> = None;
     let mut last_error = String::new();
+    let (mut context_now, mut window) = (0u64, 0u64);
     let mut ended = false;
     let (init_id, open_id, turn_id) = (1, 2, 3);
     send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": init_id, "method": "initialize", "params": { "clientInfo": { "name": "bhai", "version": env!("CARGO_PKG_VERSION") } } })).await?;
@@ -829,7 +1091,9 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                 thread = Some(tid.clone());
                 let mut input: Vec<Value> = pics.iter().map(|p| json!({ "type": "image", "url": format!("data:{};base64,{}", p.mime, p.data) })).collect();
                 input.push(json!({ "type": "text", "text": text }));
-                let mut tp = json!({ "threadId": tid, "input": input });
+                // Sent on every turn: Codex keeps a turn's policy for later turns, so a resumed thread must never
+                // carry a looser one from an earlier Work-mode message into Read only / Plan.
+                let mut tp = json!({ "threadId": tid, "input": input, "sandboxPolicy": codex_sandbox_policy(level, root.scratch.as_ref().map(|s| s.path())) });
                 if let Some(e) = effort {
                     tp["effort"] = json!(e);
                 }
@@ -942,8 +1206,16 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                             if st == "declined" && !steps.denied.contains_key(&id) {
                                 steps.denied.insert(id.clone(), String::new());
                             }
-                            let ok = st == "completed" && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
-                            steps.finish(host, chat, &id, ok, item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or(""));
+                            let code = item.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                            let ok = st == "completed" && code == 0;
+                            let text = item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or("");
+                            // A command that ran and ended with an error code: the chat shows a quiet "exit N"
+                            // (it reads this first line), not a failure of BHAI.
+                            if st == "completed" && code != 0 {
+                                steps.finish(host, chat, &id, false, &format!("Exit code {code}\n{text}"));
+                            } else {
+                                steps.finish(host, chat, &id, ok, text);
+                            }
                         }
                     }
                     "fileChange" => {
@@ -966,6 +1238,22 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                         steps.finish(host, chat, &id, true, "");
                     }
                     "agentMessage" if done => say(host, chat, item.get("text").and_then(Value::as_str).unwrap_or("")),
+                    // Codex's own image generator: the picture is a file in Codex's folder. It is copied into
+                    // the chat, so the user sees it and can save it. Only a file written in this run: the
+                    // path comes from Codex, and an older picture in that folder is not this chat's to show.
+                    "imageGeneration" if done => {
+                        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                        match item.get("savedPath").and_then(Value::as_str).map(|p| generated_picture(Path::new(p), &home.join(".codex").join("generated_images"), started)) {
+                            Some(Ok(data)) => {
+                                let mut a = Message::new(Role::Assistant);
+                                a.content = "**Picture** (made by Codex)".to_string();
+                                a.images = vec![data];
+                                push_and_save(host, chat, a);
+                            }
+                            Some(Err(e)) => host.emit(Event::Notice { text: format!("Codex made a picture, but BHAI could not show it: {e}") }),
+                            None => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -973,6 +1261,10 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                 // "last" = the latest model call: summed over this turn.
                 let l = |k: &str| params.pointer(&format!("/tokenUsage/last/{k}")).and_then(Value::as_u64).unwrap_or(0);
                 let (i, c, o) = (l("inputTokens"), l("cachedInputTokens"), l("outputTokens"));
+                context_now = i;
+                if let Some(w) = params.pointer("/tokenUsage/modelContextWindow").and_then(Value::as_u64) {
+                    window = w;
+                }
                 let prev = out.usage.take().unwrap_or_else(|| json!({ "input": 0, "cached": 0, "output": 0 }));
                 let g = |k: &str| prev.get(k).and_then(Value::as_u64).unwrap_or(0);
                 // Codex counts cached tokens inside inputTokens.
@@ -993,6 +1285,35 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                 break;
             }
             _ => {}
+        }
+    }
+    // Auto-compact: the thread has grown large, so Codex shortens its own memory of it now (one extra call)
+    // and every later message is cheaper.
+    if ended && rc.agent_compact && !rc.cancel.is_cancelled() && context_now > codex_compact_at(window) {
+        if let Some(t) = &thread {
+            host.emit(Event::Progress { text: "Codex is shortening its memory of this chat (auto-compact)…".into() });
+            if send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": 11, "method": "thread/compact/start", "params": { "threadId": t } })).await.is_ok() {
+                let end = tokio::time::Instant::now() + Duration::from_secs(180);
+                loop {
+                    let line = tokio::select! {
+                        l = next_line(&mut p.lines, MAX_LINE) => l.ok().flatten(),
+                        _ = rc.cancel.cancelled() => None,
+                        _ = tokio::time::sleep_until(end) => None,
+                    };
+                    let Some(line) = line else { break };
+                    let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
+                    let method = m.get("method").and_then(Value::as_str).unwrap_or("");
+                    if let Some(rid) = m.get("id").filter(|_| !method.is_empty()) {
+                        // Nothing may be approved while compacting.
+                        let _ = send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": rid, "result": { "decision": "decline" } })).await;
+                        continue;
+                    }
+                    let failed = method.is_empty() && m.get("id").and_then(Value::as_i64) == Some(11) && m.get("error").is_some();
+                    if failed || method == "thread/compacted" || method == "turn/completed" {
+                        break;
+                    }
+                }
+            }
         }
     }
     let stopped = rc.cancel.is_cancelled();
@@ -1048,7 +1369,7 @@ type GeminiChange = (String, PathBuf, String, String);
 
 /// A diff item is either the whole new file (no `oldText`: write_file) or one replacement (`oldText` → `newText`:
 /// edit_file, verified 2026-12-10). The card shows the file as it would be after the change, never the snippet alone.
-fn gemini_changes(root: &ProjectRoot, tc: &Value) -> std::result::Result<Vec<GeminiChange>, String> {
+fn gemini_changes(root: &Roots, tc: &Value) -> std::result::Result<Vec<GeminiChange>, String> {
     let mut out: Vec<GeminiChange> = vec![];
     let many = tc.pointer("/rawInput/AllowMultiple").and_then(Value::as_bool).unwrap_or(false);
     for c in tc.get("content").and_then(Value::as_array).into_iter().flatten() {
@@ -1104,7 +1425,7 @@ fn gemini_changes(root: &ProjectRoot, tc: &Value) -> std::result::Result<Vec<Gem
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &ProjectRoot, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
+async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &Roots, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
     let mut p = spawn(ag, root, &["acp".to_string(), "--disable-telemetry".to_string()])?;
     let cwd = root.path().to_string_lossy().to_string();
     let text = if level == Level::Plan {
@@ -1253,6 +1574,12 @@ async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, r
         }
         let u = params.get("update").cloned().unwrap_or(Value::Null);
         match u.get("sessionUpdate").and_then(Value::as_str).unwrap_or("") {
+            // How full the session's context is now.
+            "usage_update" => {
+                if u.get("used").and_then(Value::as_u64).is_some_and(|used| used > COMPACT_AT) {
+                    out.fresh_next = rc.agent_compact;
+                }
+            }
             "agent_message_chunk" => {
                 if let Some(t) = u.pointer("/content/text").and_then(Value::as_str) {
                     said.push_str(t);
@@ -1326,7 +1653,7 @@ mod tests {
 
     #[test]
     fn claude_asks_for_every_tool_and_keeps_project_settings_out() {
-        let a = claude_args(Level::ReadOnly, None, None, None);
+        let a = claude_args(Level::ReadOnly, None, None, None, false, None, false);
         let i = a.iter().position(|x| x == "--tools").unwrap();
         assert_eq!(a[i + 1], "Read,Grep,Glob");
         let s = &a[a.iter().position(|x| x == "--settings").unwrap() + 1];
@@ -1335,11 +1662,16 @@ mod tests {
         assert_eq!(v["permissions"]["ask"], json!(["Read", "Grep", "Glob"]));
         assert!(a.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "user"));
         assert!(a.contains(&"--strict-mcp-config".to_string()) && a.contains(&"--disable-slash-commands".to_string()));
-        let w = claude_args(Level::Work, Some("opus"), Some("high"), Some("abc"));
+        let w = claude_args(Level::Work, Some("opus"), Some("high"), Some("abc"), true, Some(Path::new("/data/scratch/c1")), true);
         assert!(w.windows(2).any(|x| x[0] == "--tools" && x[1] == "Read,Grep,Glob,Edit,Write,Bash"));
         assert!(w.windows(2).any(|x| x[0] == "--resume" && x[1] == "abc"));
+        assert!(w.windows(2).any(|x| x[0] == "--autocompact" && x[1] == "120000"));
+        assert!(!a.iter().any(|x| x == "--autocompact"));
+        assert!(w.iter().any(|x| x.contains("\"fastMode\":true")) && !a.iter().any(|x| x.contains("fastMode")));
+        assert!(w.contains(&"--add-dir=/data/scratch/c1".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("--add-dir")));
         assert!(w.windows(2).any(|x| x[0] == "--model" && x[1] == "opus"));
-        assert!(claude_args(Level::Plan, None, None, None).windows(2).any(|x| x[0] == "--permission-mode" && x[1] == "plan"));
+        assert!(claude_args(Level::Plan, None, None, None, false, None, false).windows(2).any(|x| x[0] == "--permission-mode" && x[1] == "plan"));
     }
 
     #[test]
@@ -1356,7 +1688,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("bhai-ca-{}", crate::new_id()));
         std::fs::create_dir_all(d.join("src")).unwrap();
         std::fs::write(d.join("src/a.js"), "x").unwrap();
-        let root = ProjectRoot::new(d.to_str().unwrap()).unwrap();
+        let root = Roots { project: ProjectRoot::new(d.to_str().unwrap()).unwrap(), scratch: None };
         let inside = root.path().join("src/a.js");
         assert_eq!(in_project(&root, inside.to_str().unwrap(), false).unwrap().0, "src/a.js");
         assert!(in_project(&root, "src/new.js", true).is_some());
@@ -1369,6 +1701,197 @@ mod tests {
             assert!(in_project(&root, "out/x", true).is_none());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A project and a scratch folder side by side, the scratch one holding links that point out.
+    fn with_scratch() -> (tempfile::TempDir, Roots) {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("proj/src")).unwrap();
+        std::fs::create_dir_all(d.path().join("data/scratch/c1/shots")).unwrap();
+        std::fs::write(d.path().join("data/scratch/c1/notes.md"), "n").unwrap();
+        std::fs::write(d.path().join("data/secret.json"), "s").unwrap();
+        let project = ProjectRoot::new(d.path().join("proj").to_str().unwrap()).unwrap();
+        let scratch = ProjectRoot::new(d.path().join("data/scratch/c1").to_str().unwrap()).unwrap();
+        (d, Roots { project, scratch: Some(scratch) })
+    }
+
+    #[test]
+    fn scratch_folder_is_reachable_but_confined() {
+        let (_d, roots) = with_scratch();
+        let s = roots.scratch.as_ref().unwrap().path().to_path_buf();
+        let at = |p: &str| s.join(p).to_string_lossy().to_string();
+        // Inside the scratch folder: read, write a new file, list the folder itself.
+        assert_eq!(in_project(&roots, &at("notes.md"), false).unwrap(), ("(scratch)/notes.md".to_string(), s.join("notes.md")));
+        assert_eq!(in_project(&roots, &at("shots/a.png"), true).unwrap().0, "(scratch)/shots/a.png");
+        assert_eq!(in_project(&roots, &s.to_string_lossy(), false).unwrap().0, "(scratch)");
+        assert!(in_project(&roots, &s.to_string_lossy(), true).is_none(), "the folder itself is not a file to write");
+        // A relative name always means the project, never the scratch folder.
+        assert_eq!(in_project(&roots, "notes.md", true).unwrap().0, "notes.md");
+        assert!(in_project(&roots, "notes.md", false).is_none());
+        // `..` out of the scratch folder (to BHAI's data next to it), lexically or via the project.
+        assert!(in_project(&roots, &at("../../secret.json"), false).is_none());
+        assert!(in_project(&roots, &at("../c2/x"), true).is_none());
+        assert!(in_project(&roots, &at("shots/../../../secret.json"), false).is_none());
+        assert!(in_project(&roots, "../data/scratch/c1/notes.md", false).is_none());
+        // Another chat's scratch folder is outside.
+        let other = s.parent().unwrap().join("c2");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(in_project(&roots, &other.join("x").to_string_lossy(), true).is_none());
+        // Gemini's edits: a new file in scratch is shown under its scratch name; outside is refused.
+        let g = gemini_changes(&roots, &json!({ "content": [{ "type": "diff", "path": at("g.txt"), "newText": "hi" }] })).unwrap();
+        assert_eq!((g[0].0.as_str(), g[0].3.as_str()), ("(scratch)/g.txt", "hi"));
+        assert!(gemini_changes(&roots, &json!({ "content": [{ "type": "diff", "path": at("../c2/g.txt"), "newText": "hi" }] })).is_err());
+        // Without a scratch folder nothing there is reachable.
+        let bare = Roots { project: roots.project.clone(), scratch: None };
+        assert!(in_project(&bare, &at("notes.md"), false).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_links_pointing_out_are_refused() {
+        let (_d, roots) = with_scratch();
+        let s = roots.scratch.as_ref().unwrap().path().to_path_buf();
+        let data = s.parent().unwrap().parent().unwrap().to_path_buf();
+        std::os::unix::fs::symlink(data.join("secret.json"), s.join("leak.json")).unwrap();
+        std::os::unix::fs::symlink(&data, s.join("updir")).unwrap();
+        std::os::unix::fs::symlink(s.join("gone"), s.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(roots.project.path().join("src"), s.join("tosrc")).unwrap();
+        let at = |p: &str| s.join(p).to_string_lossy().to_string();
+        assert!(in_project(&roots, &at("leak.json"), false).is_none());
+        assert!(in_project(&roots, &at("leak.json"), true).is_none());
+        assert!(in_project(&roots, &at("updir/secret.json"), false).is_none());
+        assert!(in_project(&roots, &at("updir/new.txt"), true).is_none());
+        assert!(in_project(&roots, &at("dangling"), true).is_none());
+        // Even a link into the project is refused through the scratch name (the AI names the project path itself).
+        std::fs::write(roots.project.path().join("src/a.js"), "x").unwrap();
+        assert!(in_project(&roots, &at("tosrc/a.js"), false).is_none());
+        assert!(in_project(&roots, &roots.project.path().join("src/a.js").to_string_lossy(), false).is_some());
+    }
+
+    #[test]
+    fn codex_network_only_where_commands_may_change_things() {
+        let s = Path::new("/data/scratch/c1");
+        let w = codex_sandbox_policy(Level::Work, Some(s));
+        assert_eq!(w, json!({ "type": "workspaceWrite", "writableRoots": ["/data/scratch/c1"], "networkAccess": true }));
+        assert_eq!(codex_sandbox_policy(Level::Work, None)["writableRoots"], json!([]));
+        for l in [Level::ReadOnly, Level::Plan] {
+            assert_eq!(codex_sandbox_policy(l, Some(s)), json!({ "type": "readOnly", "networkAccess": false }));
+        }
+        // Every permission level that is not Read only / Plan is Work mode (Ask first, Accept edits, Auto, Bypass).
+        assert_eq!(Level::of(&Mode::Work), Level::Work);
+        assert_eq!(Level::of(&Mode::Chat), Level::ReadOnly);
+        assert_eq!(Level::of(&Mode::Plan), Level::Plan);
+    }
+
+    #[test]
+    fn picture_paths_are_found_in_links_backticks_and_bare() {
+        let t = "See [the banner](/Users/x/.codex/generated_images/a/b.png). Also `/tmp/p q.JPG` and /var/out.webp, not /etc/passwd or http://site/x.png or rel/y.png";
+        assert_eq!(picture_paths(t), vec!["/Users/x/.codex/generated_images/a/b.png", "/tmp/p q.JPG", "/var/out.webp"]);
+        assert!(picture_paths("no pictures here").is_empty());
+    }
+
+    #[test]
+    fn generated_pictures_come_only_from_the_ai_folder() {
+        let d = std::env::temp_dir().join(format!("bhai-genpic-{}", std::process::id()));
+        let (inside, outside) = (d.join("gen").join("t1"), d.join("other"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        std::fs::write(inside.join("a.png"), png).unwrap();
+        std::fs::write(inside.join("b.png"), b"not a picture").unwrap();
+        std::fs::write(outside.join("c.png"), png).unwrap();
+        std::os::unix::fs::symlink(outside.join("c.png"), inside.join("link.png")).unwrap();
+        let folder = d.join("gen");
+        let since = SystemTime::now() - Duration::from_secs(60);
+        assert!(generated_picture(&inside.join("a.png"), &folder, since).unwrap().starts_with("data:image/png;base64,"));
+        assert!(generated_picture(&inside.join("b.png"), &folder, since).is_err());
+        assert!(generated_picture(&outside.join("c.png"), &folder, since).is_err());
+        assert!(generated_picture(&inside.join("link.png"), &folder, since).is_err());
+        assert!(generated_picture(&inside.join("../../other/c.png"), &folder, since).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Sets a file's modification time (as an old picture, or one with a wrong clock, would have).
+    fn set_mtime(p: &Path, t: SystemTime) {
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn made_since_is_the_run_window_in_whole_seconds() {
+        let at = |s: u64, ms: u64| std::time::UNIX_EPOCH + Duration::from_secs(s) + Duration::from_millis(ms);
+        let (since, now) = (at(1000, 700), at(1030, 0));
+        assert!(made_since(at(1001, 0), since, now));
+        assert!(made_since(at(1030, 0), since, now));
+        // A disk that keeps whole seconds only: written at 1000.9, stored as 1000.0.
+        assert!(made_since(at(1000, 0), since, now));
+        assert!(!made_since(at(999, 999), since, now));
+        assert!(!made_since(at(1, 0), since, now));
+        // A time in the future is not "made in this run" either.
+        assert!(made_since(at(1032, 0), since, now));
+        assert!(!made_since(at(1033, 0), since, now));
+        assert!(!made_since(at(900_000, 0), since, now));
+    }
+
+    #[test]
+    fn only_pictures_made_in_this_run_are_copied_into_the_chat() {
+        let d = tempfile::tempdir().unwrap();
+        let folder = d.path().join("proj");
+        std::fs::create_dir_all(folder.join("private")).unwrap();
+        let png = |tag: &str| [b"\x89PNG\r\n\x1a\n".as_slice(), tag.as_bytes()].concat();
+        let (old, future, new) = (folder.join("private").join("id-scan.png"), folder.join("future.png"), folder.join("banner.png"));
+        let since = SystemTime::now();
+        // There before the run started (an hour ago), and one with a date far ahead.
+        std::fs::write(&old, png("old")).unwrap();
+        set_mtime(&old, since - Duration::from_secs(3600));
+        std::fs::write(&future, png("future")).unwrap();
+        set_mtime(&future, since + Duration::from_secs(86_400));
+        // Made during the run.
+        std::fs::write(&new, png("new")).unwrap();
+        // A link made during the run to the old picture, and one to the new picture: never followed.
+        std::os::unix::fs::symlink(&old, folder.join("link-old.png")).unwrap();
+        std::os::unix::fs::symlink(&new, folder.join("link-new.png")).unwrap();
+
+        assert!(generated_picture(&old, &folder, since).is_err());
+        assert!(generated_picture(&future, &folder, since).is_err());
+        assert!(generated_picture(&folder.join("link-old.png"), &folder, since).is_err());
+        assert!(generated_picture(&folder.join("link-new.png"), &folder, since).is_err());
+        let made = generated_picture(&new, &folder, since).unwrap();
+        assert!(made.starts_with("data:image/png;base64,"));
+        // The same old file is accepted only by a run that started before it was written.
+        assert!(generated_picture(&old, &folder, since - Duration::from_secs(7200)).is_ok());
+
+        // An answer steered into naming the old picture next to the new one: only the new one is embedded.
+        let mut u = Message::new(Role::User);
+        u.content = "make a banner".into();
+        let mut a = Message::new(Role::Assistant);
+        a.content = format!("Done: `{}`. See also `{}`, `{}` and `{}`.", new.display(), old.display(), future.display(), folder.join("link-old.png").display());
+        let mut msgs = vec![u, a];
+        assert!(attach_named_pictures(&mut msgs, 0, std::slice::from_ref(&folder), since));
+        assert_eq!(msgs[1].images, vec![made]);
+        // Naming only pictures that were already there changes nothing.
+        let mut b = Message::new(Role::Assistant);
+        b.content = format!("Your scan is at {}", old.display());
+        let mut msgs = vec![Message::new(Role::User), b];
+        assert!(!attach_named_pictures(&mut msgs, 0, std::slice::from_ref(&folder), since));
+        assert!(msgs[1].images.is_empty());
+    }
+
+    #[test]
+    fn a_pipe_named_like_a_picture_is_refused_without_waiting() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("p.png");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(generated_picture(&fifo, d.path(), SystemTime::now() - Duration::from_secs(60)).is_err());
+    }
+
+    #[test]
+    fn scratch_is_named_in_step_titles() {
+        let (_d, roots) = with_scratch();
+        let s = roots.scratch.as_ref().unwrap().path().join("shot.png");
+        assert_eq!(rel_of(&roots, &s.to_string_lossy()), "(scratch)/shot.png");
+        assert_eq!(rel_of(&roots, &roots.project.path().join("a.txt").to_string_lossy()), "a.txt");
+        assert!(scratch_line(Path::new("/x/s")).contains("go in /x/s, not /tmp"));
     }
 
     #[test]
@@ -1396,7 +1919,7 @@ mod tests {
     fn gemini_cards_show_the_whole_result() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("f.txt"), "line one\nline two\nline two b\n").unwrap();
-        let root = ProjectRoot::new(d.path().to_str().unwrap()).unwrap();
+        let root = Roots { project: ProjectRoot::new(d.path().to_str().unwrap()).unwrap(), scratch: None };
         let p = root.path().join("f.txt").to_string_lossy().to_string();
         let tc = |old: Value, new: &str| json!({ "rawInput": { "Path": p }, "content": [{ "type": "diff", "path": p, "oldText": old, "newText": new }] });
         // edit_file: a snippet replacement, shown as the whole file after it.

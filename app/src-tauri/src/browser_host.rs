@@ -73,6 +73,8 @@ pub struct BrowserHost {
     rect: Mutex<Option<Rect>>,
     /// Origins the user went to by typing in the panel's address bar.
     user_origins: Mutex<std::collections::HashSet<String>>,
+    /// Things the AI should hear about after its next step (a link opened a new tab).
+    notes: Arc<Mutex<Vec<String>>>,
 }
 
 fn allowed_scheme(u: &Url) -> bool {
@@ -112,6 +114,7 @@ impl BrowserHost {
             making: AtomicU64::new(0),
             rect: Mutex::new(None),
             user_origins: Mutex::new(Default::default()),
+            notes: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -171,6 +174,7 @@ impl BrowserHost {
         let (loads, loading, title) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(String::new())));
         let (l2, g2, t2, app) = (loads.clone(), loading.clone(), title.clone(), self.app.clone());
         let app2 = self.app.clone();
+        let notes = self.notes.clone();
         let label = format!("browser-{id}");
         let label2 = label.clone();
         let b = WebviewBuilder::new(&label, WebviewUrl::External(url.unwrap_or_else(|| Url::parse("about:blank").unwrap())))
@@ -183,12 +187,22 @@ impl BrowserHost {
                     let app = app2.clone();
                     let here = label2.clone();
                     // Not inside this callback: making a web view waits for the main thread.
+                    let notes = notes.clone();
                     tauri::async_runtime::spawn(async move {
                         let Some(h) = app.try_state::<Arc<BrowserHost>>() else { return };
-                        if h.new_tab(Some(url.clone())).is_err() {
-                            if let Some(v) = app.get_webview(&here) {
-                                let _ = v.navigate(url);
+                        let shown: String = url.as_str().chars().take(300).collect();
+                        let note = match h.new_tab(Some(url.clone())) {
+                            Ok(t) => format!("The page opened a new tab (#{}) at {shown}; BHAI now works in that tab (browser_tabs switches back).", t.id),
+                            Err(_) => {
+                                if let Some(v) = app.get_webview(&here) {
+                                    let _ = v.navigate(url);
+                                }
+                                format!("The page wanted a new tab for {shown}; there were too many, so it opened in the same tab.")
                             }
+                        };
+                        let mut n = notes.lock().unwrap();
+                        if n.len() < 20 {
+                            n.push(note);
                         }
                     });
                 }
@@ -450,6 +464,45 @@ impl Browser for BrowserHost {
 
     fn peek<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
         Box::pin(async move { Self::run_js(&self.view()?, js).await })
+    }
+
+    fn tabs(&self) -> BoxFut<'_, Vec<bhai_core::browser::TabEntry>> {
+        Box::pin(async move {
+            let s = self.state();
+            Ok(s.tabs.into_iter().map(|t| bhai_core::browser::TabEntry { id: t.id as u64, current: Some(t.id) == s.active, url: t.url, title: t.title }).collect())
+        })
+    }
+
+    fn tab_switch(&self, id: u64) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            let id = u32::try_from(id).map_err(|_| Error::msg("there is no such tab"))?;
+            self.select_tab(id)?;
+            self.reveal();
+            Ok(())
+        })
+    }
+
+    fn tab_close(&self, id: u64) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            let id = u32::try_from(id).map_err(|_| Error::msg("there is no such tab"))?;
+            if !self.tabs.lock().unwrap().iter().any(|t| t.id == id) {
+                return Err(Error::msg("there is no such tab"));
+            }
+            self.close_tab(id);
+            Ok(())
+        })
+    }
+
+    fn tab_new(&self) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            self.new_tab(None)?;
+            self.reveal();
+            Ok(())
+        })
+    }
+
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap())
     }
 }
 

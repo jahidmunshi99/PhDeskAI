@@ -41,11 +41,16 @@ struct RunHandle {
 }
 
 struct AppState {
+    /// Files outside the project that the user allowed per chat (None: no home folder known).
+    outside: Option<bhai_core::outside::Grants>,
     store: Arc<Store>,
     settings: Mutex<Settings>,
     projects: Mutex<Vec<Project>>,
     runs: Arc<Mutex<HashMap<String, RunHandle>>>,
     perms: Mutex<HashMap<String, Arc<bhai_core::agent::Perms>>>,
+    /// The level the user picked in each chat's permission menu (edits, commands, bypass). `perms` can be
+    /// higher: an approval card's "allow all edits in this chat" raises it. A rewind goes back to this.
+    menu: Mutex<HashMap<String, (bool, bool, bool)>>,
     /// Browser sites allowed per chat (while BHAI runs).
     sites: Mutex<HashMap<String, bhai_core::browser::Sites>>,
     /// The same for the user's Chrome (kept apart: Chrome has the user's sign-ins).
@@ -77,6 +82,8 @@ struct AppState {
     servers: Arc<bhai_core::servers::Servers>,
     /// Held while side chats are listed+deleted with their main chat, or one is created.
     sides: std::sync::Mutex<()>,
+    /// Mac app control per chat (allowed apps, last looks); cleared on Stop and when the chat is deleted.
+    mac: Mutex<HashMap<String, bhai_core::mac::Shared>>,
 }
 
 /// Set once the app is built, so engine status changes can reach the window and the tray.
@@ -554,6 +561,123 @@ async fn delete_model(state: State<'_, AppState>, path: String) -> CmdResult<()>
     Ok(())
 }
 
+/// The text of an attached document (PDF, Word, Excel, PowerPoint, RTF) or zip. The file arrives as the raw request
+/// body, its name (URL-encoded) in the `x-name` header. It is parsed in memory by Rust code; nothing in it is run.
+#[tauri::command]
+async fn read_document(request: tauri::ipc::Request<'_>) -> CmdResult<String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected the file as raw bytes.".into());
+    };
+    let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).map(|v| percent_decode(v)).unwrap_or_default();
+    let is_zip = name.to_ascii_lowercase().ends_with(".zip");
+    let Some(ext) = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) else {
+        return Err("BHAI cannot read this kind of file.".into());
+    };
+    if !is_zip && bhai_core::docs::kind_of(&name).is_none() {
+        return Err("BHAI cannot read this kind of file.".into());
+    }
+    if bytes.len() as u64 > if is_zip { 256 << 20 } else { bhai_core::docs::MAX_BYTES } {
+        return Err(format!("{name} is too large to attach."));
+    }
+    // On disk only while it is read (scanned PDF pages go through the picture-text reader, which needs a file).
+    let tmp = data_root().join("tmp");
+    bhai_core::store::make_private_dir(&tmp).map_err(e2s)?;
+    let file = tmp.join(format!("doc-{}.{ext}", bhai_core::new_id()));
+    bhai_core::store::write_private(&file, bytes).map_err(e2s)?;
+    let f2 = file.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        if is_zip {
+            bhai_core::docs::zip_digest(&f2, MAX_ATTACH_CHARS - 2000)
+        } else {
+            bhai_core::docs::read_file_text(&f2).map(|t| t.chars().take(MAX_ATTACH_CHARS).collect())
+        }
+    })
+    .await;
+    let _ = std::fs::remove_file(&file);
+    match r {
+        Ok(Ok(t)) => Ok(t),
+        Ok(Err(e)) => Err(format!("{name}: {e}")),
+        Err(_) => Err(format!("{name}: could not be read")),
+    }
+}
+
+/// The bundled programs that read text in pictures (macOS text recognition + Tesseract for Bangla).
+fn picture_reader() -> bhai_core::ocr::Ocr {
+    bhai_core::ocr::Ocr {
+        helper: engine_host::sidecar("bhai-ocr"),
+        tmp: data_root().join("tmp"),
+        tesseract: APP.get().and_then(|a| a.path().resource_dir().ok()).map(|r| (engine_host::sidecar("tesseract"), r.join("tessdata"))),
+    }
+}
+
+/// Where the files the model creates for the user are kept: one folder per chat.
+fn made_root() -> PathBuf {
+    data_root().join("files")
+}
+
+/// A created file of a chat, checked: the chat id and the name come from the window.
+fn made_path(chat: &str, name: &str) -> CmdResult<PathBuf> {
+    if !bhai_core::store::valid_id(chat) {
+        return Err("no such file".into());
+    }
+    bhai_core::made::existing(&made_root().join(chat), name).map_err(e2s)
+}
+
+/// "Save as…": copies a created file to a place the user picks.
+#[tauri::command]
+async fn made_save(app: tauri::AppHandle, chat: String, name: String) -> CmdResult<bool> {
+    use tauri_plugin_dialog::DialogExt;
+    let src = made_path(&chat, &name)?;
+    let mut dlg = app.dialog().file().set_title("Save file").set_file_name(&name);
+    if let Some(dir) = dirs_documents() {
+        dlg = dlg.set_directory(dir);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dlg.blocking_save_file()).await.map_err(e2s)?;
+    let Some(fp) = picked else { return Ok(false) };
+    let dest = fp.into_path().map_err(e2s)?;
+    let bytes = std::fs::read(&src).map_err(|e| format!("Could not read the file: {e}"))?;
+    std::fs::write(&dest, bytes).map_err(|e| format!("Could not save: {e}"))?;
+    Ok(true)
+}
+
+/// Opens a created document in its usual app. Only documents and plain text: code and web pages are never
+/// opened from here (opening would run them).
+#[tauri::command]
+fn made_open(app: tauri::AppHandle, chat: String, name: String) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let p = made_path(&chat, &name)?;
+    if !bhai_core::made::opens(&name) {
+        return Err("Save this file first; BHAI does not open code or web pages it made.".into());
+    }
+    app.opener().open_path(p.to_string_lossy(), None::<&str>).map_err(e2s)
+}
+
+#[tauri::command]
+fn made_reveal(app: tauri::AppHandle, chat: String, name: String) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let p = made_path(&chat, &name)?;
+    app.opener().reveal_item_in_dir(p).map_err(e2s)
+}
+
+/// %XX-decoding of a header value (file names).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if let Some(v) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Speech to text. The recording arrives as the raw request body (a 16 kHz mono WAV).
 #[tauri::command]
 async fn transcribe(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CmdResult<bhai_core::voice::Heard> {
@@ -643,9 +767,29 @@ async fn add_project(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdRe
 
 /// "Send in a forked chat": a new chat holding a copy of this one's conversation.
 #[tauri::command]
-fn fork_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
+fn fork_chat(state: State<'_, AppState>, id: String, upto: Option<String>) -> CmdResult<Chat> {
     let src = state.store.load_chat(&id).map_err(e2s)?;
     let mut c = src.clone();
+    // "Fork from here": the copy ends with that message. Only a message that closes a step can be the
+    // end (a tool call without its result would be a broken conversation).
+    let from_here = upto.is_some();
+    if let Some(mid) = upto {
+        let Some(at) = c.messages.iter().position(|m| m.id == mid) else {
+            return Err("That message is no longer in this chat.".into());
+        };
+        let m = &c.messages[at];
+        if !(m.role == Role::User || (m.role == Role::Assistant && m.tool_calls.is_empty())) {
+            return Err("A chat can be forked only from your message or from a finished answer.".into());
+        }
+        c.messages.truncate(at + 1);
+    }
+    // The chat may be answering right now ("Send in a forked chat" is offered then too): its saved copy
+    // can end with a tool call that has no result yet. The fork never ends inside such a step.
+    let cut = cut_unfinished(&mut c.messages);
+    drop_stale_summary(&mut c, false);
+    if from_here || cut {
+        c.suggest = None;
+    }
     c.id = new_id();
     c.title = format!("{} (fork)", src.title.chars().take(80).collect::<String>());
     // A fork starts as an ordinary chat: not pinned, not archived.
@@ -792,6 +936,12 @@ fn term_close(terms: State<'_, terminal::Terminals>, id: String) {
     terms.close(&id);
 }
 
+/// "Run" on a code block: whether the command needs an extra "Run this?" before it goes to the terminal.
+#[tauri::command]
+fn command_is_risky(command: String) -> bool {
+    bhai_core::shell::risky(&command)
+}
+
 fn scope_of(s: &str) -> bhai_core::memory::Scope {
     if s == "project" { bhai_core::memory::Scope::Project } else { bhai_core::memory::Scope::Global }
 }
@@ -808,6 +958,15 @@ fn scope_project(state: &AppState, scope: &str, project_id: Option<String>) -> C
 struct MemoryLists {
     memories: Vec<bhai_core::memory::Memory>,
     skills: Vec<bhai_core::memory::Skill>,
+}
+
+/// The project's "update the handoff note automatically" switch.
+#[tauri::command]
+fn handoff_auto(state: State<'_, AppState>, project_id: String, set: Option<bool>) -> CmdResult<bool> {
+    if let Some(on) = set {
+        state.memory.set_handoff_auto(&project_id, on).map_err(e2s)?;
+    }
+    Ok(state.memory.handoff_auto(&project_id))
 }
 
 #[tauri::command]
@@ -946,7 +1105,7 @@ fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<bhai_cor
             // The session and what it has seen come only from the saved chat, never from the window.
             let same = c.agent.as_ref().filter(|o| o.id == a.id);
             let (session, upto) = (same.and_then(|o| o.session.clone()), same.and_then(|o| o.upto));
-            c.agent = Some(bhai_core::model::ChatAgent { id: a.id, model: a.model, effort: a.effort, session, upto });
+            c.agent = Some(bhai_core::model::ChatAgent { id: a.id, model: a.model, effort: a.effort, fast: a.fast, session, upto });
             c.image_mode = false;
         }
     }
@@ -1077,6 +1236,7 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
         title: if side_of.is_some() { "Side chat".into() } else { "New chat".into() },
         side_of,
         agent: None,
+        suggest: None,
         pinned: false,
         archived: false,
     };
@@ -1333,12 +1493,59 @@ fn delete_chat(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     }
     state.engine.forget_chat(&id);
     state.store.delete_chat(&id).map_err(e2s)?;
+    bhai_core::made::remove_chat(&made_root().join(&id));
+    remove_scratch(&id);
+    if let Some(g) = &state.outside {
+        g.forget_chat(&id);
+    }
+    state.mac.lock().unwrap().remove(&id);
     for s in &sides {
         state.engine.forget_chat(s);
         let _ = state.store.delete_chat(s);
+        bhai_core::made::remove_chat(&made_root().join(s));
+        remove_scratch(s);
+        state.mac.lock().unwrap().remove(s);
     }
     drop(held);
     Ok(())
+}
+
+/// A chat's scratch folder in BHAI's data (where Claude Code, Codex and Gemini put working files); None for an
+/// id that is not one of BHAI's own.
+fn scratch_dir(chat_id: &str) -> Option<PathBuf> {
+    bhai_core::store::valid_id(chat_id).then(|| data_root().join("scratch").join(chat_id))
+}
+
+/// Deletes one chat's scratch folder: only what is inside it, links removed as links (never followed).
+fn remove_scratch(chat_id: &str) {
+    if let Some(dir) = scratch_dir(chat_id) {
+        if let Err(e) = bhai_core::tools::remove_tree_no_follow(&dir) {
+            eprintln!("bhai: could not remove the scratch folder of chat {chat_id}: {e}");
+        }
+    }
+}
+
+/// A picture a step of this chat read or wrote, as a data: URL for its preview. Only a real picture (bytes,
+/// not just the name) inside this chat's project folder or its own scratch folder, at most 15 MB.
+#[tauri::command]
+async fn step_picture(state: State<'_, AppState>, chat: String, path: String) -> CmdResult<String> {
+    use base64::Engine as _;
+    if !bhai_core::store::valid_id(&chat) {
+        return Err("Unknown chat.".into());
+    }
+    let c = state.store.load_chat(&chat).map_err(e2s)?;
+    let project = c.project_id.as_ref().and_then(|pid| state.projects.lock().unwrap().iter().find(|p| &p.id == pid).map(|p| PathBuf::from(&p.path)));
+    // The project first: a relative path is read from there.
+    let mut roots: Vec<PathBuf> = project.into_iter().collect();
+    roots.extend(scratch_dir(&c.id));
+    let (bytes, mime) = tauri::async_runtime::spawn_blocking(move || {
+        let r: Vec<&std::path::Path> = roots.iter().map(|p| p.as_path()).collect();
+        bhai_core::tools::step_picture(&path, &r)
+    })
+    .await
+    .map_err(e2s)?
+    .map_err(e2s)?;
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 /// "Open in main view": a side chat becomes an ordinary chat (listed, kept when its old main chat is deleted).
@@ -1452,12 +1659,19 @@ fn reserve(state: &AppState, id: &str, busy: &str) -> CmdResult<Slot> {
     Ok(Slot { runs: state.runs.clone(), id: id.to_string(), cancel, approvals, armed: true })
 }
 
-/// Start the agent on a chat whose slot is held. `restore`: messages to put back if the run ends with
-/// no new answer (regenerate must never lose the old answer to a dead server).
-fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Project>, channel: Channel<Event>, restore: Vec<Message>, direct_image: Option<bhai_core::image::ImageRequest>) {
+/// Start the agent on a chat whose slot is held. `restore`: the chat as it was before a rewind (edit,
+/// retry, regenerate), put back whole if the run ends with no new answer: a dead server or an early
+/// Stop must never lose the old answer, the later messages or the message's own text.
+fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Project>, channel: Channel<Event>, restore: Option<Chat>, direct_image: Option<bhai_core::image::ImageRequest>) {
     let image_model = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
     let image_slot = image_model.as_ref().map(|_| Arc::new(Mutex::new(direct_image)));
     let run_perms = state.perms.lock().unwrap().entry(chat.id.clone()).or_default().clone();
+    // Read once, before the struct: a lock guard made inside a field expression lives until the whole
+    // `RunCtx { … }` statement ends, so a second lock there would wait on the first forever.
+    let (chrome_default, agent_compact, suggest) = {
+        let s = state.settings.lock().unwrap();
+        (s.ai_browser == "chrome", s.auto_compact, s.suggest_next)
+    };
     let rc = RunCtx {
         image: image_slot.clone(),
         cancel: slot.cancel.clone(),
@@ -1466,7 +1680,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         // Both browsers: the model picks one from the user's words; Settings › AI browser is the default.
         browser: APP.get().and_then(|a| a.try_state::<Arc<browser_host::BrowserHost>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>),
         chrome: APP.get().and_then(|a| a.try_state::<Arc<chrome_link::ChromeLink>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>),
-        chrome_default: state.settings.lock().unwrap().ai_browser == "chrome",
+        chrome_default,
         sites: state.sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         chrome_sites: state.chrome_sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         last_browser: state.last_browser.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
@@ -1475,7 +1689,18 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         tainted: Default::default(),
         servers: Some(state.servers.clone()),
         web: true,
-        ocr: Some((engine_host::sidecar("bhai-ocr"), data_root().join("tmp"))),
+        ocr: Some(picture_reader()),
+        agent_compact,
+        suggest,
+        outside: state.outside.clone(),
+        scratch: bhai_core::store::valid_id(&chat.id).then(|| data_root().join("scratch").join(&chat.id)),
+        render_tmp: Some(data_root().join("tmp").join("render")),
+        made: Some((made_root(), Some(engine_host::sidecar("bhai-pdf")))),
+        mac: Some(bhai_core::mac::Mac {
+            helper: engine_host::sidecar(bhai_core::control::HELPER),
+            tmp: data_root().join("tmp"),
+            state: state.mac.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
+        }),
     };
     slot.armed = false;
     let done_channel = channel.clone();
@@ -1549,10 +1774,8 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
             picture_failed = cancel2.is_cancelled() || !draw_image(&heavy, &engine, &usage, host2.as_ref(), &mut done, &model, &req, &cancel2).await;
         }
         let new_answer = !picture_failed && done.messages[base_len.min(done.messages.len())..].iter().any(|m| m.role == Role::Assistant && (!m.content.is_empty() || !m.tool_calls.is_empty() || !m.images.is_empty()));
-        if !restore.is_empty() && !new_answer {
-            done.messages.truncate(base_len);
-            done.messages.extend(restore);
-            done.updated = now_ms();
+        if let Some(before) = restore.filter(|_| !new_answer) {
+            done = put_back(before, &done);
             let _ = store.save_chat(&done);
         }
         {
@@ -1622,6 +1845,144 @@ async fn draw_image(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bh
     true
 }
 
+/// Drops a summary that no longer fits the chat. It stands in for `messages[..upto]`, so it is stale when
+/// it covers messages that are gone (`upto` past the end). `reask`: the last message is about to be
+/// answered again (edit, retry, regenerate); a summary that covers it too would be sent INSTEAD of it,
+/// and the model would never see the request.
+fn drop_stale_summary(chat: &mut Chat, reask: bool) {
+    let len = chat.messages.len();
+    if chat.summary.as_ref().is_some_and(|s| s.upto > len || (reask && s.upto >= len)) {
+        chat.summary = None;
+    }
+}
+
+/// Cuts a copied conversation back to the last point where every tool call of its last turn has its
+/// result. A chat that is answering is saved with a tool call before its result, and a call left without
+/// one breaks every later request to the model. Returns whether anything was cut.
+fn cut_unfinished(messages: &mut Vec<Message>) -> bool {
+    let mut open: std::collections::HashSet<&str> = Default::default();
+    let mut good = 0;
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            // Earlier turns are finished (a run answers every call, also when stopped): only the last one is judged.
+            Role::User => open.clear(),
+            Role::Assistant => open.extend(m.tool_calls.iter().map(|c| c.id.as_str())),
+            Role::Tool => {
+                if let Some(id) = &m.tool_call_id {
+                    open.remove(id.as_str());
+                }
+            }
+        }
+        if open.is_empty() {
+            good = i + 1;
+        }
+    }
+    let cut = good < messages.len();
+    messages.truncate(good);
+    cut
+}
+
+/// What a rewound chat goes back to when no new answer arrived: the chat exactly as it was before (the
+/// message's own text, the later messages, its summary), with only what the user chose during the run
+/// (thinking level) kept. Newer than every copy the window got meanwhile.
+fn put_back(mut before: Chat, done: &Chat) -> Chat {
+    before.effort = done.effort.clone();
+    before.updated = now_ms().max(done.updated + 1);
+    before
+}
+
+/// What approval cards granted in one browser of a chat: forgotten. `written` stays: it is a limit, not a
+/// grant (running a file the chat wrote itself asks, even in Auto), and those files are still on disk.
+fn clear_site_grants(s: &mut bhai_core::browser::SiteState) {
+    let written = std::mem::take(&mut s.written);
+    *s = bhai_core::browser::SiteState { written, ..Default::default() };
+}
+
+/// Every per-chat store a run reads its standing approvals from (`start_run` hands each to the agent).
+/// A new store of that kind belongs here too, or a rewind will not forget it.
+struct GrantStores<'a> {
+    perms: &'a Mutex<HashMap<String, Arc<bhai_core::agent::Perms>>>,
+    menu: &'a Mutex<HashMap<String, (bool, bool, bool)>>,
+    /// BHAI's own browser and the user's Chrome (each also holds the allowed servers and web_fetch sites).
+    sites: [&'a Mutex<HashMap<String, bhai_core::browser::Sites>>; 2],
+    last_browser: &'a Mutex<HashMap<String, Arc<Mutex<Option<bool>>>>>,
+    outside: Option<&'a bhai_core::outside::Grants>,
+    mac: &'a Mutex<HashMap<String, bhai_core::mac::Shared>>,
+}
+
+impl AppState {
+    fn grant_stores(&self) -> GrantStores<'_> {
+        GrantStores { perms: &self.perms, menu: &self.menu, sites: [&self.sites, &self.chrome_sites], last_browser: &self.last_browser, outside: self.outside.as_ref(), mac: &self.mac }
+    }
+}
+
+/// A rewind (edit, retry, regenerate) takes the conversation back, so everything approval cards granted
+/// in this chat goes with it and the new answer asks again: "allow all edits", allowed sites and servers,
+/// files outside the project, Mac apps, the browser used last. The level the user picked in the chat's
+/// own permission menu stays. Only between answers (the chat's slot is held).
+fn forget_card_grants(g: &GrantStores, chat_id: &str) {
+    let (edits, commands, bypass) = g.menu.lock().unwrap().get(chat_id).copied().unwrap_or_default();
+    if let Some(p) = g.perms.lock().unwrap().get(chat_id) {
+        p.set(edits, commands, bypass);
+    }
+    for sites in g.sites {
+        if let Some(s) = sites.lock().unwrap().get(chat_id) {
+            clear_site_grants(&mut s.lock().unwrap());
+        }
+    }
+    if let Some(b) = g.last_browser.lock().unwrap().get(chat_id) {
+        *b.lock().unwrap() = None;
+    }
+    if let Some(o) = g.outside {
+        o.forget_chat(chat_id);
+    }
+    if let Some(m) = g.mac.lock().unwrap().remove(chat_id) {
+        m.lock().unwrap().forget();
+    }
+}
+
+/// "/skill-name …" at the start: the skill's instructions go with the message.
+fn skill_attachment(state: &AppState, project: Option<&Project>, content: &str) -> Option<Attachment> {
+    let word = content.strip_prefix('/').and_then(|r| r.split_whitespace().next())?;
+    let sk = state.memory.find_skill(project.map(|p| p.id.as_str()), word)?;
+    Some(Attachment { name: format!("Skill: {}", sk.name), text: format!("The user invoked the skill \"{}\". Follow these instructions:\n{}", sk.name, sk.body) })
+}
+
+/// The picture description when this user message is drawn instead of answered: image mode, or
+/// "/image <description>". In a picture chat a question ("but why is it not Bengali?") goes to the chat
+/// model, not to the drawer.
+fn image_prompt<'a>(chat: &Chat, content: &'a str) -> Option<&'a str> {
+    let slash = content.strip_prefix("/image").filter(|r| r.starts_with(char::is_whitespace));
+    if chat.image_mode && !bhai_core::image::is_question(content) { Some(slash.unwrap_or(content)) } else { slash }
+}
+
+/// What a user message asks for besides a plain answer, refused here when it cannot be done: a picture
+/// to draw right away (returned), or "/claude <task>", "/codex <task>" (that AI works in the project folder).
+fn direct_request(chat: &Chat, project: Option<&Project>, content: &str) -> CmdResult<Option<bhai_core::image::ImageRequest>> {
+    let direct = image_prompt(chat, content).map(|r| bhai_core::image::from_user(r, &chat.image_size));
+    if let Some(d) = &direct {
+        if bhai_core::image::find_model(&engine_host::image_models_dir(&data_root())).is_none() {
+            return Err("No image model is installed yet.".into());
+        }
+        bhai_core::image::check(d).map_err(e2s)?;
+    }
+    if direct.is_none() {
+        if let Some((id, task)) = bhai_core::agents::slash(content) {
+            let name = bhai_core::agents::name_of(id).unwrap_or(id);
+            if project.is_none() {
+                return Err(format!("{name} works in a project folder: open this chat in a project first (Code, or Projects › +)."));
+            }
+            if task.is_empty() {
+                return Err(format!("Say what {name} should do, e.g. /{id} review the changes in src for bugs"));
+            }
+            if bhai_core::agents::find(id).is_none() {
+                return Err(format!("{name} is not installed on this computer (or not on your Terminal PATH)."));
+            }
+        }
+    }
+    Ok(direct)
+}
+
 #[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
@@ -1653,12 +2014,7 @@ async fn send_message(
         let text: String = a.text.chars().take(MAX_ATTACH_CHARS).collect();
         msg.attachments.push(Attachment { name, text });
     }
-    // "/skill-name …" at the start: the skill's instructions go with the message.
-    if let Some(word) = msg.content.strip_prefix('/').and_then(|r| r.split_whitespace().next()) {
-        if let Some(sk) = state.memory.find_skill(project.as_ref().map(|p| p.id.as_str()), word) {
-            msg.attachments.push(Attachment { name: format!("Skill: {}", sk.name), text: format!("The user invoked the skill \"{}\". Follow these instructions:\n{}", sk.name, sk.body) });
-        }
-    }
+    msg.attachments.extend(skill_attachment(&state, project.as_ref(), &msg.content));
     if !mentions.is_empty() {
         let Some(p) = &project else { return Err("@-mentions need a project.".into()) };
         let root = ProjectRoot::new(&p.path).map_err(e2s)?;
@@ -1675,33 +2031,8 @@ async fn send_message(
     if msg.content.is_empty() && msg.images.is_empty() && msg.attachments.is_empty() {
         return Err("Type a message first.".into());
     }
-    // Image mode, or "/image <description>": draws right away, without the chat model. Checked before
-    // anything is saved, so a refused request leaves no unanswered message.
-    // In a picture chat a question ("but why is it not Bengali?") goes to the chat model, not to the drawer.
-    let slash = msg.content.strip_prefix("/image").filter(|r| r.starts_with(char::is_whitespace));
-    let prompt = if chat.image_mode && !bhai_core::image::is_question(&msg.content) { Some(slash.unwrap_or(msg.content.as_str())) } else { slash };
-    let direct = prompt.map(|r| bhai_core::image::from_user(r, &chat.image_size));
-    if let Some(d) = &direct {
-        if bhai_core::image::find_model(&engine_host::image_models_dir(&data_root())).is_none() {
-            return Err("No image model is installed yet.".into());
-        }
-        bhai_core::image::check(d).map_err(e2s)?;
-    }
-    // "/claude <task>", "/codex <task>": that AI works in the project folder (checked before saving too).
-    if direct.is_none() {
-        if let Some((id, task)) = bhai_core::agents::slash(&msg.content) {
-            let name = bhai_core::agents::name_of(id).unwrap_or(id);
-            if project.is_none() {
-                return Err(format!("{name} works in a project folder: open this chat in a project first (Code, or Projects › +)."));
-            }
-            if task.is_empty() {
-                return Err(format!("Say what {name} should do, e.g. /{id} review the changes in src for bugs"));
-            }
-            if bhai_core::agents::find(id).is_none() {
-                return Err(format!("{name} is not installed on this computer (or not on your Terminal PATH)."));
-            }
-        }
-    }
+    // Checked before anything is saved, so a refused request leaves no unanswered message.
+    let direct = direct_request(&chat, project.as_ref(), &msg.content)?;
     if chat.messages.is_empty() || chat.title == "New chat" {
         chat.title = title_from(&msg.content);
     }
@@ -1709,7 +2040,7 @@ async fn send_message(
     chat.updated = now_ms();
     state.store.save_chat(&chat).map_err(e2s)?;
     state.usage.message();
-    start_run(&state, slot, chat, project, on_event, vec![], direct);
+    start_run(&state, slot, chat, project, on_event, None, direct);
     Ok(msg)
 }
 
@@ -1719,27 +2050,86 @@ async fn send_message(
 async fn regenerate(state: State<'_, AppState>, chat_id: String, on_event: Channel<Event>) -> CmdResult<Chat> {
     let slot = reserve(&state, &chat_id, "This chat is already answering.")?;
     let mut chat = state.store.load_chat(&chat_id).map_err(e2s)?;
+    let before = chat.clone();
     let Some(last_user) = chat.messages.iter().rposition(|m| m.role == Role::User) else {
         return Err("Nothing to regenerate.".into());
     };
-    let old_tail = chat.messages.split_off(last_user + 1);
-    if old_tail.is_empty() {
+    if last_user + 1 == chat.messages.len() {
         return Err("Nothing to regenerate.".into());
     }
-    if let Some(s) = &chat.summary {
-        if s.upto > chat.messages.len() {
-            chat.summary = None;
-        }
-    }
+    chat.messages.truncate(last_user + 1);
+    drop_stale_summary(&mut chat, true);
     chat.updated = now_ms();
     let project = project_by_id(&state, &chat.project_id)?;
     // Image mode: draw the last request again (a new seed gives a new picture).
     let direct = if chat.image_mode {
-        chat.messages.iter().rev().find(|m| m.role == Role::User).filter(|m| !bhai_core::image::is_question(&m.content)).map(|m| bhai_core::image::from_user(m.content.strip_prefix("/image").unwrap_or(&m.content), &chat.image_size)).filter(|r| bhai_core::image::check(r).is_ok())
+        chat.messages.last().and_then(|m| image_prompt(&chat, &m.content)).map(|r| bhai_core::image::from_user(r, &chat.image_size)).filter(|r| bhai_core::image::check(r).is_ok())
     } else {
         None
     };
-    start_run(&state, slot, chat.clone(), project, on_event, old_tail, direct);
+    // The dropped answer's approvals go with it, exactly as for Retry on the same message.
+    forget_card_grants(&state.grant_stores(), &chat_id);
+    start_run(&state, slot, chat.clone(), project, on_event, Some(before), direct);
+    Ok(chat)
+}
+
+/// The row under a user message. Edit (`text` given): the message gets the new text and everything
+/// after it is dropped. Retry (no `text`): the same message is answered again. Either way the chat on
+/// disk stays as it was until a new answer arrives, and comes back whole if none does.
+#[tauri::command]
+async fn rewind(state: State<'_, AppState>, chat_id: String, message_id: String, text: Option<String>, on_event: Channel<Event>) -> CmdResult<Chat> {
+    if text.as_ref().is_some_and(|t| t.len() > MAX_TEXT_BYTES) {
+        return Err("The message is too long; attach big text as a file of the project instead.".into());
+    }
+    let slot = reserve(&state, &chat_id, "This chat is already answering.")?;
+    let mut chat = state.store.load_chat(&chat_id).map_err(e2s)?;
+    let before = chat.clone();
+    let Some(at) = chat.messages.iter().position(|m| m.id == message_id) else {
+        return Err("That message is no longer in this chat.".into());
+    };
+    if chat.messages[at].role != Role::User {
+        return Err("Only your own messages can be edited or sent again.".into());
+    }
+    let project = project_by_id(&state, &chat.project_id)?;
+    if let Some(t) = text {
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            return Err("Type a message first.".into());
+        }
+        let m = &mut chat.messages[at];
+        // The skill of the old text does not belong to the new one. Matched by its fixed wording, not by
+        // looking the skill up again: it may have been changed or deleted since the message was sent.
+        if m.content.starts_with('/') {
+            m.attachments.retain(|a| !(a.name.starts_with("Skill: ") && a.text.starts_with("The user invoked the skill \"")));
+        }
+        let old_title = title_from(&m.content);
+        m.content = t;
+        let add = skill_attachment(&state, project.as_ref(), &m.content);
+        m.attachments.extend(add);
+        // The first message names the chat (as on send), unless the user renamed it.
+        if at == 0 && (chat.title == old_title || chat.title == "New chat") {
+            chat.title = title_from(&chat.messages[0].content);
+        }
+    }
+    // Refused before anything changes on disk.
+    let direct = direct_request(&chat, project.as_ref(), &chat.messages[at].content)?;
+    chat.messages.truncate(at + 1);
+    drop_stale_summary(&mut chat, true);
+    chat.suggest = None;
+    // The other AI's session still holds the dropped messages: it starts a new one, seeded with the history.
+    if let Some(a) = chat.agent.as_mut() {
+        a.session = None;
+        a.upto = None;
+    }
+    chat.updated = now_ms();
+    // A saved prompt cache of the old conversation must not come back.
+    state.engine.forget_chat(&chat_id);
+    // What approval cards allowed in this chat is asked again (nothing records which turn allowed what,
+    // so all of it goes, not only the removed turns' share).
+    forget_card_grants(&state.grant_stores(), &chat_id);
+    // Nothing is saved here, for an edit too: the run saves the chat with its first message, and until
+    // then (dead server, early Stop, a crash) the disk keeps the old text and the later messages.
+    start_run(&state, slot, chat.clone(), project, on_event, Some(before), direct);
     Ok(chat)
 }
 
@@ -1747,6 +2137,10 @@ async fn regenerate(state: State<'_, AppState>, chat_id: String, on_event: Chann
 fn stop(state: State<'_, AppState>, chat_id: String) {
     if let Some(h) = state.runs.lock().unwrap().get(&chat_id) {
         h.cancel.cancel();
+    }
+    // Stop also ends Mac app control in this chat: apps must be allowed again.
+    if let Some(m) = state.mac.lock().unwrap().remove(&chat_id) {
+        m.lock().unwrap().forget();
     }
 }
 
@@ -1804,6 +2198,32 @@ async fn browser_go(app: tauri::AppHandle, url: String) -> CmdResult<()> {
 #[tauri::command]
 fn browser_nav(app: tauri::AppHandle, action: String) -> CmdResult<()> {
     app.state::<Arc<browser_host::BrowserHost>>().nav(&action).map_err(e2s)
+}
+
+/// The paid AIs' subscription limits. Claude Code's comes from its last run in BHAI (it reports it only then);
+/// Codex's and Gemini's are read fresh when `refresh` is set (free: no model is called), else from the last read.
+#[tauri::command]
+async fn agent_limits(state: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<bhai_core::limits::Limit>> {
+    use bhai_core::limits;
+    let store = limits::Store::in_dir(&data_root());
+    if refresh {
+        let fresh = tauri::async_runtime::spawn_blocking(|| bhai_core::agents::read_limits(now_ms())).await.map_err(e2s)?;
+        for l in fresh {
+            let _ = store.put(l);
+        }
+    }
+    let now = now_ms();
+    let mut out: Vec<limits::Limit> = store.load().into_iter().filter(|l| l.agent != "claude").collect();
+    for a in state.usage.agent_summaries(now) {
+        if a.id != "claude" {
+            continue;
+        }
+        let Some(l) = &a.limit else { continue };
+        let at = l.get("at").and_then(|v| v.as_i64()).unwrap_or(now);
+        let event = serde_json::json!({ "type": "rate_limit_event", "rate_limit_info": l.get("info").cloned().unwrap_or_default() });
+        out.extend(limits::parse_claude_event(&event, at));
+    }
+    Ok(out.iter().map(|l| limits::effective(l, now)).collect())
 }
 
 #[tauri::command]
@@ -1865,8 +2285,10 @@ struct PermsView {
 /// risky. Takes effect at once, also during an answer (a waiting approval it covers is answered).
 #[tauri::command]
 fn set_permission(state: State<'_, AppState>, chat_id: String, edits: bool, commands: bool, bypass: Option<bool>) {
+    let bypass = bypass.unwrap_or(false);
+    state.menu.lock().unwrap().insert(chat_id.clone(), (edits, commands, bypass));
     let p = state.perms.lock().unwrap().entry(chat_id).or_default().clone();
-    p.set(edits, commands, bypass.unwrap_or(false));
+    p.set(edits, commands, bypass);
 }
 
 #[tauri::command]
@@ -1960,6 +2382,34 @@ fn open_url(app: tauri::AppHandle, url: String) -> CmdResult<()> {
         return Err("Only web links (http/https) open from BHAI.".into());
     }
     app.opener().open_url(url, None::<&str>).map_err(e2s)
+}
+
+/// Settings › Mac app control: does macOS let BHAI read other apps (Accessibility) and take window pictures
+/// (Screen Recording)? Asked from the bundled helper, which never prompts.
+#[tauri::command]
+async fn mac_control_status() -> CmdResult<serde_json::Value> {
+    let helper = engine_host::sidecar(bhai_core::control::HELPER);
+    if !cfg!(target_os = "macos") || !helper.is_file() {
+        return Ok(serde_json::json!({"available": false, "accessibility": false, "screen": false}));
+    }
+    let v = tauri::async_runtime::spawn_blocking(move || bhai_core::control::run_helper(&helper, &["status"], None, std::time::Duration::from_secs(10)))
+        .await
+        .map_err(e2s)?
+        .map_err(e2s)?;
+    let flag = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    Ok(serde_json::json!({"available": true, "accessibility": flag("accessibility"), "screen": flag("screen")}))
+}
+
+/// Opens System Settings at Privacy & Security › Accessibility or › Screen Recording (fixed addresses only).
+#[tauri::command]
+fn mac_control_open_pane(which: String) -> CmdResult<()> {
+    let url = match which.as_str() {
+        "accessibility" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        _ => return Err("unknown settings pane".into()),
+    };
+    std::process::Command::new("/usr/bin/open").arg(url).env_clear().status().map_err(e2s)?;
+    Ok(())
 }
 
 // ---------- menu-bar app (same pattern as BHCapture / BHChat) ----------
@@ -2074,9 +2524,13 @@ pub fn run() {
         }))
     };
     let state = AppState {
+        outside: std::env::var_os("HOME")
+            .and_then(|h| bhai_core::outside::Policy::new(std::path::Path::new(&h), &[data_root()]).ok())
+            .map(bhai_core::outside::Grants::new),
         tasks: bhai_core::tasks::Tasks::new(),
         memory: Arc::new(bhai_core::memory::MemoryStore::new(&data_root())),
         sides: Default::default(),
+        mac: Default::default(),
         servers: Arc::new(bhai_core::servers::Servers::new(&data_root())),
         heavy: Arc::new(tokio::sync::RwLock::new(())),
         usage,
@@ -2085,6 +2539,7 @@ pub fn run() {
         projects: Mutex::new(projects),
         runs: Arc::new(Mutex::new(HashMap::new())),
         perms: Mutex::new(HashMap::new()),
+        menu: Mutex::new(HashMap::new()),
         sites: Mutex::new(HashMap::new()),
         chrome_sites: Mutex::new(HashMap::new()),
         last_browser: Mutex::new(HashMap::new()),
@@ -2094,6 +2549,8 @@ pub fn run() {
             let e = Engine::new(engine_status_changed);
             e.set_kv_dir(data_root().join("kvcache-q8")); // 8-bit cache: never mix with old saves
             remove_old_kv_cache(&data_root().join("kvcache"));
+            // Private copies of uploaded files left by an earlier run (Chrome reads them for up to an hour).
+            bhai_core::browser::sweep_uploads(&data_root().join("tmp").join("uploads"), std::time::Duration::ZERO);
             e
         },
         models: engine_host::models_dir(&data_root()),
@@ -2143,6 +2600,8 @@ pub fn run() {
         .manage(terminal::Terminals::default())
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
+            // Scanned PDF pages are read by the same picture-text reader as screenshots.
+            let _ = bhai_core::docs::OCR.set(picture_reader());
             app.manage(browser_host::BrowserHost::new(app.handle().clone()));
             app.manage(chrome_link::ChromeLink::start(app.handle().clone()));
             build_tray(app)?;
@@ -2188,6 +2647,7 @@ pub fn run() {
             memory_save,
             memory_delete,
             memory_undo,
+            handoff_auto,
             skill_save,
             skill_delete,
             skill_import,
@@ -2198,6 +2658,7 @@ pub fn run() {
             term_buffer,
             term_list,
             term_close,
+            command_is_risky,
             files_list,
             files_read,
             search_chats,
@@ -2230,6 +2691,7 @@ pub fn run() {
             cancel_model_download,
             delete_model,
             transcribe,
+            read_document,
             list_projects,
             add_project,
             remove_project,
@@ -2243,9 +2705,15 @@ pub fn run() {
             set_image_overlay,
             move_chat,
             export_chat,
+            agent_limits,
+            made_save,
+            step_picture,
+            made_open,
+            made_reveal,
             delete_chat,
             send_message,
             regenerate,
+            rewind,
             stop,
             running_chats,
             answer_approval,
@@ -2255,6 +2723,8 @@ pub fn run() {
             find_files,
             capture_screenshot,
             open_url,
+            mac_control_status,
+            mac_control_open_pane,
             browser_layout,
             browser_go,
             browser_nav,
@@ -2300,4 +2770,203 @@ pub fn run() {
             }
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bhai_core::model::{Summary, ToolCall};
+
+    fn said(role: Role, text: &str) -> Message {
+        let mut m = Message::new(role);
+        m.content = text.into();
+        m
+    }
+    fn calls(ids: &[&str]) -> Message {
+        let mut m = Message::new(Role::Assistant);
+        m.tool_calls = ids.iter().map(|i| ToolCall { id: i.to_string(), name: "read_file".into(), arguments: "{}".into() }).collect();
+        m
+    }
+    fn result(id: &str) -> Message {
+        let mut m = said(Role::Tool, "ok");
+        m.tool_call_id = Some(id.into());
+        m
+    }
+    fn chat_of(messages: Vec<Message>) -> Chat {
+        let mut c: Chat = serde_json::from_value(serde_json::json!({"id": new_id(), "title": "t", "mode": "work", "created": 0, "updated": 0})).unwrap();
+        c.messages = messages;
+        c
+    }
+    fn roles(c: &Chat) -> String {
+        c.messages.iter().map(|m| match m.role { Role::User => 'u', Role::Assistant => 'a', Role::Tool => 't' }).collect()
+    }
+    /// The user messages the model would get, in order.
+    fn sent_user_texts(c: &Chat) -> Vec<String> {
+        let b = bhai_core::context::build(c, "sys", 32768, 0, false);
+        b.messages.iter().filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn a_summary_that_covers_the_message_asked_again_is_dropped() {
+        // Compact on a chat whose last message got no answer: the summary covers all three messages.
+        let mut c = chat_of(vec![said(Role::User, "q0"), said(Role::Assistant, "a0"), said(Role::User, "q1")]);
+        c.summary = Some(Summary { upto: 3, text: "old summary".into() });
+        // The rig can fail: with that summary left in place the request never reaches the model.
+        assert!(sent_user_texts(&c).is_empty());
+        // Nothing was removed, so a plain copy (fork) keeps it…
+        let mut fork = c.clone();
+        drop_stale_summary(&mut fork, false);
+        assert!(fork.summary.is_some());
+        // …but Retry / Edit / Regenerate on "q1" must send "q1" itself, not a summary of it.
+        c.messages[2].content = "q1 edited".into();
+        drop_stale_summary(&mut c, true);
+        assert!(c.summary.is_none());
+        assert_eq!(sent_user_texts(&c), ["q0", "q1 edited"]);
+    }
+
+    #[test]
+    fn a_summary_of_earlier_messages_only_is_kept_and_one_past_the_end_goes() {
+        let mut c = chat_of(vec![said(Role::User, "q0"), said(Role::Assistant, "a0"), said(Role::User, "q1")]);
+        c.summary = Some(Summary { upto: 2, text: "s".into() });
+        drop_stale_summary(&mut c, true);
+        assert!(c.summary.is_some());
+        assert_eq!(sent_user_texts(&c), ["q1"]);
+        // Messages it covered are gone.
+        c.messages.truncate(1);
+        drop_stale_summary(&mut c, false);
+        assert!(c.summary.is_none());
+    }
+
+    #[test]
+    fn a_fork_never_ends_in_an_unfinished_tool_call() {
+        // Saved while answering: the second step has two calls and one result so far.
+        let mut c = chat_of(vec![said(Role::User, "q"), calls(&["1"]), result("1"), calls(&["2", "3"]), result("2")]);
+        assert!(cut_unfinished(&mut c.messages));
+        assert_eq!(roles(&c), "uat");
+        // The call was saved, its result not yet.
+        let mut c = chat_of(vec![said(Role::User, "q0"), said(Role::Assistant, "a0"), said(Role::User, "q1"), calls(&["1"])]);
+        assert!(cut_unfinished(&mut c.messages));
+        assert_eq!(roles(&c), "uau");
+        // Finished chats stay whole: a normal turn, two steps open at once (Claude Code / Codex), and an
+        // old turn that lost its result (a crash) followed by a finished one.
+        for whole in [
+            vec![said(Role::User, "q"), calls(&["1"]), result("1"), said(Role::Assistant, "done")],
+            vec![said(Role::User, "q"), calls(&["a"]), calls(&["b"]), result("a"), result("b"), said(Role::Assistant, "done")],
+            vec![said(Role::User, "q0"), calls(&["lost"]), said(Role::User, "q1"), said(Role::Assistant, "a1")],
+            vec![],
+        ] {
+            let mut c = chat_of(whole);
+            let before = roles(&c);
+            assert!(!cut_unfinished(&mut c.messages));
+            assert_eq!(roles(&c), before);
+        }
+    }
+
+    #[test]
+    fn no_new_answer_puts_the_whole_chat_back() {
+        let mut before = chat_of(vec![said(Role::User, "old text"), said(Role::Assistant, "a0"), said(Role::User, "q1"), said(Role::Assistant, "a1")]);
+        before.title = "old text".into();
+        before.summary = Some(Summary { upto: 2, text: "s".into() });
+        before.suggest = Some("next".into());
+        before.updated = 1000;
+        // What an edited rewind ran with: new text, new title, no later messages, no summary.
+        let mut done = before.clone();
+        done.messages.truncate(1);
+        done.messages[0].content = "new text".into();
+        done.title = "new text".into();
+        done.summary = None;
+        done.suggest = None;
+        done.effort = Some("high".into());
+        done.updated = now_ms() + 60_000;
+        let back = put_back(before.clone(), &done);
+        assert_eq!(serde_json::to_value(&back.messages).unwrap(), serde_json::to_value(&before.messages).unwrap());
+        assert_eq!((back.title.as_str(), back.suggest.as_deref()), ("old text", Some("next")));
+        assert_eq!(back.summary.as_ref().map(|s| s.upto), Some(2));
+        // The thinking level picked during the run stays; the copy is newer than any the window holds.
+        assert_eq!(back.effort.as_deref(), Some("high"));
+        assert!(back.updated > done.updated);
+    }
+
+    #[test]
+    fn a_rewind_forgets_what_cards_granted_and_keeps_the_menu_level() {
+        use bhai_core::browser::Sites;
+        let (perms, menu) = (Mutex::new(HashMap::new()), Mutex::new(HashMap::new()));
+        let (panel, chrome) = (Mutex::new(HashMap::<String, Sites>::new()), Mutex::new(HashMap::<String, Sites>::new()));
+        let (last_browser, mac) = (Mutex::new(HashMap::new()), Mutex::new(HashMap::new()));
+        // A file outside the project, in a home folder of its own.
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("bhai-grants-{}", new_id()));
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        let file = home.join("Downloads").join("brief.txt");
+        std::fs::write(&file, "x").unwrap();
+        let outside = bhai_core::outside::Grants::new(bhai_core::outside::Policy::new(&home, &[]).unwrap());
+        let stores = GrantStores { perms: &perms, menu: &menu, sites: [&panel, &chrome], last_browser: &last_browser, outside: Some(&outside), mac: &mac };
+
+        // What approval cards granted in chats "a" and "b".
+        for id in ["a", "b"] {
+            let p: Arc<bhai_core::agent::Perms> = Default::default();
+            p.edits.store(true, Ordering::SeqCst); // "Allow all edits in this chat"
+            perms.lock().unwrap().insert(id.to_string(), p);
+            for store in [&panel, &chrome] {
+                let s: Sites = Default::default();
+                {
+                    let st = &mut *s.lock().unwrap();
+                    for set in [&mut st.allowed, &mut st.approved, &mut st.links, &mut st.web, &mut st.web_links, &mut st.servers, &mut st.written] {
+                        set.insert("https://example.com".into());
+                    }
+                    st.links_from = "https://example.com".into();
+                    st.tok = "tok".into();
+                    st.shot = Some(Default::default());
+                }
+                store.lock().unwrap().insert(id.to_string(), s);
+            }
+            last_browser.lock().unwrap().insert(id.to_string(), Arc::new(Mutex::new(Some(true))));
+            outside.grant(id, &file).unwrap();
+            let m: bhai_core::mac::Shared = Default::default();
+            m.lock().unwrap().session.allow_app("com.apple.Notes");
+            mac.lock().unwrap().insert(id.to_string(), m);
+        }
+        let mac_a = mac.lock().unwrap()["a"].clone();
+        assert!(outside.allows("a", &file) && mac_a.lock().unwrap().session.app_allowed("com.apple.Notes"));
+
+        forget_card_grants(&stores, "a");
+
+        // No menu choice was made in "a": back to asking for edits.
+        let level = |id: &str| {
+            let p = perms.lock().unwrap()[id].clone();
+            (p.edits.load(Ordering::SeqCst), p.commands.load(Ordering::SeqCst), p.bypass.load(Ordering::SeqCst))
+        };
+        assert_eq!(level("a"), (false, false, false));
+        for store in [&panel, &chrome] {
+            let s = store.lock().unwrap()["a"].clone();
+            let st = s.lock().unwrap();
+            assert!(st.allowed.is_empty() && st.approved.is_empty() && st.links.is_empty() && st.web.is_empty() && st.web_links.is_empty() && st.servers.is_empty());
+            assert!(st.links_from.is_empty() && st.tok.is_empty() && st.shot.is_none());
+            // Running a file this chat wrote still asks.
+            assert!(st.written.contains("https://example.com"));
+        }
+        assert_eq!(*last_browser.lock().unwrap()["a"].lock().unwrap(), None);
+        assert!(!outside.allows("a", &file));
+        assert!(!mac.lock().unwrap().contains_key("a") && !mac_a.lock().unwrap().session.app_allowed("com.apple.Notes"));
+
+        // Another chat keeps everything.
+        assert_eq!(level("b"), (true, false, false));
+        assert!(panel.lock().unwrap()["b"].lock().unwrap().allowed.contains("https://example.com"));
+        assert!(chrome.lock().unwrap()["b"].lock().unwrap().servers.contains("https://example.com"));
+        assert_eq!(*last_browser.lock().unwrap()["b"].lock().unwrap(), Some(true));
+        assert!(outside.allows("b", &file));
+        assert!(mac.lock().unwrap()["b"].lock().unwrap().session.app_allowed("com.apple.Notes"));
+
+        // The level picked in the chat's own menu survives a rewind (here Auto, as `set_permission` stores it).
+        menu.lock().unwrap().insert("b".to_string(), (true, true, false));
+        perms.lock().unwrap()["b"].set(true, true, false);
+        forget_card_grants(&stores, "b");
+        assert_eq!(level("b"), (true, true, false));
+        assert!(!outside.allows("b", &file));
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(home.join("Downloads"));
+        let _ = std::fs::remove_dir(&home);
+        let _ = std::fs::remove_dir(&base);
+    }
 }

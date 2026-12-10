@@ -36,6 +36,7 @@ export const api = {
   setVoiceLearned: (fixes: { from: string; to: string; count: number }[]) => invoke<{ from: string; to: string; count: number }[]>("set_voice_learned", { fixes }),
   downloadVoiceModel: () => invoke<void>("download_voice_model"),
   cancelVoiceDownload: () => invoke<void>("cancel_voice_download"),
+  readDocument: (name: string, bytes: Uint8Array) => invoke<string>("read_document", bytes, { headers: { "x-name": encodeURIComponent(name) } }),
   transcribe: (wav: Uint8Array) => invoke<{ text: string; bangla: boolean }>("transcribe", wav),
   listProjects: () => invoke<Project[]>("list_projects"),
   addProject: () => invoke<Project | null>("add_project"),
@@ -43,6 +44,7 @@ export const api = {
   memoryList: (scope: MemScope, projectId: string | null) => invoke<{ memories: MemoryItem[]; skills: SkillItem[] }>("memory_list", { scope, projectId }),
   memorySave: (scope: MemScope, projectId: string | null, name: string, description: string, kind: string, body: string) => invoke<string>("memory_save", { scope, projectId, name, description, kind, body }),
   memoryDelete: (scope: MemScope, projectId: string | null, name: string) => invoke<void>("memory_delete", { scope, projectId, name }),
+  handoffAuto: (projectId: string, set?: boolean) => invoke<boolean>("handoff_auto", { projectId, set: set ?? null }),
   memoryUndo: (scope: MemScope, projectId: string | null, name: string, stamp: string | null) => invoke<void>("memory_undo", { scope, projectId, name, stamp }),
   skillSave: (scope: MemScope, projectId: string | null, name: string, description: string, body: string) => invoke<string>("skill_save", { scope, projectId, name, description, body }),
   skillDelete: (scope: MemScope, projectId: string | null, name: string) => invoke<void>("skill_delete", { scope, projectId, name }),
@@ -56,7 +58,8 @@ export const api = {
   sshKeyPick: () => invoke<string | null>("ssh_key_pick"),
   serverTest: (name: string) => invoke<string>("server_test", { name }),
   promoteChat: (id: string) => invoke<Chat>("promote_chat", { id }),
-  forkChat: (id: string) => invoke<Chat>("fork_chat", { id }),
+  /** A copy of the chat; with `upto` (a message id) only the messages up to and including that one. */
+  forkChat: (id: string, upto?: string) => invoke<Chat>("fork_chat", { id, upto: upto ?? null }),
   renameProject: (id: string, name: string) => invoke<Project>("rename_project", { id, name }),
   filesList: (projectId: string, path: string) => invoke<DirEntry[]>("files_list", { projectId, path }),
   filesRead: (projectId: string, path: string) => invoke<string>("files_read", { projectId, path }),
@@ -76,6 +79,7 @@ export const api = {
   termBuffer: (id: string) => invoke<string>("term_buffer", { id }),
   termList: () => invoke<{ id: string; alive: boolean }[]>("term_list"),
   termClose: (id: string) => invoke<void>("term_close", { id }),
+  commandIsRisky: (command: string) => invoke<boolean>("command_is_risky", { command }),
   listChats: () => invoke<ChatMeta[]>("list_chats"),
   getChat: (id: string) => invoke<Chat>("get_chat", { id }),
   newChat: (projectId: string | null, mode?: Mode, sideOf?: string) => invoke<Chat>("new_chat", { projectId, mode: mode ?? null, sideOf: sideOf ?? null }),
@@ -86,6 +90,12 @@ export const api = {
   renameChat: (id: string, title: string) => invoke<Chat>("rename_chat", { id, title }),
   setChatFlags: (id: string, flags: { pinned?: boolean; archived?: boolean }) => invoke<Chat>("set_chat_flags", { id, pinned: flags.pinned ?? null, archived: flags.archived ?? null }),
   moveChat: (id: string, projectId: string | null) => invoke<Chat>("move_chat", { id, projectId }),
+  agentLimits: (refresh: boolean) => invoke<import("../components/LimitBar").LimitInfo[]>("agent_limits", { refresh }),
+  madeSave: (chat: string, name: string) => invoke<boolean>("made_save", { chat, name }),
+  madeOpen: (chat: string, name: string) => invoke<void>("made_open", { chat, name }),
+  /** A picture a step read or wrote (checked in the app: inside this chat's project or scratch folder), as a data: URL. */
+  stepPicture: (chat: string, path: string) => invoke<string>("step_picture", { chat, path }),
+  madeReveal: (chat: string, name: string) => invoke<void>("made_reveal", { chat, name }),
   exportChat: (id: string) => invoke<boolean>("export_chat", { id }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   sendMessage: (
@@ -104,6 +114,12 @@ export const api = {
     const ch = new Channel<AgentEvent>();
     ch.onmessage = onEvent;
     return invoke<Chat>("regenerate", { chatId, onEvent: ch });
+  },
+  /** Back to one of the user's messages: everything after it is removed, `text` (when given) replaces it, and it is asked again. */
+  rewind: (chatId: string, messageId: string, text: string | null, onEvent: (e: AgentEvent) => void) => {
+    const ch = new Channel<AgentEvent>();
+    ch.onmessage = onEvent;
+    return invoke<Chat>("rewind", { chatId, messageId, text, onEvent: ch });
   },
   stop: (chatId: string) => invoke<void>("stop", { chatId }),
   runningChats: () => invoke<string[]>("running_chats"),
@@ -132,6 +148,8 @@ export const api = {
   findFiles: (projectId: string, query: string) => invoke<string[]>("find_files", { projectId, query }),
   captureScreenshot: () => invoke<string | null>("capture_screenshot"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
+  macControlStatus: () => invoke<{ available: boolean; accessibility: boolean; screen: boolean }>("mac_control_status"),
+  macControlOpenPane: (which: "accessibility" | "screen") => invoke<void>("mac_control_open_pane", { which }),
 };
 
 export function errText(e: unknown): string {

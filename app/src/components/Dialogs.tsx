@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Cpu, Download, FilePlus2, Gauge, Server, X } from "lucide-react";
 import { UpdatesSection } from "./Updates";
 import { ChromeSection } from "./ChromeSection";
+import { MacControlSection } from "./MacControlSection";
 import { listen } from "@tauri-apps/api/event";
 
 export function gb(n: number) {
@@ -171,6 +172,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     theme: s.theme,
     default_mode: s.default_mode,
     auto_compact: s.auto_compact,
+    suggest_next: s.suggest_next,
     engine: s.engine,
     local_model: s.local_model,
     engine_ctx: s.engine_ctx,
@@ -330,7 +332,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
                 {tune?.running
                   ? "Measuring the fastest setup for this model on your computer… (about a minute)"
                   : tune?.tune
-                    ? `Auto-tuned: ${tune.tune.tps.toFixed(0)} tokens/s${tune.tune.mtp ? ` with speed-up (${tune.tune.base_tps.toFixed(0)} without)` : ""} · ${tune.tune.prompt_tps ? `reads ${tune.tune.prompt_tps.toFixed(0)} tokens/s${tune.tune.ubatch ? ` (batch ${tune.tune.ubatch}; ${(tune.tune.base_prompt_tps ?? 0).toFixed(0)} at default)` : ""} · ` : ""}${Math.round(tune.tune.ctx / 1024)}K context`
+                    ? `Auto-tuned: ${tune.tune.tps.toFixed(0)} tokens/s${tune.tune.mtp ? ` with speed-up (${tune.tune.base_tps.toFixed(0)} without)` : ""} · ${tune.tune.prompt_tps ? `reads ${tune.tune.prompt_tps.toFixed(0)} tokens/s${tune.tune.ubatch ? ` (batch ${tune.tune.ubatch}; ${(tune.tune.base_prompt_tps ?? 0).toFixed(0)} at default)` : ""} · ` : ""}${tune.tune.ngram ? `rewrites files at ${(tune.tune.edit_tps ?? 0).toFixed(0)} tokens/s (${(tune.tune.base_edit_tps ?? 0).toFixed(0)} without) · ` : ""}${Math.round(tune.tune.ctx / 1024)}K context`
                     : "Not tuned yet: using safe defaults."}
               </span>
               <button className="btn sm" disabled={!!tune?.running} onClick={() => void tuneNow()}>
@@ -440,6 +442,10 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
           <input type="checkbox" checked={s.auto_compact} onChange={(e) => setS({ ...s, auto_compact: e.target.checked })} />
           Auto-compact: when a chat nears the context limit, summarise older messages automatically
         </label>
+        <label className="check" style={{ marginTop: 10 }}>
+          <input type="checkbox" checked={s.suggest_next} onChange={(e) => setS({ ...s, suggest_next: e.target.checked })} />
+          Suggest my next message: after an answer, show a likely next message in the box (Tab takes it)
+        </label>
 
         <h3>Appearance</h3>
         <div className="seg">
@@ -488,6 +494,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         </label>
         <h3>AI browser</h3>
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
+        <h3>Mac app control</h3>
+        <MacControlSection />
         <h3>Updates</h3>
         <UpdatesSection />
         <p className="muted small">
