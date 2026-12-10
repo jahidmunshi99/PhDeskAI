@@ -164,6 +164,17 @@ pub struct RunCtx {
     pub made: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>,
     /// Mac app control (`mac_*` tools, Work mode only): the bundled helper and this chat's allowed apps.
     pub mac: Option<crate::mac::Mac>,
+    /// Present when the model has a vision file that is not loaded: a tool that brings back a picture
+    /// (screenshot) ends the current pass, the model is reloaded with vision, and the answer goes on.
+    pub vision_later: Option<Arc<VisionLater>>,
+}
+
+/// See `RunCtx::vision_later`.
+pub struct VisionLater {
+    pub needed: AtomicBool,
+    /// Reloads the model with its vision file and returns the settings to go on with.
+    #[allow(clippy::type_complexity)]
+    pub reload: Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<Settings, String>> + Send>> + Send + Sync>,
 }
 
 /// What the system prompt says about the browsers.
@@ -278,8 +289,25 @@ pub(crate) fn push_and_save(host: &dyn Host, chat: &mut Chat, m: Message) {
 pub async fn run(host: Arc<dyn Host>, client: reqwest::Client, settings: Settings, mut chat: Chat, project: Option<Project>, rc: RunCtx) -> Chat {
     let from = chat.messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
     chat.suggest = None;
-    if let Err(e) = run_inner(host.as_ref(), &client, &settings, &mut chat, project.as_ref(), &rc).await {
-        host.emit(Event::Error { text: e.to_string() });
+    let mut settings = settings;
+    loop {
+        if let Err(e) = run_inner(host.as_ref(), &client, &settings, &mut chat, project.as_ref(), &rc).await {
+            host.emit(Event::Error { text: e.to_string() });
+            break;
+        }
+        // A screenshot came back while the model could not see pictures: load vision once and go on.
+        let Some(v) = rc.vision_later.as_ref().filter(|v| v.needed.swap(false, Ordering::SeqCst)) else { break };
+        if rc.cancel.is_cancelled() {
+            break;
+        }
+        host.emit(Event::Notice { text: "Loading the model with picture support…".into() });
+        match (v.reload)().await {
+            Ok(s) => settings = s,
+            Err(e) => {
+                host.emit(Event::Error { text: e });
+                break;
+            }
+        }
     }
     finish_suggestion(host.as_ref(), &mut chat, from, &rc);
     host.emit(Event::Done);
@@ -523,10 +551,20 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
             t.content = outcome.model_text;
             t.tool = Some(outcome.record);
             t.images = outcome.images;
-            if !t.images.is_empty() {
+            let picture = !t.images.is_empty();
+            if picture {
                 drop_old_shots(chat);
             }
             push_and_save(host, chat, t);
+            if picture && !vision {
+                if let Some(v) = &rc.vision_later {
+                    v.needed.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        if rc.vision_later.as_ref().is_some_and(|v| v.needed.load(Ordering::SeqCst)) {
+            // The rest of this answer needs the picture: the app reloads the model with vision and continues.
+            return Ok(());
         }
         if rc.image.as_ref().is_some_and(|s| s.lock().unwrap().is_some()) {
             // The picture is drawn after this answer, once the chat model is out of memory.

@@ -1698,6 +1698,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
             tmp: data_root().join("tmp"),
             state: state.mac.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         }),
+        vision_later: None,
     };
     slot.armed = false;
     let done_channel = channel.clone();
@@ -1738,13 +1739,38 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         // Pictures in this chat, or a browser the AI already used here (its screenshots): load the vision file.
         let wants_vision = chat.messages.iter().any(|m| !m.images.is_empty()) || rc.last_browser.lock().unwrap().is_some();
         match engine_host::resolve(&engine, &tunes, &settings, &models, wants_vision, &rc.cancel).await {
-            Ok((settings, lease)) => {
+            Ok((run_settings, lease)) => {
                 if lease.is_some() {
                     // Right after a load, a long chat gets its saved prompt cache back.
                     engine.resume_chat(&chat.id).await;
                 }
                 let chat_id = chat.id.clone();
-                let done = agent::run(host, client, settings, chat, project, rc).await;
+                // Loaded without its vision file: a screenshot in this answer reloads the model with it and
+                // the answer goes on (the old lease is let go first, or the new load would wait for it).
+                let lease_slot = Arc::new(Mutex::new(lease));
+                let mut rc = rc;
+                if !wants_vision && lease_slot.lock().unwrap().is_some() && engine_host::has_vision_file(&settings, &models) {
+                    let (engine, tunes, models, orig, cancel, slot, cid) = (engine.clone(), tunes.clone(), models.clone(), settings.clone(), rc.cancel.clone(), lease_slot.clone(), chat_id.clone());
+                    rc.vision_later = Some(Arc::new(agent::VisionLater {
+                        needed: Default::default(),
+                        reload: Box::new(move || {
+                            let (engine, tunes, models, orig, cancel, slot, cid) = (engine.clone(), tunes.clone(), models.clone(), orig.clone(), cancel.clone(), slot.clone(), cid.clone());
+                            Box::pin(async move {
+                                let old = slot.lock().unwrap().take();
+                                if old.is_some() {
+                                    engine.note_slot(&cid, true);
+                                }
+                                drop(old);
+                                let (s, l) = engine_host::resolve(&engine, &tunes, &orig, &models, true, &cancel).await?;
+                                engine.resume_chat(&cid).await;
+                                *slot.lock().unwrap() = l;
+                                Ok(s)
+                            })
+                        }),
+                    }));
+                }
+                let done = agent::run(host, client, run_settings, chat, project, rc).await;
+                let lease = lease_slot.lock().unwrap().take();
                 if lease.is_some() {
                     let made_request = done.messages[base_len.min(done.messages.len())..].iter().any(|m| m.role == Role::Assistant && m.stats.is_some());
                     engine.note_slot(&chat_id, made_request);

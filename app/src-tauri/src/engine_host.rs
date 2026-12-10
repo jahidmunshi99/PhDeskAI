@@ -160,6 +160,11 @@ fn efforts(path: &Path) -> (Vec<String>, Option<String>) {
     v
 }
 
+/// Whether the chosen model has a vision file (it may not be loaded yet).
+pub fn has_vision_file(s: &Settings, models: &Path) -> bool {
+    s.engine == "builtin" && chosen_model(s, models).is_ok_and(|m| m.mmproj.is_some())
+}
+
 /// What the UI shows for the built-in model, without loading it.
 pub fn model_info(s: &Settings, models: &Path, tunes: &Tunes) -> Result<ModelInfo, String> {
     let m = chosen_model(s, models)?;
@@ -177,8 +182,15 @@ pub async fn resolve(engine: &Arc<Engine>, tunes: &Tunes, s: &Settings, models: 
     }
     let m = chosen_model(s, models)?;
     let mut sp = spec(s, &m, tunes);
-    if !vision && sp.mmproj.is_some() && !engine.runs(&sp).await {
-        sp.mmproj = None;
+    if !vision && sp.mmproj.is_some() {
+        // Waiting for another chat's model load must stay stoppable.
+        let keep = tokio::select! {
+            k = engine.runs(&sp) => k,
+            _ = cancel.cancelled() => return Err("Stopped while the model was loading.".into()),
+        };
+        if !keep {
+            sp.mmproj = None;
+        }
     }
     let (ep, lease) = tokio::select! {
         r = engine.ensure(&sp) => r.map_err(|e| e.to_string())?,

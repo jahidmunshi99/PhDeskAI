@@ -488,6 +488,7 @@ mod tests {
             suggest: false,
             made: None,
             mac: Some(Mac { helper, tmp: dir.path().join("tmp"), state: Default::default() }),
+            vision_later: None,
         };
         Rig { dir, rc, host: FakeHost { events: Default::default(), approvals, answer } }
     }
