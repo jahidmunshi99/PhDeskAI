@@ -334,7 +334,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
     }
     let model = pick_model(client, s).await?;
     let ctx = ctx_len(s, &model);
-    let vision = model.vision.unwrap_or(true);
+    let vision = s.vision_now.or(model.vision).unwrap_or(true);
     if !vision && chat.messages.last().map(|m| !m.images.is_empty()).unwrap_or(false) {
         read_picture_text(host, chat, rc).await;
     }
@@ -428,7 +428,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 }
             }
         }
-        host.emit(Event::Usage { estimated: built.estimated_tokens, limit: ctx, model: model.id.clone(), vision: model.vision });
+        host.emit(Event::Usage { estimated: built.estimated_tokens, limit: ctx, model: model.id.clone(), vision: s.vision_now.or(model.vision) });
         if built.estimated_tokens > built.budget {
             host.emit(Event::Notice { text: format!("This request (~{} tokens) is bigger than the model's context allows (~{}). Attach less, start a new chat, or raise the context length in Splash.", built.estimated_tokens, built.budget) });
         }

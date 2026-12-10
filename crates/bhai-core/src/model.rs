@@ -326,6 +326,10 @@ pub struct Settings {
     pub api_key: String,
     /// 0 = ask the server (`context_length`), else this many tokens.
     pub context_override: u32,
+    /// Built-in engine only, never saved: whether the running server has the model's vision file loaded
+    /// (llama-server's model list does not say so reliably).
+    #[serde(skip)]
+    pub vision_now: Option<bool>,
     /// 0 = let the app choose (a quarter of the context, max 8192).
     pub max_output_tokens: u32,
     /// None = model's default.
@@ -391,6 +395,7 @@ impl Default for Settings {
             model: String::new(),
             api_key: String::new(),
             context_override: 0,
+            vision_now: None,
             max_output_tokens: 0,
             temperature: None,
             max_steps: 200,

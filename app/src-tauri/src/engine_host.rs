@@ -201,5 +201,6 @@ pub async fn resolve(engine: &Arc<Engine>, tunes: &Tunes, s: &Settings, models: 
     out.api_key = ep.api_key;
     out.model = ep.model;
     out.context_override = ep.ctx;
+    out.vision_now = Some(sp.mmproj.is_some());
     Ok((out, Some(lease)))
 }

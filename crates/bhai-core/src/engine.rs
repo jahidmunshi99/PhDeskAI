@@ -429,7 +429,15 @@ impl Engine {
         let api_key = format!("{}{}", crate::new_id(), crate::new_id());
         let ctx = if spec.ctx_auto {
             let main = std::fs::metadata(&spec.model).map(|m| m.len()).unwrap_or(0);
-            fit_ctx(spec.ctx, main, available_ram_bytes(), spec.kv_q8)
+            // Right after a server stopped (a reload, e.g. with the vision file), macOS takes a few seconds to
+            // count its memory as free again: wait up to 8 s for the full context before settling for less.
+            let mut fit = fit_ctx(spec.ctx, main, available_ram_bytes(), spec.kv_q8);
+            let t = Instant::now();
+            while fit < spec.ctx && t.elapsed() < Duration::from_secs(8) {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                fit = fit_ctx(spec.ctx, main, available_ram_bytes(), spec.kv_q8);
+            }
+            fit
         } else {
             spec.ctx
         };
