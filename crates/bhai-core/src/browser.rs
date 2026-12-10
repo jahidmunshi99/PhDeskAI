@@ -358,6 +358,9 @@ pub struct SiteState {
     /// SSH servers the user allowed in this chat (Server::fingerprint: name + user + host + port + key) ("Allow this server in this chat"): their safe commands run
     /// without asking; dangerous ones still ask.
     pub servers: HashSet<String>,
+    /// Sites (origins) where the user allowed scripts in this chat ("Allow scripts on this site in this chat"):
+    /// browser_eval runs there without a card; each run still shows as a step with its code.
+    pub scripts: HashSet<String>,
 }
 
 impl SiteState {
@@ -2368,14 +2371,20 @@ pub struct Scripted {
 }
 
 /// The user's script as a function body. `awaits`: the browser waits for a returned Promise (Chrome).
-pub fn eval_js(code: &str, awaits: bool) -> String {
+/// `origin` is the site the script was approved for: the page checks it first, in the same go as the script, so
+/// a page that moved to another site between BHAI's check and the run never runs it.
+pub fn eval_js(code: &str, awaits: bool, origin: &str) -> String {
+    let guard = format!(
+        "if(location.origin!=={})return JSON.stringify({{error:'the page is no longer on the approved site ('+location.origin+'); the script did not run'}});",
+        serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".into())
+    );
     let ser = "function __s(r){if(r===undefined)return 'undefined';if(typeof r==='string')return r;\
 if(typeof Element!=='undefined'&&r instanceof Element)return '<'+r.tagName.toLowerCase()+'> element: '+String(r.outerHTML).slice(0,2000);\
 try{var s=JSON.stringify(r,null,1);return s===undefined?String(r):s;}catch(e){return String(r);}}";
     if awaits {
-        format!("(async function(){{{ser}\nvar __f=async function(){{\n{code}\n}};try{{var __r=await __f();return JSON.stringify({{v:__s(__r)}});}}catch(e){{return JSON.stringify({{error:String(e&&e.stack||e)}});}}}})()")
+        format!("(async function(){{{guard}{ser}\nvar __f=async function(){{\n{code}\n}};try{{var __r=await __f();return JSON.stringify({{v:__s(__r)}});}}catch(e){{return JSON.stringify({{error:String(e&&e.stack||e)}});}}}})()")
     } else {
-        format!("(function(){{{ser}\nvar __f=function(){{\n{code}\n}};try{{var __r=__f();\
+        format!("(function(){{{guard}{ser}\nvar __f=function(){{\n{code}\n}};try{{var __r=__f();\
 if(__r&&typeof __r.then==='function')return JSON.stringify({{v:'(a Promise: BHAI\\'s own browser cannot wait for it; return a plain value)'}});\
 return JSON.stringify({{v:__s(__r)}});}}catch(e){{return JSON.stringify({{error:String(e&&e.stack||e)}});}}}})()")
     }
@@ -2423,6 +2432,16 @@ pub fn describe_spot(d: &Described) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eval_js_checks_the_approved_site_first() {
+        for awaits in [false, true] {
+            let js = eval_js("return 1", awaits, "https://a.test");
+            let g = js.find("location.origin!==\"https://a.test\"").expect("origin guard");
+            assert!(g < js.find("return 1").unwrap(), "the guard runs before the script");
+        }
+        // A quote in an origin cannot break out of the string.
+        assert!(eval_js("1", false, "x\"y").contains("!==\"x\\\"y\""));
+    }
     use super::*;
 
     #[test]

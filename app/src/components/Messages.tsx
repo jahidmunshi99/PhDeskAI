@@ -458,6 +458,11 @@ export function ApprovalCard({
               Allow this site in this chat
             </button>
           )}
+          {a.kind === "script" && (
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="Scripts on this site will run without asking again in this chat (in this browser). Each one still shows in the chat with its code. Another site asks again.">
+              Allow scripts on this site
+            </button>
+          )}
           {a.kind === "fetch" && (
             <button className="btn" onClick={() => onAnswer("allow_site")} title="Pages on this site will be read without asking again in this chat.">
               Allow this site in this chat

@@ -1495,16 +1495,13 @@ fn delete_chat(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.store.delete_chat(&id).map_err(e2s)?;
     bhai_core::made::remove_chat(&made_root().join(&id));
     remove_scratch(&id);
-    if let Some(g) = &state.outside {
-        g.forget_chat(&id);
-    }
-    state.mac.lock().unwrap().remove(&id);
+    drop_chat_grants(&state.grant_stores(), &id);
     for s in &sides {
         state.engine.forget_chat(s);
         let _ = state.store.delete_chat(s);
         bhai_core::made::remove_chat(&made_root().join(s));
         remove_scratch(s);
-        state.mac.lock().unwrap().remove(s);
+        drop_chat_grants(&state.grant_stores(), s);
     }
     drop(held);
     Ok(())
@@ -1939,6 +1936,21 @@ fn forget_card_grants(g: &GrantStores, chat_id: &str) {
     if let Some(m) = g.mac.lock().unwrap().remove(chat_id) {
         m.lock().unwrap().forget();
     }
+}
+
+/// A deleted chat's entries leave every per-chat grant store (nothing can reach them again, but they would
+/// stay in memory until BHAI quits).
+fn drop_chat_grants(g: &GrantStores, chat_id: &str) {
+    g.perms.lock().unwrap().remove(chat_id);
+    g.menu.lock().unwrap().remove(chat_id);
+    for sites in g.sites {
+        sites.lock().unwrap().remove(chat_id);
+    }
+    g.last_browser.lock().unwrap().remove(chat_id);
+    if let Some(o) = g.outside {
+        o.forget_chat(chat_id);
+    }
+    g.mac.lock().unwrap().remove(chat_id);
 }
 
 /// "/skill-name …" at the start: the skill's instructions go with the message.
