@@ -269,7 +269,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bhai"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.22.1",
  "bhai-core",
@@ -295,11 +295,11 @@ dependencies = [
 
 [[package]]
 name = "bhai-bridge"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "bhai-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.22.1",
  "calamine",
