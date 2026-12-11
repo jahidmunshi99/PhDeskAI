@@ -256,18 +256,27 @@ pub async fn pick_model(c: &reqwest::Client, s: &Settings) -> Result<ModelInfo> 
         if let Some(m) = models.iter().find(|m| m.id == s.model) {
             return Ok(m.clone());
         }
-        // A server that does not list it may still serve it.
-        return Ok(ModelInfo { id: s.model.clone(), ..Default::default() });
+        // A server that does not list it may still serve it (with the levels such a model has).
+        let efforts = llm::api_efforts(&s.base_url, &s.model);
+        let default_effort = efforts.iter().any(|e| e == "medium").then(|| "medium".to_string());
+        return Ok(ModelInfo { id: s.model.clone(), efforts, default_effort, ..Default::default() });
     }
     // No model named: the first one that can chat (API servers also list speech, embedding and guard models).
     models.into_iter().find(|m| llm::is_chat_model(&m.id)).ok_or_else(|| Error::msg("the server lists no chat models — load one there first, or name one in the model picker"))
 }
 
 fn ctx_len(s: &Settings, m: &ModelInfo) -> u32 {
-    if s.context_override > 0 {
+    let c = if s.context_override > 0 {
         s.context_override
     } else {
-        m.context_length.unwrap_or(8192)
+        // OpenAI and Anthropic don't always say; all their chat models take ≥128K. Any other server: 8K, safe.
+        m.context_length.unwrap_or(if llm::is_openai(&s.base_url) || llm::is_anthropic(&s.base_url) { 128_000 } else { 8192 })
+    };
+    // Paid API chats: the compact size (Settings) is the budget, so a long tool turn is trimmed to it too.
+    if s.api_cap > 0 {
+        c.min(s.api_cap)
+    } else {
+        c
     }
 }
 
@@ -283,8 +292,11 @@ fn request_body(s: &Settings, m: &ModelInfo, chat: &Chat, messages: Vec<Value>, 
     if s.max_output_tokens > 0 {
         body["max_tokens"] = json!(s.max_output_tokens);
     }
-    if let Some(e) = &chat.effort {
-        if m.efforts.is_empty() || m.efforts.iter().any(|x| x == e) {
+    // Paid API models with thinking levels: Medium unless the chat picked one of theirs (his order, 2026-12-11).
+    let api_default = (s.api && m.efforts.iter().any(|x| x == "medium") && !chat.effort.as_ref().is_some_and(|e| m.efforts.contains(e))).then(|| "medium".to_string());
+    if let Some(e) = api_default.as_ref().or(chat.effort.as_ref()) {
+        // An API connection gets a level only when its model has them (a level left from another model never goes).
+        if (m.efforts.is_empty() && !s.api) || m.efforts.iter().any(|x| x == e) {
             body["reasoning_effort"] = json!(e);
         }
     }
@@ -501,6 +513,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         msg.content = res.content.trim_start().to_string();
         msg.reasoning = res.reasoning;
         msg.stats = Some(res.stats);
+        msg.reasoning_items = res.reasoning_items;
         if res.cancelled {
             msg.note = Some("Stopped".into());
             // A half-streamed tool call is never run.

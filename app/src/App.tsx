@@ -663,6 +663,12 @@ export default function App() {
     }
   }
 
+  // Thinking levels of an API chat's model (none = the model has no such option).
+  function apiEfforts(a: ChatApi): string[] {
+    const c = connections.find((x) => x.id === a.conn);
+    return c?.efforts?.[a.model || c.default_model] ?? [];
+  }
+
   async function setApi(a: ChatApi | null) {
     if (!chat) return;
     try {
@@ -1272,9 +1278,9 @@ export default function App() {
                 localModel={settings?.local_model ?? ""}
                 serverModels={models ?? []}
                 onModel={(v) => void switchModel(v)}
-                efforts={chat.api ? [] : activeModel?.efforts ?? []}
-                defaultEffort={chat.api ? null : activeModel?.default_effort ?? null}
-                effort={chat.effort}
+                efforts={chat.api ? apiEfforts(chat.api) : activeModel?.efforts ?? []}
+                defaultEffort={chat.api ? (apiEfforts(chat.api).includes("medium") ? "medium" : null) : activeModel?.default_effort ?? null}
+                effort={chat.api && chat.effort && !apiEfforts(chat.api).includes(chat.effort) ? null : chat.effort}
                 onEffort={(e) => {
                   const id = chat.id;
                   // Counts from the next model call, also while answering.

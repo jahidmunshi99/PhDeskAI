@@ -101,6 +101,10 @@ pub struct Message {
     pub tool: Option<ToolRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Stats>,
+    /// OpenAI /responses: the answer's reasoning items (encrypted, opaque), sent back with its tool results so
+    /// a reasoning model keeps its line of thought across tool steps (`store: false` keeps nothing on their side).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_items: Vec<serde_json::Value>,
     /// Set when the answer was cut short (stopped, error, length).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -124,6 +128,7 @@ impl Message {
             tool_call_id: None,
             tool: None,
             stats: None,
+            reasoning_items: vec![],
             note: None,
             overlay: None,
             created: crate::now_ms(),
@@ -234,6 +239,8 @@ pub struct ConnectionView {
     pub shown: Vec<String>,
     pub models: Vec<String>,
     pub context: u32,
+    /// Thinking levels of the models that have them (the chat's thinking menu).
+    pub efforts: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// What the window sends to add (no id) or change a connection. `api_key` as in `SettingsUpdate`.
@@ -298,6 +305,10 @@ impl Connection {
             shown: self.shown.clone(),
             models: self.models.clone(),
             context: self.context,
+            efforts: self.models.iter().chain(std::iter::once(&self.default_model)).filter_map(|m| {
+                let e = crate::llm::api_efforts(&self.base_url, m);
+                (!e.is_empty()).then(|| (m.clone(), e))
+            }).collect(),
         }
     }
 
@@ -456,6 +467,12 @@ pub struct Settings {
     /// (llama-server's model list does not say so reliably).
     #[serde(skip)]
     pub vision_now: Option<bool>,
+    /// Set by `for_api`: this run talks to an API connection (thinking level sent only when the model lists it).
+    #[serde(skip)]
+    pub api: bool,
+    /// Set by `for_api`: tokens past which the chat is compacted (0 = the model's own limit).
+    #[serde(skip)]
+    pub api_cap: u32,
     /// 0 = let the app choose (a quarter of the context, max 8192).
     pub max_output_tokens: u32,
     /// None = model's default.
@@ -473,6 +490,10 @@ pub struct Settings {
     /// Summarise older messages on its own when the chat nears the context limit.
     #[serde(default = "yes")]
     pub auto_compact: bool,
+    /// API connections (paid per token): a chat is compacted once it passes this many tokens, however large the
+    /// model's window (each message resends the whole chat). 0 = only near the model's own limit.
+    #[serde(default = "api_compact_default")]
+    pub api_compact_at: u32,
     /// Show a suggested next message in the box after each answer.
     #[serde(default = "yes")]
     pub suggest_next: bool,
@@ -536,6 +557,8 @@ impl Default for Settings {
             api_key: String::new(),
             context_override: 0,
             vision_now: None,
+            api: false,
+            api_cap: 0,
             max_output_tokens: 0,
             temperature: None,
             max_steps: 200,
@@ -544,6 +567,7 @@ impl Default for Settings {
             theme: "system".into(),
             default_mode: Mode::Work,
             auto_compact: true,
+            api_compact_at: api_compact_default(),
             suggest_next: true,
             engine: builtin(),
             connections: vec![],
@@ -559,6 +583,10 @@ impl Default for Settings {
             voice_lang: auto(),
         }
     }
+}
+
+fn api_compact_default() -> u32 {
+    100_000
 }
 
 fn yes() -> bool {
@@ -579,6 +607,7 @@ pub struct SettingsView {
     pub theme: String,
     pub default_mode: Mode,
     pub auto_compact: bool,
+    pub api_compact_at: u32,
     pub suggest_next: bool,
     pub engine: String,
     pub local_model: String,
@@ -608,6 +637,10 @@ pub struct SettingsUpdate {
     pub default_mode: Mode,
     #[serde(default = "yes")]
     pub auto_compact: bool,
+    /// API connections (paid per token): a chat is compacted once it passes this many tokens, however large the
+    /// model's window (each message resends the whole chat). 0 = only near the model's own limit.
+    #[serde(default = "api_compact_default")]
+    pub api_compact_at: u32,
     /// Show a suggested next message in the box after each answer.
     #[serde(default = "yes")]
     pub suggest_next: bool,
@@ -687,6 +720,11 @@ impl Settings {
         if c.context > 0 {
             s.context_override = c.context;
         }
+        // Paid per token: a chat is kept below the compact size (the run summarises older messages past it).
+        if s.auto_compact && s.api_compact_at > 0 && (s.context_override == 0 || s.context_override > s.api_compact_at) {
+            s.api_cap = s.api_compact_at;
+        }
+        s.api = true;
         s.vision_now = None;
         s.connections = vec![];
         Ok(s)
@@ -779,6 +817,7 @@ impl Settings {
             theme: self.theme.clone(),
             default_mode: self.default_mode.clone(),
             auto_compact: self.auto_compact,
+            api_compact_at: self.api_compact_at,
             suggest_next: self.suggest_next,
             engine: self.engine.clone(),
             local_model: self.local_model.clone(),
@@ -834,6 +873,7 @@ impl Settings {
         self.theme = u.theme;
         self.default_mode = u.default_mode;
         self.auto_compact = u.auto_compact;
+        self.api_compact_at = u.api_compact_at.min(2_000_000);
         self.suggest_next = u.suggest_next;
         self.engine = u.engine;
         self.local_model = local_model;
@@ -918,7 +958,15 @@ mod tests {
         assert!(s.learn_context(&id2, 7200));
         assert!(!s.learn_context(&id2, 9000));
         assert!(!s.learn_context(&id2, 100));
-        assert_eq!(s.for_api(&ChatApi { conn: id2, model: "m".into() }).unwrap().context_override, 7200);
+        let run = s.for_api(&ChatApi { conn: id2.clone(), model: "m".into() }).unwrap();
+        assert_eq!(run.context_override, 7200);
+        assert!(run.api);
+        assert_eq!(run.api_cap, 0, "a learned limit below the compact size needs no cap");
+        let id3 = s.apply_connection(u(None, "https://api.openai.com/v1", Some("o"))).unwrap();
+        let run = s.for_api(&ChatApi { conn: id3.clone(), model: "gpt-6.2-sol".into() }).unwrap();
+        assert_eq!(run.api_cap, 100_000);
+        s.auto_compact = false;
+        assert_eq!(s.for_api(&ChatApi { conn: id3, model: "m".into() }).unwrap().api_cap, 0);
         assert_eq!(connection_name("https://api.anthropic.com/v1"), "Claude API");
     }
 
@@ -936,6 +984,7 @@ mod tests {
             theme: "system".into(),
             default_mode: Mode::Work,
             auto_compact: true,
+            api_compact_at: api_compact_default(),
             suggest_next: true,
             engine: "builtin".into(),
             local_model: String::new(),

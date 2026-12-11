@@ -84,6 +84,26 @@ export function shortModel(name: string): string {
   return pick.join(" ") || name;
 }
 
+/** An API model id as people say it: "claude-opus-5-5" → "Claude Opus 5.5", "openai/gpt-oss-120b" → "GPT OSS 120B",
+ *  "gpt-6.2-sol" → "GPT 6.2 Sol", "claude-haiku-4-5-20251001" → "Claude Haiku 4.5". */
+export function apiModelName(id: string): string {
+  const UPPER = new Set(["gpt", "oss", "ai", "vl", "tts", "api"]);
+  const parts = (id.split("/").pop() ?? id).split(/[-_ ]+/).filter((t) => t && !/^\d{8}$/.test(t));
+  const out: string[] = [];
+  for (const t of parts) {
+    const prev = out[out.length - 1];
+    // "5" "5" → "5.5": a version written with dashes.
+    if (/^\d$/.test(t) && prev && /^\d+$/.test(prev)) {
+      out[out.length - 1] = `${prev}.${t}`;
+      continue;
+    }
+    if (/^\d+(\.\d+)?[bmk]$/i.test(t)) out.push(t.toUpperCase());
+    else if (UPPER.has(t.toLowerCase())) out.push(t.toUpperCase());
+    else out.push(t.charAt(0).toUpperCase() + t.slice(1));
+  }
+  return out.join(" ") || id;
+}
+
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const EFFORT_DESC: Record<string, string> = {
   off: "Answers straight away",
@@ -127,7 +147,7 @@ export function ComposerBar(p: Props) {
   const capi = ca ? null : p.chatApi;
   const conn = capi ? p.connections.find((c) => c.id === capi.conn) : undefined;
   const apiModel = capi ? capi.model || conn?.default_model || "" : "";
-  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : ca ? agentName : capi ? (apiModel ? shortModel(apiModel) : conn?.name ?? "Connection") : chatModel;
+  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : ca ? agentName : capi ? (apiModel ? apiModelName(apiModel) : conn?.name ?? "Connection") : chatModel;
 
   const modelItems = (): MenuItem[] => {
     // Leaving picture mode or another AI changes the chat itself: only between answers.
@@ -170,7 +190,7 @@ export function ComposerBar(p: Props) {
         const isDefault = !id || id === c.default_model;
         list.push({
           key: `__api_${c.id}_${id}`,
-          label: id ? shortModel(id) : c.name,
+          label: id ? apiModelName(id) : c.name,
           desc: `${c.name}${id ? ` · ${id}` : " · its default model"}${isDefault && id ? " (default)" : ""}`,
           checked: !p.imageMode && !ca && capi?.conn === c.id && apiModel === id,
           disabled: p.running,

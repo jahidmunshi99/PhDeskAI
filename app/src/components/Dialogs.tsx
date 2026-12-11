@@ -171,6 +171,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     theme: s.theme,
     default_mode: s.default_mode,
     auto_compact: s.auto_compact,
+    api_compact_at: s.api_compact_at,
     suggest_next: s.suggest_next,
     engine: s.engine,
     local_model: s.local_model,
@@ -385,6 +386,11 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         <label className="check" style={{ marginTop: 10 }}>
           <input type="checkbox" checked={s.auto_compact} onChange={(e) => setS({ ...s, auto_compact: e.target.checked })} />
           Auto-compact: when a chat nears the context limit, summarise older messages automatically
+        </label>
+        <label className="field" style={{ marginTop: 10 }}>
+          <span>API connections: compact a chat once it passes (tokens; 0 = only near the model's limit)</span>
+          <input className="input" inputMode="numeric" disabled={!s.auto_compact} value={s.api_compact_at || ""} placeholder="0" onChange={(e) => setS({ ...s, api_compact_at: Math.max(0, Math.floor(Number(e.target.value.trim() || 0)) || 0) })} />
+          <small className="muted">Paid APIs charge for the whole chat on every message; a smaller chat costs less. Default 100,000. “Compact now” in the context ring does it by hand.</small>
         </label>
         <label className="check" style={{ marginTop: 10 }}>
           <input type="checkbox" checked={s.suggest_next} onChange={(e) => setS({ ...s, suggest_next: e.target.checked })} />

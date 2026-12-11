@@ -41,7 +41,7 @@ export interface ChatAgent { id: string; model: string; effort: string | null; f
 export interface ChatApi { conn: string; model: string }
 
 /** Settings › API connections (the key itself never reaches the window). */
-export interface ConnectionView { id: string; name: string; base_url: string; has_api_key: boolean; enabled: boolean; default_model: string; show_all: boolean; shown: string[]; models: string[]; context: number }
+export interface ConnectionView { id: string; name: string; base_url: string; has_api_key: boolean; enabled: boolean; default_model: string; show_all: boolean; shown: string[]; models: string[]; context: number; efforts?: Record<string, string[]> }
 export interface ConnectionUpdate { id: string | null; name: string; base_url: string; api_key: string | null; enabled: boolean; default_model: string; show_all: boolean; shown: string[]; context: number }
 
 export interface Chat {
@@ -79,6 +79,7 @@ export interface SettingsView {
   theme: "system" | "light" | "dark";
   default_mode: Mode;
   auto_compact: boolean;
+  api_compact_at: number;
   suggest_next: boolean;
   engine: "builtin" | "external";
   local_model: string;

@@ -79,8 +79,281 @@ fn connect_error(e: reqwest::Error, s: &Settings) -> Error {
 
 /// Anthropic's own address: its OpenAI-compatible part answers chats with a Bearer key, but its model list is the
 /// native API, which wants `x-api-key` + `anthropic-version` (and pages 20 at a time unless asked for more).
-fn is_anthropic(base_url: &str) -> bool {
+pub fn is_anthropic(base_url: &str) -> bool {
     reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.anthropic.com"))).unwrap_or(false)
+}
+
+/// OpenAI's own address: its reasoning models cannot use tools on /chat/completions, so BHAI talks to it through
+/// /responses instead (`to_responses` + `read_responses`).
+pub fn is_openai(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.openai.com"))).unwrap_or(false)
+}
+
+fn host_of(base_url: &str) -> String {
+    reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default()
+}
+
+/// Thinking levels of an API provider's model, for the thinking menu (none = the model has no such option).
+/// A level the server refuses is swapped for the nearest one it names (`effort_fallback`), so a wrong guess here
+/// costs one retry, never an error.
+pub fn api_efforts(base_url: &str, id: &str) -> Vec<String> {
+    let id = id.to_ascii_lowercase();
+    let v = |l: &[&str]| l.iter().map(|x| x.to_string()).collect();
+    match host_of(base_url).as_str() {
+        "api.openai.com" => {
+            let reasoning = id.starts_with("gpt-5") || id.starts_with("gpt-6") || ["o1", "o3", "o4"].iter().any(|p| id.starts_with(p));
+            if !reasoning || id.contains("chat-latest") {
+                vec![]
+            } else if id.starts_with("gpt-6") {
+                v(&["low", "medium", "high", "xhigh"])
+            } else {
+                v(&["low", "medium", "high"])
+            }
+        }
+        "api.anthropic.com" if id.starts_with("claude-") && !id.contains("claude-3") => v(&["low", "medium", "high"]),
+        "api.groq.com" if id.contains("gpt-oss") => v(&["low", "medium", "high"]),
+        _ => vec![],
+    }
+}
+
+const EFFORT_ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A server refused the request's thinking level: the same request with the nearest level it accepts ("Supported
+/// values are: 'low', 'medium' …"), or without a level when the model takes none.
+fn effort_fallback(body: &Value, err: &str) -> Option<Value> {
+    let asked = body.get("reasoning_effort")?.as_str()?.to_string();
+    let low = err.to_ascii_lowercase();
+    if !low.contains("reasoning") {
+        return None;
+    }
+    let mut out = body.clone();
+    if let Some(at) = low.find("supported values are") {
+        let names: Vec<String> = err[at..].split('\'').skip(1).step_by(2).map(str::to_string).filter(|x| EFFORT_ORDER.contains(&x.as_str())).collect();
+        let rank = |x: &str| EFFORT_ORDER.iter().position(|o| *o == x).unwrap_or(0);
+        let pick = names.iter().filter(|n| rank(n) <= rank(&asked)).max_by_key(|n| rank(n)).or_else(|| names.iter().min_by_key(|n| rank(n)))?;
+        if *pick == asked {
+            return None;
+        }
+        out["reasoning_effort"] = json!(pick);
+    } else if low.contains("not supported") || low.contains("unsupported") || low.contains("unrecognized") || low.contains("unknown") {
+        out.as_object_mut()?.remove("reasoning_effort");
+    } else {
+        return None;
+    }
+    Some(out)
+}
+
+/// A /chat/completions body as an OpenAI /responses body (stateless: `store: false`).
+fn to_responses(b: &Value) -> Value {
+    fn part(p: &Value) -> Value {
+        match p.get("type").and_then(Value::as_str) {
+            Some("image_url") => json!({"type": "input_image", "image_url": p.pointer("/image_url/url").cloned().unwrap_or(Value::Null)}),
+            _ => json!({"type": "input_text", "text": p.get("text").and_then(Value::as_str).unwrap_or_default()}),
+        }
+    }
+    fn text_of(c: &Value) -> String {
+        match c {
+            Value::String(t) => t.clone(),
+            Value::Array(a) => a.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        }
+    }
+    let mut input = vec![];
+    for m in b.get("messages").and_then(Value::as_array).into_iter().flatten() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let content = m.get("content").cloned().unwrap_or(Value::Null);
+        match role {
+            "tool" => {
+                let output = match &content {
+                    Value::Array(a) => json!(a.iter().map(part).collect::<Vec<_>>()),
+                    v => json!(text_of(v)),
+                };
+                input.push(json!({"type": "function_call_output", "call_id": m.get("tool_call_id").cloned().unwrap_or(json!("")), "output": output}));
+            }
+            "assistant" => {
+                // Its reasoning first, as the model produced it.
+                for r in m.get("reasoning_items").and_then(Value::as_array).into_iter().flatten() {
+                    input.push(r.clone());
+                }
+                let t = text_of(&content);
+                if !t.is_empty() {
+                    input.push(json!({"role": "assistant", "content": t}));
+                }
+                for tc in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": tc.get("id").cloned().unwrap_or(json!("")),
+                        "name": tc.pointer("/function/name").cloned().unwrap_or(json!("")),
+                        "arguments": tc.pointer("/function/arguments").cloned().unwrap_or(json!("{}")),
+                    }));
+                }
+            }
+            r => {
+                let c = match &content {
+                    Value::Array(a) => json!(a.iter().map(part).collect::<Vec<_>>()),
+                    v => json!(text_of(v)),
+                };
+                input.push(json!({"role": r, "content": c}));
+            }
+        }
+    }
+    let mut out = json!({"model": b.get("model").cloned().unwrap_or(Value::Null), "input": input, "stream": true, "store": false, "include": ["reasoning.encrypted_content"]});
+    if let Some(tools) = b.get("tools").and_then(Value::as_array) {
+        out["tools"] = json!(tools
+            .iter()
+            .map(|t| {
+                let f = t.get("function").cloned().unwrap_or(Value::Null);
+                json!({"type": "function", "name": f.get("name"), "description": f.get("description"), "parameters": f.get("parameters")})
+            })
+            .collect::<Vec<_>>());
+        if let Some(tc) = b.get("tool_choice") {
+            out["tool_choice"] = tc.clone();
+        }
+    }
+    if let Some(n) = b.get("max_tokens") {
+        out["max_output_tokens"] = n.clone();
+    }
+    if let Some(t) = b.get("temperature") {
+        out["temperature"] = t.clone();
+    }
+    if let Some(e) = b.get("reasoning_effort") {
+        out["reasoning"] = json!({"effort": e});
+    }
+    out
+}
+
+/// Reads an OpenAI /responses event stream into the same result /chat/completions gives.
+async fn read_responses(resp: reqwest::Response, started: Instant, cancel: &CancellationToken, on_delta: &mut impl FnMut(Delta)) -> Result<StreamResult> {
+    let mut res = StreamResult::default();
+    let mut calls: Vec<(String, ToolCall)> = vec![]; // (item id, call)
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = vec![];
+    let mut first_token: Option<Instant> = None;
+    let mut length = false;
+    let mut done = false;
+    'read: loop {
+        let chunk = tokio::select! {
+            c = stream.next() => c,
+            _ = cancel.cancelled() => { res.cancelled = true; break 'read; }
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|e| Error::msg(format!("stream broke: {e}")))?;
+        buf.extend_from_slice(&chunk);
+        if buf.len() > MAX_LINE {
+            return Err(Error::msg("the model server sent an oversized line; stopped"));
+        }
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:") else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { continue };
+            let str_of = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            let mut out = vec![];
+            match v.get("type").and_then(Value::as_str).unwrap_or_default() {
+                "response.output_text.delta" | "response.refusal.delta" => out.push(Delta::Content(str_of("delta"))),
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => out.push(Delta::Reasoning(str_of("delta"))),
+                "response.output_item.added" | "response.output_item.done" => {
+                    let item = v.get("item").cloned().unwrap_or(Value::Null);
+                    if item.get("type").and_then(Value::as_str) == Some("reasoning") && v.get("type").and_then(Value::as_str) == Some("response.output_item.done") {
+                        if res.reasoning_items.len() < MAX_CALLS && item.to_string().len() < MAX_ARGS {
+                            res.reasoning_items.push(item.clone());
+                        }
+                    }
+                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                        let iid = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                        let pos = match calls.iter().position(|(i, _)| *i == iid) {
+                            Some(p) => p,
+                            None => {
+                                if calls.len() >= MAX_CALLS {
+                                    return Err(Error::msg("the model asked for too many tool calls at once; stopped"));
+                                }
+                                let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                                let id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_string();
+                                out.push(Delta::ToolName(name.clone()));
+                                calls.push((iid, ToolCall { id, name, arguments: String::new() }));
+                                calls.len() - 1
+                            }
+                        };
+                        // The finished item carries the whole arguments.
+                        if let Some(a) = item.get("arguments").and_then(Value::as_str).filter(|a| !a.is_empty()) {
+                            if a.len() > MAX_ARGS {
+                                return Err(Error::msg("a tool call's arguments are too large (over 2 MB); stopped"));
+                            }
+                            calls[pos].1.arguments = a.to_string();
+                        }
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let iid = str_of("item_id");
+                    if let Some((_, c)) = calls.iter_mut().find(|(i, _)| *i == iid) {
+                        let d = str_of("delta");
+                        if c.arguments.len() + d.len() > MAX_ARGS {
+                            return Err(Error::msg("a tool call's arguments are too large (over 2 MB); stopped"));
+                        }
+                        c.arguments.push_str(&d);
+                    }
+                }
+                t @ ("response.completed" | "response.incomplete") => {
+                    if let Some(u) = v.pointer("/response/usage") {
+                        res.stats.prompt_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        res.stats.cached_tokens = u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        res.stats.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    }
+                    if t == "response.incomplete" {
+                        // Cut short (length, content filter …): its tool calls may be unfinished and never run.
+                        length = true;
+                        if v.pointer("/response/incomplete_details/reason").and_then(Value::as_str) != Some("max_output_tokens") {
+                            res.tool_calls.clear();
+                            calls.clear();
+                        }
+                    }
+                    done = true;
+                    break 'read;
+                }
+                "response.failed" | "error" => {
+                    let m = v.pointer("/response/error/message").or_else(|| v.get("message")).or_else(|| v.pointer("/error/message")).and_then(Value::as_str).unwrap_or("the request failed").to_string();
+                    return Err(Error::msg(format!("model server error: {m}")));
+                }
+                _ => {}
+            }
+            for dl in out {
+                if first_token.is_none() {
+                    first_token = Some(Instant::now());
+                }
+                match &dl {
+                    Delta::Reasoning(r) | Delta::Content(r) => {
+                        if res.reasoning.len() + res.content.len() + r.len() > MAX_TEXT {
+                            return Err(Error::msg("the answer grew past 8 MB; stopped"));
+                        }
+                        if matches!(dl, Delta::Reasoning(_)) {
+                            res.reasoning.push_str(r)
+                        } else {
+                            res.content.push_str(r)
+                        }
+                    }
+                    _ => {}
+                }
+                on_delta(dl);
+            }
+        }
+    }
+    // The stream ended without saying the answer was complete: nothing it began is run.
+    if !done && !res.cancelled {
+        return Err(Error::msg("the model server's answer stopped before it was complete"));
+    }
+    res.tool_calls = calls.into_iter().map(|(_, c)| c).filter(|c| !c.name.is_empty()).collect();
+    for c in res.tool_calls.iter_mut().filter(|c| c.id.is_empty()) {
+        c.id = format!("call_{}", &crate::new_id()[..12]);
+    }
+    res.finish_reason = Some(if length { "length" } else if res.tool_calls.is_empty() { "stop" } else { "tool_calls" }.into());
+    res.stats.ms = started.elapsed().as_millis() as u64;
+    if let Some(ft) = first_token.filter(|_| res.stats.output_tokens > 0) {
+        let secs = ft.elapsed().as_secs_f64();
+        if secs > 0.0 {
+            res.stats.tokens_per_second = res.stats.output_tokens as f64 / secs;
+        }
+    }
+    Ok(res)
 }
 
 pub async fn list_models(c: &reqwest::Client, s: &Settings) -> Result<Vec<ModelInfo>> {
@@ -110,12 +383,14 @@ pub async fn list_models(c: &reqwest::Client, s: &Settings) -> Result<Vec<ModelI
         let vision = m.get("vision").and_then(Value::as_bool).or_else(|| {
             m.get("input_modalities").and_then(Value::as_array).map(|a| a.iter().any(|x| x.as_str() == Some("image")))
         });
-        let efforts = m
+        let efforts: Vec<String> = m
             .pointer("/reasoning/efforts")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        let default_effort = m.pointer("/reasoning/default").and_then(Value::as_str).map(str::to_string);
+        let listed = !efforts.is_empty();
+        let efforts = if listed { efforts } else { api_efforts(&s.base_url, id) };
+        let default_effort = m.pointer("/reasoning/default").and_then(Value::as_str).map(str::to_string).or_else(|| (!listed && efforts.iter().any(|e| e == "medium")).then(|| "medium".into()));
         out.push(ModelInfo { id: id.to_string(), context_length: ctx, vision, efforts, default_effort });
     }
     Ok(out)
@@ -235,6 +510,8 @@ pub struct StreamResult {
     pub finish_reason: Option<String>,
     pub stats: Stats,
     pub cancelled: bool,
+    /// OpenAI /responses reasoning items (with encrypted content) to send back next step.
+    pub reasoning_items: Vec<Value>,
 }
 
 /// Splits `<think>…</think>` out of the content stream for servers that don't do it themselves.
@@ -315,9 +592,23 @@ pub async fn stream_chat(
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
     let mut tries = 0;
+    let openai = is_openai(&s.base_url);
+    // OpenAI's reasoning items mean nothing to another server (a chat may have moved to one): not sent there.
+    if !openai {
+        for m in body.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(o) = m.as_object_mut() {
+                o.remove("reasoning_items");
+            }
+        }
+    }
+    let mut effort_fixed = false;
     let (resp, started) = loop {
         let started = Instant::now();
-        let req = auth(c.post(format!("{}/chat/completions", s.base_url)), s).json(&body).send();
+        let req = if openai {
+            auth(c.post(format!("{}/responses", s.base_url)), s).json(&to_responses(&body)).send()
+        } else {
+            auth(c.post(format!("{}/chat/completions", s.base_url)), s).json(&body).send()
+        };
         let resp = tokio::select! {
             r = req => r.map_err(|e| connect_error(e, s))?,
             _ = cancel.cancelled() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
@@ -328,6 +619,14 @@ pub async fn stream_chat(
         }
         let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_string);
         let t = read_capped(resp, 64 * 1024).await.unwrap_or_default();
+        // A thinking level this model does not take: once more with the nearest one it names (or none).
+        if status == reqwest::StatusCode::BAD_REQUEST && !effort_fixed {
+            if let Some(b) = effort_fallback(&body, &t) {
+                effort_fixed = true;
+                body = b;
+                continue;
+            }
+        }
         // A paid API's per-minute limit: wait what the server asks (plus a little) and ask again.
         let wait = (status == reqwest::StatusCode::TOO_MANY_REQUESTS && tries < RATE_RETRIES)
             .then(|| rate_wait(retry_after.as_deref(), &t).unwrap_or(5.0 * 2f64.powi(tries as i32)))
@@ -341,6 +640,9 @@ pub async fn stream_chat(
             _ = cancel.cancelled() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
         }
     };
+    if openai {
+        return read_responses(resp, started, cancel, &mut on_delta).await;
+    }
     let mut res = StreamResult::default();
     let mut calls: Vec<ToolCall> = vec![];
     let mut splitter = ThinkSplitter::default();
@@ -592,6 +894,45 @@ mod tests {
         // A 429 with room left (wait, don't shrink) and unrelated errors: none.
         assert_eq!(too_large_limit("server answered 429 Too Many Requests: Limit 8000, Used 3795, Requested 5403"), None);
         assert_eq!(too_large_limit("server answered 400 Bad Request: whisper"), None);
+    }
+
+    #[test]
+    fn a_refused_thinking_level_falls_back() {
+        let b = json!({"model": "m", "reasoning_effort": "max"});
+        let e = "Unsupported value: 'reasoning_effort' does not support 'max' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.";
+        assert_eq!(effort_fallback(&b, e).unwrap()["reasoning_effort"], "xhigh");
+        let b = json!({"model": "m", "reasoning_effort": "none"});
+        assert_eq!(effort_fallback(&b, e).unwrap()["reasoning_effort"], "low");
+        let gone = effort_fallback(&json!({"reasoning_effort": "high"}), "reasoning_effort is not supported with this model").unwrap();
+        assert!(gone.get("reasoning_effort").is_none());
+        assert!(effort_fallback(&json!({"reasoning_effort": "high"}), "context too long").is_none());
+        assert!(effort_fallback(&json!({"model": "m"}), e).is_none());
+        assert_eq!(api_efforts("https://api.openai.com/v1", "gpt-6.2-sol").len(), 4);
+        assert!(api_efforts("https://api.openai.com/v1", "gpt-4o").is_empty());
+        assert!(api_efforts("http://127.0.0.1:1234/v1", "gpt-5").is_empty());
+    }
+
+    #[test]
+    fn chat_body_becomes_a_responses_body() {
+        let b = json!({"model": "gpt-6.2-sol", "max_tokens": 100, "reasoning_effort": "low", "tool_choice": "auto",
+            "tools": [{"type": "function", "function": {"name": "read_file", "description": "d", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "x"}
+            ]});
+        let r = to_responses(&b);
+        assert_eq!(r["reasoning"]["effort"], "low");
+        assert_eq!(r["max_output_tokens"], 100);
+        assert_eq!(r["store"], false);
+        assert_eq!(r["tools"][0]["name"], "read_file");
+        let inp = r["input"].as_array().unwrap();
+        assert_eq!(inp[1]["content"][1]["type"], "input_image");
+        assert_eq!(inp[2]["type"], "function_call");
+        assert_eq!(inp[3]["type"], "function_call_output");
+        assert_eq!(inp[3]["call_id"], "c1");
+        assert_eq!(inp.len(), 4, "an empty assistant text is not sent");
     }
 
     #[test]

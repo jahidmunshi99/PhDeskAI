@@ -184,6 +184,10 @@ fn to_value(m: &Message, vision: bool, shrink: bool, keep_img: bool) -> Item {
                     .collect();
                 v["tool_calls"] = Value::Array(calls);
             }
+            // Only the OpenAI /responses path reads (and strips) these.
+            if !m.reasoning_items.is_empty() {
+                v["reasoning_items"] = json!(m.reasoning_items);
+            }
             Item { value: v, tokens, role: Role::Assistant }
         }
         Role::Tool => {
