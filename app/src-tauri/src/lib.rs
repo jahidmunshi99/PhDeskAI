@@ -272,6 +272,22 @@ fn engine_status(state: State<'_, AppState>) -> EngineStatus {
 
 #[tauri::command]
 async fn unload_model(state: State<'_, AppState>) -> CmdResult<bool> {
+    unload_now(&state).await
+}
+
+/// "Unload now" / tray "Unload Model": a running speed measurement is stopped first, or its next round would
+/// load the model again right after the unload.
+async fn unload_now(state: &AppState) -> CmdResult<bool> {
+    let tuning = state.tuning.lock().unwrap().clone();
+    if let Some(t) = tuning {
+        t.cancel();
+        for _ in 0..80 {
+            if state.tuning.lock().unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
     state.engine.unload(false).await.map_err(e2s)
 }
 
@@ -2662,9 +2678,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             "quit" => app.exit(0),
             "update" => updater::from_tray(app),
             "unload" => {
-                let engine = app.state::<AppState>().engine.clone();
+                let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = engine.unload(false).await;
+                    let _ = unload_now(&app.state::<AppState>()).await;
                 });
             }
             _ => {}
