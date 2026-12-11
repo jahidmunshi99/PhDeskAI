@@ -745,6 +745,18 @@ export default function App() {
     }
   }
 
+  /** "Never ask" on the handoff bar: the bar stops; /handoff still works (Settings turns asking back on). */
+  async function neverAskHandoff() {
+    if (!settings) return;
+    try {
+      const { has_api_key: _k, has_brave_key: _b, ...rest } = settings;
+      setSettings(await api.saveSettings({ ...rest, api_key: null, brave_key: null, handoff_ask: false }));
+      showError("Handoff note: BHAI won't ask any more. Type /handoff or “update handoff” when you want it (Settings › Answers turns asking back on).");
+    } catch (e) {
+      showError(errText(e));
+    }
+  }
+
   async function switchModel(value: string) {
     if (!settings) return;
     try {
@@ -1172,12 +1184,13 @@ export default function App() {
                 })}
                 </StepContext.Provider>
                 {chat.summary && chat.summary.upto >= chat.messages.length && <div className="divider">Conversation summarised — new messages build on the summary</div>}
-                {askHandoff && !(askHandoff === "files" && projId && handoffAuto[projId]) && (
+                {askHandoff && !(askHandoff === "files" && projId && handoffAuto[projId]) && settings?.handoff_ask !== false && (
                   <div className="handoff-ask" role="group" aria-label="Handoff note">
                     <span className="grow">Things changed in this chat. Update the project's handoff note, so the next AI knows where it stands?</span>
                     <button className="btn" onClick={() => void send({ text: "/handoff", images: [], files: [], mentions: [] })}>Update</button>
                     <button className="btn ghost" title="Update it automatically for this project from now on (/handoff manual turns it off)" onClick={() => void send({ text: "/handoff auto", images: [], files: [], mentions: [] }).then(() => send({ text: "/handoff", images: [], files: [], mentions: [] }))}>Always</button>
                     <button className="btn ghost" onClick={() => setHandoffSkip({ ...handoffSkip, [chat.id]: chat.messages.length })}>Not now</button>
+                    <button className="btn ghost" title="Never ask again (Settings › Answers). Type /handoff or “update handoff” when you want it." onClick={() => void neverAskHandoff()}>Never ask</button>
                   </div>
                 )}
                 {questions && lastMsg && (

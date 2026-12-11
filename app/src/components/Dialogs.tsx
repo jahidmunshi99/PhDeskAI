@@ -174,6 +174,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     auto_compact: s.auto_compact,
     api_compact_at: s.api_compact_at,
     suggest_next: s.suggest_next,
+    handoff_ask: s.handoff_ask,
     engine: s.engine,
     local_model: s.local_model,
     engine_ctx: s.engine_ctx,
@@ -396,6 +397,10 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         <label className="check" style={{ marginTop: 10 }}>
           <input type="checkbox" checked={s.suggest_next} onChange={(e) => setS({ ...s, suggest_next: e.target.checked })} />
           Suggest my next message: after an answer, show a likely next message in the box (Tab takes it)
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={s.handoff_ask} onChange={(e) => setS({ ...s, handoff_ask: e.target.checked })} />
+          Ask to update the project's handoff note after changes (off: never asks; type /handoff or "update handoff" when you want it)
         </label>
 
         <h3>Appearance</h3>

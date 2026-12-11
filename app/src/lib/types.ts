@@ -81,6 +81,7 @@ export interface SettingsView {
   auto_compact: boolean;
   api_compact_at: number;
   suggest_next: boolean;
+  handoff_ask: boolean;
   engine: "builtin" | "external";
   local_model: string;
   engine_ctx: number;

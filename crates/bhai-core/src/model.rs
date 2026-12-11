@@ -501,6 +501,10 @@ pub struct Settings {
     /// Show a suggested next message in the box after each answer.
     #[serde(default = "yes")]
     pub suggest_next: bool,
+    /// After work that changed things, ask whether to update the project's handoff note (false = never ask:
+    /// the user types /handoff when they want it; a project set to "Always" still updates by itself).
+    #[serde(default = "yes")]
+    pub handoff_ask: bool,
     /// "builtin" = BHAI runs the model itself; "external" = use `base_url` (LM Studio, Ollama, …).
     /// Since 0.2.8 an external server is a saved connection chosen per chat, and this stays "builtin".
     #[serde(default = "builtin")]
@@ -573,6 +577,7 @@ impl Default for Settings {
             auto_compact: true,
             api_compact_at: api_compact_default(),
             suggest_next: true,
+            handoff_ask: true,
             engine: builtin(),
             connections: vec![],
             new_chat_api: None,
@@ -613,6 +618,7 @@ pub struct SettingsView {
     pub auto_compact: bool,
     pub api_compact_at: u32,
     pub suggest_next: bool,
+    pub handoff_ask: bool,
     pub engine: String,
     pub local_model: String,
     pub engine_ctx: u32,
@@ -648,6 +654,10 @@ pub struct SettingsUpdate {
     /// Show a suggested next message in the box after each answer.
     #[serde(default = "yes")]
     pub suggest_next: bool,
+    /// After work that changed things, ask whether to update the project's handoff note (false = never ask:
+    /// the user types /handoff when they want it; a project set to "Always" still updates by itself).
+    #[serde(default = "yes")]
+    pub handoff_ask: bool,
     #[serde(default = "builtin")]
     pub engine: String,
     #[serde(default)]
@@ -823,6 +833,7 @@ impl Settings {
             auto_compact: self.auto_compact,
             api_compact_at: self.api_compact_at,
             suggest_next: self.suggest_next,
+            handoff_ask: self.handoff_ask,
             engine: self.engine.clone(),
             local_model: self.local_model.clone(),
             engine_ctx: self.engine_ctx,
@@ -879,6 +890,7 @@ impl Settings {
         self.auto_compact = u.auto_compact;
         self.api_compact_at = u.api_compact_at.min(2_000_000);
         self.suggest_next = u.suggest_next;
+        self.handoff_ask = u.handoff_ask;
         self.engine = u.engine;
         self.local_model = local_model;
         self.engine_ctx = if u.engine_ctx == 0 { 0 } else { u.engine_ctx.clamp(2048, 1_048_576) };
@@ -992,6 +1004,7 @@ mod tests {
             auto_compact: true,
             api_compact_at: api_compact_default(),
             suggest_next: true,
+            handoff_ask: true,
             engine: "builtin".into(),
             local_model: String::new(),
             engine_ctx: 0,
