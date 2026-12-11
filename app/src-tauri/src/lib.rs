@@ -1035,6 +1035,13 @@ fn memory_undo(state: State<'_, AppState>, scope: String, project_id: Option<Str
 }
 
 #[tauri::command]
+fn skill_undo(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, stamp: Option<String>) -> CmdResult<()> {
+    let p = scope_project(&state, &scope, project_id)?;
+    let stamp = stamp.ok_or("this note can no longer undo; edit the skill in Memory & skills")?;
+    state.memory.undo_skill(&scope_of(&scope), p.as_deref(), &name, &stamp).map_err(e2s)
+}
+
+#[tauri::command]
 fn skill_save(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, description: String, body: String) -> CmdResult<String> {
     let p = scope_project(&state, &scope, project_id)?;
     state.memory.save_skill(&scope_of(&scope), p.as_deref(), &name, &description, &body).map_err(e2s)
@@ -1351,6 +1358,75 @@ fn agent_install(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, i
     let tid = terms.open(&app, &home, 80, 24)?;
     terms.write(&tid, &format!("{line}\r"))?;
     Ok(tid)
+}
+
+// ------------------------------------------------------------ Backup & restore
+
+/// "Back up…": asks where to save, then writes one password-locked file (everything but downloaded models).
+#[tauri::command]
+async fn backup_create(app: tauri::AppHandle, password: String) -> CmdResult<Option<(String, bhai_core::backup::Summary)>> {
+    use tauri_plugin_dialog::DialogExt;
+    let day = {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let (y, m, d) = civil(t / 86_400);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    let mut dlg = app.dialog().file().set_title("Save BHAI backup").set_file_name(format!("BHAI-backup-{day}.{}", bhai_core::backup::EXTENSION)).add_filter("BHAI backup", &[bhai_core::backup::EXTENSION]);
+    if let Some(d) = dirs::document_dir() {
+        dlg = dlg.set_directory(d);
+    }
+    let Some(fp) = dlg.blocking_save_file() else { return Ok(None) };
+    let mut dest = fp.into_path().map_err(e2s)?;
+    if dest.extension().is_none_or(|e| e != bhai_core::backup::EXTENSION) {
+        dest.set_extension(bhai_core::backup::EXTENSION);
+    }
+    let d2 = dest.clone();
+    let sum = tokio::task::spawn_blocking(move || bhai_core::backup::create(&data_root(), &d2, &password, env!("CARGO_PKG_VERSION"))).await.map_err(e2s)?.map_err(e2s)?;
+    Ok(Some((dest.to_string_lossy().to_string(), sum)))
+}
+
+/// Days since 1970-01-01 → (year, month, day), UTC (only for the suggested file name).
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// "Restore…": pick a backup, check the password and every file, unpack it beside the current data.
+/// Nothing in use changes until BHAI starts again (`app_restart`). None = cancelled.
+#[tauri::command]
+async fn backup_stage(app: tauri::AppHandle, password: String) -> CmdResult<Option<bhai_core::backup::Summary>> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dlg = app.dialog().file().set_title("Restore BHAI backup").add_filter("BHAI backup", &[bhai_core::backup::EXTENSION]);
+    if let Some(d) = dirs::document_dir() {
+        dlg = dlg.set_directory(d);
+    }
+    let Some(fp) = dlg.blocking_pick_file() else { return Ok(None) };
+    let src = fp.into_path().map_err(e2s)?;
+    tokio::task::spawn_blocking(move || bhai_core::backup::stage(&data_root(), &src, &password)).await.map_err(e2s)?.map_err(e2s).map(Some)
+}
+
+/// Quits BHAI (the normal way: the model is unloaded) and starts it again once this process is gone.
+#[tauri::command]
+fn app_restart(app: tauri::AppHandle) -> CmdResult<()> {
+    let exe = std::env::current_exe().map_err(e2s)?;
+    let pid = std::process::id().to_string();
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec \"$2\"", "sh", &pid])
+        .arg(&exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(e2s)?;
+    app.exit(0);
+    Ok(())
 }
 
 /// "Test connection": logs in and runs a harmless echo (the user's own click: no approval card).
@@ -2779,6 +2855,36 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    // macOS: one BHAI per data folder, by a lock file inside the private (0700) data folder. The
+    // single-instance plugin's socket lives in /tmp, where another account could hold the name and keep
+    // BHAI from starting. A second launch asks the first one to show its window and quits.
+    // Taken first: a restore (below) must never run in two BHAIs at once.
+    #[cfg(target_os = "macos")]
+    let _instance_lock = {
+        let dir = data_root();
+        let _ = bhai_core::store::make_private_dir(&dir);
+        let lock = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join("bhai.lock"))
+        };
+        match lock {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let _ = std::process::Command::new("/usr/bin/open").args(["-b", "com.biswashost.bhai"]).status();
+                    std::process::exit(0);
+                }
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    };
+    // A backup the user chose to restore was checked and unpacked last time: swap it in before anything loads.
+    match bhai_core::backup::apply_pending(&data_root()) {
+        Ok(true) => eprintln!("BHAI: restored the backup (the data it replaced is in restore-old-*)"),
+        Ok(false) => {}
+        Err(e) => eprintln!("BHAI: restoring the backup failed, the current data was kept: {e}"),
+    }
     let store = match Store::open(data_root()) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -2843,29 +2949,6 @@ pub fn run() {
 
     #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut builder = tauri::Builder::default();
-    // macOS: one BHAI per data folder, by a lock file inside the private (0700) data folder. The
-    // single-instance plugin's socket lives in /tmp, where another account could hold the name and keep
-    // BHAI from starting. A second launch asks the first one to show its window and quits.
-    #[cfg(target_os = "macos")]
-    let _instance_lock = {
-        let dir = data_root();
-        let _ = bhai_core::store::make_private_dir(&dir);
-        let lock = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join("bhai.lock"))
-        };
-        match lock {
-            Ok(f) => match f.try_lock() {
-                Ok(()) => Some(f),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let _ = std::process::Command::new("/usr/bin/open").args(["-b", "com.biswashost.bhai"]).status();
-                    std::process::exit(0);
-                }
-                Err(_) => None,
-            },
-            Err(_) => None,
-        }
-    };
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         if std::env::var("BHAI_DATA_DIR").map(|v| v.is_empty()).unwrap_or(true) {
@@ -2929,8 +3012,12 @@ pub fn run() {
             agents_usage,
             agent_sign_in,
             agent_install,
+            backup_create,
+            backup_stage,
+            app_restart,
             memory_list,
             memory_save,
+            skill_undo,
             memory_delete,
             memory_undo,
             handoff_auto,

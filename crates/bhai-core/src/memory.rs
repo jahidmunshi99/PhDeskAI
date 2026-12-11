@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::store::{make_private_dir, valid_id, write_private};
 use crate::{Error, Result};
 
+/// One lock for skill saves and undos (see `save_skill_stamped`).
+static SKILL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Longest memory body / skill text kept.
 pub const MAX_MEMORY: usize = 4_000;
 /// The project memory that holds the handoff note, and the heading another AI writes it under.
@@ -31,6 +33,12 @@ pub const HANDOFF_HEADING: &str = "### Handoff note";
 
 /// The user's message asks for the handoff note to be updated: "/handoff" (alone or followed by a remark), or
 /// a short plain request like "update handoff" / "update the hand-off note".
+/// The user's own message asks for a skill to be made or changed (English or Bangla).
+pub fn wants_skill(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("skill") || t.contains("স্কিল")
+}
+
 pub fn wants_handoff(text: &str) -> bool {
     let t = text.trim();
     if t.strip_prefix("/handoff").is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
@@ -374,6 +382,13 @@ impl MemoryStore {
     }
 
     pub fn save_skill(&self, scope: &Scope, project: Option<&str>, name: &str, description: &str, body: &str) -> Result<String> {
+        self.save_skill_stamped(scope, project, name, description, body).map(|(n, _)| n)
+    }
+
+    /// Saves a skill and returns its name plus the fingerprint of exactly what was written (for Undo).
+    /// Saves and undos of skills take one lock, so an Undo can't land between another save's steps.
+    pub fn save_skill_stamped(&self, scope: &Scope, project: Option<&str>, name: &str, description: &str, body: &str) -> Result<(String, String)> {
+        let _g = SKILL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = slug(name).ok_or_else(|| Error::msg("the skill needs a short name"))?;
         let body = cap(body, MAX_SKILL);
         if body.is_empty() {
@@ -383,9 +398,46 @@ impl MemoryStore {
         self.private_parents("skills")?;
         make_private_dir(dir.parent().unwrap_or(&dir))?;
         make_private_dir(&dir)?;
-        let text = format!("---\nname: {name}\ndescription: {}\n---\n{body}\n", one_line(description, 300));
-        write_private(&dir.join("SKILL.md"), text.as_bytes())?;
-        Ok(name)
+        // The previous text is kept beside it, so the model's save can be undone (like memories).
+        let file = dir.join("SKILL.md");
+        let prev = dir.join("SKILL.md.prev");
+        if fs::symlink_metadata(&file).map(|m| m.is_file()).unwrap_or(false) {
+            let _ = fs::copy(&file, &prev);
+        } else {
+            let _ = fs::remove_file(&prev);
+        }
+        let text = format!("---\nname: {name}\ndescription: {}\nsaved: {}\n---\n{body}\n", one_line(description, 300), crate::new_id());
+        write_private(&file, text.as_bytes())?;
+        use sha2::{Digest, Sha256};
+        let stamp = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        Ok((name, stamp))
+    }
+
+    /// A fingerprint of the skill's current text, so an old Undo can't revert a newer save.
+    pub fn skill_stamp(&self, scope: &Scope, project: Option<&str>, name: &str) -> Option<String> {
+        let dir = self.dir("skills", scope, project).ok()?;
+        let bytes = fs::read(dir.join(slug(name)?).join("SKILL.md")).ok()?;
+        use sha2::{Digest, Sha256};
+        Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Undoes the model's last save of a skill: the previous text comes back, or a new skill is removed.
+    /// Only while the skill is still exactly what that save wrote.
+    pub fn undo_skill(&self, scope: &Scope, project: Option<&str>, name: &str, expect: &str) -> Result<()> {
+        let name = slug(name).ok_or_else(|| Error::msg("bad name"))?;
+        let _g = SKILL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if self.skill_stamp(scope, project, &name).as_deref() != Some(expect) {
+            return Err(Error::msg("this skill has changed since; edit it in Memory & skills instead"));
+        }
+        let dir = self.dir("skills", scope, project)?.join(&name);
+        let prev = dir.join("SKILL.md.prev");
+        if prev.is_file() {
+            fs::rename(&prev, dir.join("SKILL.md"))?;
+        } else {
+            fs::remove_file(dir.join("SKILL.md"))?;
+            let _ = fs::remove_dir(&dir);
+        }
+        Ok(())
     }
 
     pub fn delete_skill(&self, scope: &Scope, project: Option<&str>, name: &str) -> Result<()> {
@@ -612,6 +664,15 @@ pub fn definitions(has_project: bool, has_skills: bool) -> Vec<serde_json::Value
             "description":"Delete a memory that is wrong or no longer true.",
             "parameters":{"type":"object","properties":{"scope":{"type":"string","enum":["global","project"]},"name":{"type":"string"}},"required":["scope","name"]}}}),
     ];
+    v.push(json!({"type":"function","function":{
+        "name":"skill_save",
+        "description":"Save (or update, same name) a reusable skill: step-by-step instructions for a kind of task, used later with /name or skill_load. Only when the user asks to make or update a skill. The user sees a note and can undo it.",
+        "parameters":{"type":"object","properties":{
+            "scope": scope,
+            "name":{"type":"string","description":"short kebab-case name, e.g. \"release-macos\""},
+            "description":{"type":"string","description":"one line: when to use this skill"},
+            "content":{"type":"string","description":"the instructions, in Markdown"}},
+            "required":["scope","name","description","content"]}}}));
     if has_skills {
         v.push(json!({"type":"function","function":{
             "name":"skill_load",
@@ -622,7 +683,7 @@ pub fn definitions(has_project: bool, has_skills: bool) -> Vec<serde_json::Value
 }
 
 pub fn is_memory_tool(name: &str) -> bool {
-    matches!(name, "memory_save" | "memory_read" | "memory_delete" | "skill_load")
+    matches!(name, "memory_save" | "memory_read" | "memory_delete" | "skill_load" | "skill_save")
 }
 
 #[cfg(test)]
@@ -716,6 +777,25 @@ mod tests {
             let dirs: Vec<PathBuf> = crate::import::scan_skills(from).into_iter().map(|s| s.dir).collect();
             self.import_skill_dirs(&dirs, scope, project)
         }
+    }
+
+    #[test]
+    fn skill_save_can_be_undone_only_while_unchanged() {
+        let d = tmp();
+        let m = MemoryStore::new(&d);
+        m.save_skill(&Scope::Global, None, "ship", "how", "v1").unwrap();
+        let s1 = m.skill_stamp(&Scope::Global, None, "ship").unwrap();
+        m.undo_skill(&Scope::Global, None, "ship", &s1).unwrap();
+        assert!(m.find_skill(None, "ship").is_none());
+        m.save_skill(&Scope::Global, None, "ship", "how", "v1").unwrap();
+        m.save_skill(&Scope::Global, None, "ship", "how", "v2").unwrap();
+        let s2 = m.skill_stamp(&Scope::Global, None, "ship").unwrap();
+        m.save_skill(&Scope::Global, None, "ship", "how", "v3").unwrap();
+        assert!(m.undo_skill(&Scope::Global, None, "ship", &s2).is_err());
+        let s3 = m.skill_stamp(&Scope::Global, None, "ship").unwrap();
+        m.undo_skill(&Scope::Global, None, "ship", &s3).unwrap();
+        assert_eq!(m.find_skill(None, "ship").unwrap().body.trim(), "v2");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

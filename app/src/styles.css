@@ -845,3 +845,5 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .picker-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; position: relative; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
 .picker-list .check { min-height: 28px; }
 .picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.backup-section .row-gap { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }

@@ -45,6 +45,7 @@ const ICON: Record<string, LucideIcon> = {
   browser_dialog: CircleHelp,
   browser_upload: FilePlus2,
   memory_save: Brain,
+  skill_save: Brain,
   memory_read: Brain,
   memory_delete: Brain,
   skill_load: BookOpen,
@@ -549,13 +550,20 @@ export function FileCard({ chat, m, onError }: { chat: string; m: Message; onErr
 /** "Saved to memory: name · Undo" under the answer that saved it. */
 export function MemoryNote({ m, onUndo }: { m: Message; onUndo: () => Promise<void> }) {
   const [state, setState] = useState<"idle" | "busy" | "undone">("idle");
-  const meta = m.tool?.meta as { name?: string; updated?: boolean } | undefined;
+  const meta = m.tool?.meta as { name?: string; updated?: boolean; what?: string } | undefined;
   if (!meta?.name) return null;
+  const skill = meta.what === "skill";
   return (
     <div className="memory-note">
       <Brain size={14} />
       <span className="grow">
-        {state === "undone" ? `Memory change undone: ${meta.name}` : `${meta.updated ? "Memory updated" : "Saved to memory"}: ${meta.name}`}
+        {skill
+          ? state === "undone"
+            ? `Skill change undone: /${meta.name}`
+            : `${meta.updated ? "Skill updated" : "Saved skill"}: /${meta.name}`
+          : state === "undone"
+            ? `Memory change undone: ${meta.name}`
+            : `${meta.updated ? "Memory updated" : "Saved to memory"}: ${meta.name}`}
       </span>
       {state !== "undone" && (
         <button

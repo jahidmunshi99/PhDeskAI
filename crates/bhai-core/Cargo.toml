@@ -21,6 +21,8 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
+# Backup encryption (AES-256-GCM + PBKDF2). Already in the build through rustls.
+ring = "0.17"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 # Documents: reading PDF / Word / Excel / PowerPoint, writing Word / Excel. Pure Rust, all MIT or MIT/Apache-2.0.
 pdf-extract = "0.12"

@@ -26,6 +26,7 @@ export function engineText(st: EngineStatus | null) {
       return `Failed to load: ${st.error}`;
   }
 }
+import { BackupSection } from "./BackupSection";
 import { api, errText } from "../lib/api";
 import type { ChatMeta, EngineStatus, LocalModel, Project, SettingsUpdate, SettingsView, Tune } from "../lib/types";
 
@@ -446,6 +447,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
         <h3>Mac app control</h3>
         <MacControlSection />
+        <h3>Backup &amp; restore</h3>
+        <BackupSection />
         <h3>Updates</h3>
         <UpdatesSection />
         <p className="muted small">

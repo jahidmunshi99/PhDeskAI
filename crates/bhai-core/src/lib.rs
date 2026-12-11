@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod agents;
+pub mod backup;
 pub mod chat_agent;
 pub mod import;
 pub mod context;

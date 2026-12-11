@@ -389,6 +389,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
     let pid = project.map(|p| p.id.clone());
     let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() };
     let asked_handoff = chat.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| crate::memory::wants_handoff(&m.content));
+    let asked_skill = chat.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| crate::memory::wants_skill(&m.content));
     let mem_text = |pid: &Option<String>| {
         rc.memory.as_ref().map(|m| m.prompt_section(pid.as_deref()) + &pid.as_deref().map(|p| m.handoff_section(p, true, asked_handoff)).unwrap_or_default()).unwrap_or_default() + &srv_text
     };
@@ -601,7 +602,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
             } else if crate::web::is_web_tool(&call.name) {
                 web_call(host, &call.name, &call.arguments, s, rc).await
             } else if crate::memory::is_memory_tool(&call.name) {
-                memory_call(host, &call.name, &call.arguments, pid.as_deref(), rc).await
+                memory_call(host, &call.name, &call.arguments, pid.as_deref(), rc, asked_skill).await
             } else if call.name == "task_output" || call.name == "task_stop" {
                 task_call(&call.name, &call.arguments, &chat.id, rc)
             } else if call.name == "ask_agent" {
@@ -2314,7 +2315,7 @@ fn touches_handoff(args: &str) -> bool {
     v.get("scope").and_then(|x| x.as_str()) == Some("project") && crate::memory::slug(name).as_deref() == Some(crate::memory::HANDOFF)
 }
 
-async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&str>, rc: &RunCtx) -> ToolOutcome {
+async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&str>, rc: &RunCtx, asked_skill: bool) -> ToolOutcome {
     use crate::memory::Scope;
     let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
     let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2343,6 +2344,32 @@ async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&s
                     let mut o = ToolOutcome::ok(name, format!("{} memory: {saved}", if existed { "Updated" } else { "Saved to" }), format!("Saved ({scope_word} memory \"{saved}\")."), String::new());
                     let stamp = m.stamp(&scope, project, &saved);
                     o.record.meta = Some(json!({"scope": scope_word, "name": saved, "project": project, "updated": existed, "stamp": stamp}));
+                    o
+                }
+                Ok(Err(e)) => ToolOutcome::err(name, summary, e.to_string()),
+                Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+            }
+        }
+        "skill_save" => {
+            let (n, desc, content) = (g("name"), g("description"), g("content"));
+            let shown = crate::memory::slug(&n).unwrap_or_else(|| n.clone());
+            let summary = format!("Saved skill: {shown}");
+            // A skill is lasting instructions for every later chat. It is saved without a card only when the
+            // user's own latest message asked for a skill and no outside text came in; otherwise (e.g. a
+            // project's AGENTS.md asking for one) the user sees it first.
+            if !asked_skill || rc.tainted.load(Ordering::SeqCst) {
+                let preview = format!("{scope_word} skill \"{shown}\"\n{desc}\n\n{content}");
+                let d = ask(host, rc, "memory", &format!("Save skill: {shown}"), None, Some(preview), &|| false).await;
+                if let Decision::Deny(r) = d {
+                    return ToolOutcome::denied(name, format!("Skill not saved: {shown}"), &r);
+                }
+            }
+            let existed = m.find_skill(project, &shown).is_some_and(|x| x.scope == scope);
+            let (m2, p2, sc) = (m.clone(), project.map(str::to_string), scope.clone());
+            match tokio::task::spawn_blocking(move || m2.save_skill_stamped(&sc, p2.as_deref(), &n, &desc, &content)).await {
+                Ok(Ok((saved, stamp))) => {
+                    let mut o = ToolOutcome::ok(name, format!("{} skill: {saved}", if existed { "Updated" } else { "Saved" }), format!("Saved ({scope_word} skill \"{saved}\"; the user can use it with /{saved})."), String::new());
+                    o.record.meta = Some(json!({"what": "skill", "scope": scope_word, "name": saved, "project": project, "updated": existed, "stamp": stamp}));
                     o
                 }
                 Ok(Err(e)) => ToolOutcome::err(name, summary, e.to_string()),

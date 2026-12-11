@@ -817,7 +817,7 @@ export default function App() {
       if (tools.length) out.push({ kind: "group", tools, thoughts, i: start, key: tools[0]!.id, end });
       else for (const x of silent) out.push({ kind: "msg", ...x });
       // Memory saves stay visible (with Undo) instead of folding into the steps.
-      for (const t of tools) if (t.tool?.name === "memory_save" && t.tool.status === "ok" && t.tool.meta) out.push({ kind: "memory", m: t });
+      for (const t of tools) if ((t.tool?.name === "memory_save" || t.tool?.name === "skill_save") && t.tool.status === "ok" && t.tool.meta) out.push({ kind: "memory", m: t });
       for (const t of tools) if (t.tool?.name === "make_file" && t.tool.status === "ok" && t.tool.meta) out.push({ kind: "file", m: t });
       tools = [];
       thoughts = "";
@@ -1107,7 +1107,8 @@ export default function App() {
                 {items.map((it) => {
                   if (it.kind === "memory") {
                     const meta = it.m.tool!.meta as { scope: "global" | "project"; name: string; project: string | null; stamp?: string | null };
-                    return <MemoryNote key={`mem-${it.m.id}`} m={it.m} onUndo={() => api.memoryUndo(meta.scope, meta.project, meta.name, meta.stamp ?? null).catch((e) => { showError(errText(e)); throw e; })} />;
+                    const undo = it.m.tool!.name === "skill_save" ? api.skillUndo : api.memoryUndo;
+                    return <MemoryNote key={`mem-${it.m.id}`} m={it.m} onUndo={() => undo(meta.scope, meta.project, meta.name, meta.stamp ?? null).catch((e) => { showError(errText(e)); throw e; })} />;
                   }
                   if (it.kind === "file") {
                     return <FileCard key={`file-${it.m.id}`} chat={chat.id} m={it.m} onError={(e) => showError(errText(e))} />;
