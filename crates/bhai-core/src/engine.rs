@@ -996,7 +996,7 @@ pub struct Tune {
     pub edit_tps: f64,
     #[serde(default)]
     pub base_edit_tps: f64,
-    /// Tune format; older tunes are measured again (see `TUNE_VERSION`).
+    /// Tune format; an older one is still used, and Settings offers to measure again (see `TUNE_VERSION`).
     #[serde(default)]
     pub version: u32,
 }

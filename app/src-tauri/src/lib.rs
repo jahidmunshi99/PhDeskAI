@@ -294,13 +294,16 @@ async fn unload_now(state: &AppState) -> CmdResult<bool> {
 #[derive(Serialize)]
 struct TuneView {
     running: bool,
+    /// Measured by an older BHAI: newer speed options were not tried (Settings offers "Measure again").
+    outdated: bool,
     tune: Option<bhai_core::engine::Tune>,
 }
 
 #[tauri::command]
 fn tune_status(state: State<'_, AppState>) -> TuneView {
     let s = state.settings.lock().unwrap().clone();
-    TuneView { running: state.tuning.lock().unwrap().is_some(), tune: engine_host::tune_of(&s, &state.models, &state.tunes) }
+    let tune = engine_host::tune_of(&s, &state.models, &state.tunes);
+    TuneView { running: state.tuning.lock().unwrap().is_some(), outdated: tune.as_ref().is_some_and(|t| t.version < bhai_core::engine::TUNE_VERSION), tune }
 }
 
 /// Measures the chosen model's setups and keeps the fastest. Refused while a chat is answering.

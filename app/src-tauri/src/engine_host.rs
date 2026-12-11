@@ -119,8 +119,10 @@ impl Tunes {
         let t = self.map.lock().unwrap().get(p).cloned()?;
         // Measured on different hardware (memory changed) or on a file since replaced: measure again.
         // The same stamp the tune was saved with: folded over every part of a split model.
+        // An older tune FORMAT is still used (its missing options stay off); Settings offers to measure again
+        // instead of doing it by itself (his 1/a, 2026-12-11: no surprise re-measuring after an update).
         let stamp = engine::describe_model(p).map(|m| m.stamp).unwrap_or(0);
-        (t.ram == engine::total_ram_bytes() && t.stamp == stamp && t.version >= engine::TUNE_VERSION).then_some(t)
+        (t.ram == engine::total_ram_bytes() && t.stamp == stamp).then_some(t)
     }
     pub fn put(&self, p: &Path, t: Tune) {
         let mut m = self.map.lock().unwrap();
