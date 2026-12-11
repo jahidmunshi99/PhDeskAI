@@ -54,7 +54,7 @@ interface Props {
 }
 
 /** Models an API lists that cannot chat (speech, text to speech, embeddings, guards, images): never offered. Same list as the core's llm::is_chat_model. */
-const NOT_CHAT = ["whisper", "tts", "transcribe", "embed", "guard", "moderation", "rerank", "dall-e", "gpt-image", "orpheus", "playai"];
+const NOT_CHAT = ["whisper", "tts", "transcribe", "embed", "guard", "moderation", "rerank", "dall-e", "gpt-image", "orpheus", "playai", "imagen", "veo-", "aqa", "native-audio", "grok-2-image", "sora"];
 export const isChatModel = (id: string) => !NOT_CHAT.some((w) => id.toLowerCase().includes(w));
 
 /** A provider's models as the picker shows them: all, or only the chosen ones (the one in use always stays). */

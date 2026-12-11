@@ -273,6 +273,10 @@ pub fn connection_name(url: &str) -> String {
     match main {
         "openai" => "OpenAI".into(),
         "anthropic" => "Claude API".into(),
+        "generativelanguage" => "Gemini".into(),
+        "x" => "Grok".into(),
+        "openrouter" => "OpenRouter".into(),
+        "deepseek" => "DeepSeek".into(),
         "127.0.0.1" | "localhost" => format!("Local server{}", url.rsplit_once(':').and_then(|(_, p)| p.split('/').next()).map(|p| format!(" :{p}")).unwrap_or_default()),
         m => {
             let mut c = m.chars();
@@ -953,6 +957,8 @@ mod tests {
         s.remove_connection(&id);
         assert!(s.new_chat_api.is_none() && s.for_api(&ChatApi { conn: id, model: String::new() }).is_err());
         assert_eq!(connection_name("http://127.0.0.1:1234/v1"), "Local server :1234");
+        assert_eq!(connection_name("https://generativelanguage.googleapis.com/v1beta/openai"), "Gemini");
+        assert_eq!(connection_name("https://api.x.ai/v1"), "Grok");
         // A learned request limit only ever shrinks the connection's size, and reaches its runs.
         let id2 = s.apply_connection(u(None, "https://api.groq.com/openai/v1", Some("g"))).unwrap();
         assert!(s.learn_context(&id2, 7200));

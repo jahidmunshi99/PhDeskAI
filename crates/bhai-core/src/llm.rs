@@ -112,6 +112,10 @@ pub fn api_efforts(base_url: &str, id: &str) -> Vec<String> {
         }
         "api.anthropic.com" if id.starts_with("claude-") && !id.contains("claude-3") => v(&["low", "medium", "high"]),
         "api.groq.com" if id.contains("gpt-oss") => v(&["low", "medium", "high"]),
+        "generativelanguage.googleapis.com" if id.contains("gemini-2.5") || id.contains("gemini-3") => v(&["low", "medium", "high"]),
+        "api.x.ai" if id.contains("grok-3-mini") => v(&["low", "high"]),
+        // OpenRouter passes the level on to the model's own provider.
+        "openrouter.ai" if ["openai/gpt-5", "openai/gpt-6", "openai/o", "anthropic/claude", "google/gemini-2.5", "google/gemini-3", "openai/gpt-oss"].iter().any(|p| id.starts_with(p)) => v(&["low", "medium", "high"]),
         _ => vec![],
     }
 }
@@ -410,7 +414,7 @@ pub enum Delta {
 /// embeddings, safety classifiers, image makers (e.g. Groq's whisper-large-v3, llama-guard; OpenAI's tts-1).
 pub fn is_chat_model(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
-    const NOT_CHAT: [&str; 12] = ["whisper", "tts", "transcribe", "embed", "guard", "moderation", "rerank", "dall-e", "gpt-image", "orpheus", "playai", "distil-whisper"];
+    const NOT_CHAT: [&str; 18] = ["whisper", "tts", "transcribe", "embed", "guard", "moderation", "rerank", "dall-e", "gpt-image", "orpheus", "playai", "distil-whisper", "imagen", "veo-", "aqa", "native-audio", "grok-2-image", "sora"];
     !NOT_CHAT.iter().any(|w| id.contains(w))
 }
 

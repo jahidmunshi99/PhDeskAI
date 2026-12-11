@@ -11,8 +11,15 @@ const PRESETS: { name: string; url: string }[] = [
   { name: "Groq", url: "https://api.groq.com/openai/v1" },
   { name: "OpenAI", url: "https://api.openai.com/v1" },
   { name: "Claude API", url: "https://api.anthropic.com/v1" },
+  { name: "Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai" },
+  { name: "Grok", url: "https://api.x.ai/v1" },
+  { name: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+  { name: "DeepSeek", url: "https://api.deepseek.com/v1" },
+  { name: "Mistral", url: "https://api.mistral.ai/v1" },
   { name: "LM Studio", url: "http://127.0.0.1:1234/v1" },
   { name: "Ollama", url: "http://127.0.0.1:11434/v1" },
+  // Any other OpenAI-compatible server: an empty form to fill in.
+  { name: "Custom", url: "" },
 ];
 
 interface Draft {
@@ -117,7 +124,7 @@ export function ConnectionsSection({ onChanged }: { onChanged?: () => void }) {
       {!d.id && (
         <div className="conn-presets">
           {PRESETS.map((p) => (
-            <button key={p.name} className="btn sm" onClick={() => setDraft({ ...d, name: p.name, base_url: p.url })}>
+            <button key={p.name} className="btn sm" onClick={() => setDraft({ ...d, name: p.url ? p.name : "", base_url: p.url })}>
               {p.name}
             </button>
           ))}
@@ -129,7 +136,7 @@ export function ConnectionsSection({ onChanged }: { onChanged?: () => void }) {
           <input className="input" value={d.name} placeholder="e.g. Groq" onChange={(e) => setDraft({ ...d, name: e.target.value })} />
         </label>
         <label className="field">
-          <span>Address (OpenAI-compatible, ends in /v1)</span>
+          <span>Address (OpenAI-compatible base, usually ends in /v1)</span>
           <input className="input" value={d.base_url} placeholder="https://api.groq.com/openai/v1" onChange={(e) => setDraft({ ...d, base_url: e.target.value })} />
         </label>
       </div>
@@ -181,7 +188,7 @@ export function ConnectionsSection({ onChanged }: { onChanged?: () => void }) {
         <Confirm title="Remove connection" text={`Remove “${removing.name}” and its stored key? Chats that use it will need another model.`} action="Remove" danger onYes={() => void remove(removing)} onClose={() => setRemoving(null)} />
       )}
       <p className="muted small">
-        Groq, OpenAI, the Claude API, LM Studio, Ollama or any OpenAI-compatible server. Every connection that is on shows in the model picker next to the built-in model; each chat picks its own. Keys are kept in BHAI's private settings file and only sent to their own address.
+        Groq, OpenAI, the Claude API, Gemini, Grok, OpenRouter, DeepSeek, Mistral, LM Studio, Ollama or any OpenAI-compatible server. Every connection that is on shows in the model picker next to the built-in model; each chat picks its own. Keys are kept in BHAI's private settings file and only sent to their own address.
       </p>
       {list?.map((c) =>
         draft?.id === c.id ? (
