@@ -55,7 +55,7 @@ xcap = { version = "0.10", default-features = false }
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading"] }
 # Chrome link: the named pipe's owner-only DACL, the native-messaging registry keys, and a random pipe name.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 uuid = { version = "1", features = ["v4"] }
 
 # Linux: "Take a screenshot" through the desktop's own Screenshot portal (Wayland and X11), and the browser

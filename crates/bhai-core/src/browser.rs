@@ -1268,6 +1268,7 @@ pub fn resolve_uploads(
             return Err(Error::msg(format!("{shown}: the name looks like it holds a key, password or token, so it is not uploaded; the user can upload it themselves")));
         }
         // The path itself must be the file (not a link put there a moment ago).
+        crate::paths::check_links(&abs).map_err(|e| Error::msg(format!("{shown}: {e}")))?;
         let meta = std::fs::symlink_metadata(&abs).map_err(|e| Error::msg(format!("{shown}: {e}")))?;
         if !meta.is_file() {
             return Err(Error::msg(format!("{shown} is not a plain file")));
@@ -1311,6 +1312,7 @@ impl Staged {
     pub fn verify(&self) -> Result<()> {
         for f in &self.files {
             let gone = || Error::msg(format!("BHAI's copy of {} changed after it was approved; nothing was uploaded", f.name));
+            crate::paths::check_links(&f.path).map_err(|_| gone())?;
             let mut file = open_no_follow(&f.path).map_err(|_| gone())?;
             let meta = file.metadata().map_err(|_| gone())?;
             if !meta.is_file() || meta.len() != f.size {
@@ -1430,6 +1432,7 @@ pub fn stage_uploads(files: &[UploadFile], base: &Path) -> Result<Staged> {
         if f.name.is_empty() || f.name == "." || f.name == ".." || f.name.contains(['/', '\\', '\0']) {
             return Err(Error::msg(format!("{}: not a file name", f.shown)));
         }
+        crate::paths::check_links(&f.path).map_err(|_| changed())?;
         let mut src = open_no_follow(&f.path).map_err(|_| changed())?;
         let held = src.metadata().map_err(|_| changed())?;
         let named = std::fs::symlink_metadata(&f.path).map_err(|_| changed())?;

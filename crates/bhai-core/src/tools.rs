@@ -597,7 +597,7 @@ pub fn apply_edit(root: &ProjectRoot, e: &PlannedEdit) -> ToolOutcome {
     // can write those files itself anyway.)
     let target = match e.abs.parent().map(|p| {
         let _ = fs::create_dir_all(p);
-        fs::canonicalize(p)
+        crate::paths::real_path(p)
     }) {
         Some(Ok(dir)) if dir.starts_with(root.path()) => dir.join(e.abs.file_name().unwrap_or_default()),
         _ => return ToolOutcome::err(name, e.summary.clone(), format!("{} is no longer inside the project; nothing was written.", e.rel)),
@@ -1096,7 +1096,7 @@ pub fn step_picture(path: &str, roots: &[&Path]) -> Result<(Vec<u8>, &'static st
             None => return Err(Error::msg("not a picture of this chat")),
         }
     };
-    let real = fs::canonicalize(&full).map_err(|_| Error::msg("no such picture"))?;
+    let real = crate::paths::real_path(&full).map_err(|_| Error::msg("no such picture"))?;
     let canon_roots: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
     let inside = |p: &Path| canon_roots.iter().any(|r| p.starts_with(r) && p != r.as_path()) && has_picture_ending(&p.to_string_lossy());
     if !inside(&real) {

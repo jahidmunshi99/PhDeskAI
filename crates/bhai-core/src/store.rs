@@ -151,10 +151,36 @@ pub fn make_private_dir(p: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).map_err(|e| not_private(p, e))?;
+        check_unix_private(p)?;
     }
     #[cfg(windows)]
-    acl::make_private(p, true)?;
+    acl::make_private(p, true).map_err(|e| not_private(p, e))?;
+    Ok(())
+}
+
+/// The error when BHAI's data (chats, API and SSH keys) can't be kept private on the drive it is on. Never
+/// carried on silently: the drive's file system keeps no owner-only rights (Windows: FAT/exFAT, many network
+/// shares; macOS/Linux: FAT/exFAT/NTFS mounts, some network mounts), so everything saved would be readable by
+/// every user of the computer. The default places (%LOCALAPPDATA%, ~/Library/Application Support,
+/// ~/.local/share) are always fine; this only shows when BHAI_DATA_DIR points elsewhere.
+fn not_private(p: &Path, e: std::io::Error) -> Error {
+    #[cfg(windows)]
+    let need = "BHAI's data folder must be on an NTFS drive so it can be private";
+    #[cfg(not(windows))]
+    let need = "BHAI's data folder must be on a drive that keeps file permissions (APFS, ext4, btrfs…) so it can be private";
+    Error::msg(format!("{need}: {} ({e})", p.display()))
+}
+
+/// macOS/Linux: chmod "works" on FAT/exFAT and some network mounts without changing anything. The mode that is
+/// really there now decides: nothing for the group or others.
+#[cfg(unix)]
+fn check_unix_private(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(p).map_err(|e| not_private(p, e))?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(not_private(p, std::io::Error::new(std::io::ErrorKind::Unsupported, format!("its rights stay {:o}", mode & 0o777))));
+    }
     Ok(())
 }
 
@@ -163,10 +189,11 @@ pub fn set_private(p: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(p, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).map_err(|e| not_private(p, e))?;
+        check_unix_private(p)?;
     }
     #[cfg(windows)]
-    acl::make_private(p, false)?;
+    acl::make_private(p, false).map_err(|e| not_private(p, e))?;
     #[cfg(not(any(unix, windows)))]
     let _ = p;
     Ok(())
@@ -261,9 +288,14 @@ mod acl {
         (body[..i].contains('P'), &body[i..])
     }
 
-    /// Filesystems without access lists (FAT, exFAT, some network shares) have nothing to set.
+    /// Filesystems without access lists (FAT, exFAT, some network shares): nothing there can be private, which
+    /// is an ERROR for BHAI's data (see `not_private`), never a success.
     fn unsupported(code: u32) -> bool {
         code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION
+    }
+
+    fn no_rights(code: u32) -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, format!("this drive keeps no access rights (Windows error {code})"))
     }
 
     pub fn make_private(p: &Path, dir: bool) -> io::Result<()> {
@@ -290,7 +322,7 @@ mod acl {
                     }
                 }
             } else if unsupported(r) {
-                return Ok(());
+                return Err(no_rights(r));
             }
             let w = wide(&want);
             let mut new_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -314,7 +346,10 @@ mod acl {
                 std::ptr::null(),
             );
             LocalFree(new_sd as _);
-            if r != 0 && !unsupported(r) {
+            if unsupported(r) {
+                return Err(no_rights(r));
+            }
+            if r != 0 {
                 return Err(io::Error::from_raw_os_error(r as i32));
             }
         }
@@ -387,6 +422,24 @@ mod tests {
             c.agent = Some(ChatAgent { id: "codex".into(), ..Default::default() });
         }
         c
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_private_is_an_error_naming_it() {
+        let e = not_private(Path::new("/x/data"), std::io::Error::new(std::io::ErrorKind::Unsupported, "no rights")).to_string();
+        assert!(e.contains("BHAI's data folder must be on") && e.contains("so it can be private") && e.contains("/x/data"), "{e}");
+        // A normal folder passes, and really is owner-only afterwards.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("data");
+        make_private_dir(&p).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+            fs::write(p.join("f"), "x").unwrap();
+            set_private(&p.join("f")).unwrap();
+            assert_eq!(fs::metadata(p.join("f")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

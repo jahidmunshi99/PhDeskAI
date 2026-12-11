@@ -306,7 +306,7 @@ pub fn resolve(raw: &str, home: &Path) -> Result<Target> {
         clean_display(&s)
     };
     if let Some((zip, inner)) = crate::docs::zip_split(raw.trim()) {
-        if let Ok(real) = std::fs::canonicalize(absolute(zip, &home)?) {
+        if let Ok(real) = crate::paths::real_path(&absolute(zip, &home)?) {
             if real.is_file() {
                 let inner = inner.to_string();
                 return Ok(Target { display: shorten(&real), real, inner: Some(inner), is_dir: false });
@@ -314,6 +314,7 @@ pub fn resolve(raw: &str, home: &Path) -> Result<Target> {
         }
     }
     let abs = absolute(raw, &home)?;
+    crate::paths::check_links(&abs).map_err(|e| Error::msg(format!("{}: {e}", clean_display(raw.trim()))))?;
     let real = std::fs::canonicalize(&abs).map_err(|_| Error::msg(format!("{} does not exist", clean_display(raw.trim()))))?;
     let meta = std::fs::metadata(&real)?;
     if !meta.is_dir() && !meta.is_file() {
@@ -383,7 +384,7 @@ impl Grants {
 
     /// Records the user's approval of `real` for this chat. The path is judged again here.
     pub fn grant(&self, chat_id: &str, real: &Path) -> Result<()> {
-        let canon = std::fs::canonicalize(real).map_err(|_| Error::msg("that file or folder is gone"))?;
+        let canon = crate::paths::real_path(real).map_err(|_| Error::msg("that file or folder is gone"))?;
         if canon != real {
             return Err(Error::msg("that path changed since it was shown; ask again"));
         }
@@ -407,7 +408,7 @@ impl Grants {
 
 /// The target is still where it was approved, and still allowed.
 fn recheck(t: &Target, policy: &Policy) -> Result<()> {
-    let now = std::fs::canonicalize(&t.real).map_err(|_| Error::msg(format!("{} is gone", t.display)))?;
+    let now = crate::paths::real_path(&t.real).map_err(|_| Error::msg(format!("{} is gone", t.display)))?;
     if now != t.real {
         return Err(Error::msg("that path changed since it was approved; ask again"));
     }
@@ -593,7 +594,7 @@ fn walk(base: &Path, dir: &Path, policy: &Policy, depth: usize, lines: &mut Vec<
         }
         if lmeta.file_type().is_symlink() {
             // Shown, never followed: its target must itself be inside the folder and allowed.
-            let note = match std::fs::canonicalize(&p) {
+            let note = match crate::paths::real_path(&p) {
                 Ok(real) if real.starts_with(base) && policy.check(&real, None).is_ok() => match std::fs::metadata(&real) {
                     Ok(m) if m.is_dir() => "(link to a folder)".to_string(),
                     Ok(m) => format!("({}, link)", human(m.len())),

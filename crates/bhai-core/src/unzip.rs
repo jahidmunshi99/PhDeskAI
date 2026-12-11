@@ -159,6 +159,7 @@ type Archive = zip::ZipArchive<std::io::BufReader<fs::File>>;
 /// Also returns a second handle to the same open file, to hash it again after unpacking.
 fn open_zip(zip: &Path) -> Result<(Archive, [u8; 32], u64, fs::File)> {
     use std::io::{Seek, SeekFrom};
+    crate::paths::check_links(zip).map_err(|e| Error::msg(format!("the zip file: {e}")))?;
     let mut f = fs::File::open(zip).map_err(|_| Error::msg("the zip file can't be opened"))?;
     let meta = f.metadata()?;
     if !meta.is_file() {
@@ -855,6 +856,7 @@ fn extract_with(
     progress: &dyn Fn(u64, u64),
     lim: &Limits,
 ) -> Result<Report> {
+    crate::paths::check_links(dest).map_err(|e| Error::msg(format!("the destination folder: {e}")))?;
     let dest_meta = fs::metadata(dest).map_err(|_| Error::msg("the destination folder does not exist"))?;
     if !dest_meta.is_dir() {
         return Err(Error::msg("the destination is not a folder"));

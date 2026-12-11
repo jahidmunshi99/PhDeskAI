@@ -79,6 +79,11 @@ impl ProjectRoot {
         Ok(out)
     }
 
+    /// `check_links` on a joined path, before anything follows it (see there: Windows network links).
+    fn links_ok(&self, joined: &Path, rel: &str) -> Result<()> {
+        check_links(joined).map_err(|e| Error::msg(format!("{rel}: {e}")))
+    }
+
     fn check_inside(&self, canon: &Path, rel: &str) -> Result<()> {
         if canon == self.root || canon.starts_with(&self.root) {
             Ok(())
@@ -90,6 +95,7 @@ impl ProjectRoot {
     /// An existing file or folder inside the project (symlinks resolved and re-checked).
     pub fn resolve_existing(&self, rel: &str) -> Result<PathBuf> {
         let joined = self.join_lexical(rel)?;
+        self.links_ok(&joined, rel)?;
         let canon = std::fs::canonicalize(&joined).map_err(|_| Error::msg(format!("{rel} does not exist")))?;
         self.check_inside(&canon, rel)?;
         Ok(canon)
@@ -102,6 +108,7 @@ impl ProjectRoot {
         if joined == self.root {
             return Err(Error::msg("cannot write to the project folder itself"));
         }
+        self.links_ok(&joined, rel)?;
         // An existing entry (or a dangling symlink) must resolve inside.
         if std::fs::symlink_metadata(&joined).is_ok() {
             let canon = std::fs::canonicalize(&joined)
@@ -233,6 +240,142 @@ pub fn remote_or_device_path(p: &Path) -> bool {
         Some(Component::Prefix(pre)) => !matches!(pre.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
         _ => false,
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Links that lead to the network. On Windows a symlink (or mount point) can name `\\host\share\…` or a device:
+// `canonicalize`, `metadata` or `open` FOLLOW it, and following it makes Windows contact that host with the
+// user's sign-in (an NTLM hash leak) before any inside-the-project check can refuse the result. So every path
+// the model (or another AI) chose is walked first, part by part, WITHOUT following links: each link's target is
+// read as text and refused when it leads to a network or device path (also through a chain of links).
+
+/// Most links followed in one path (all chains together) before it is refused.
+pub const MAX_LINK_HOPS: usize = 8;
+
+/// Where the link at `link` (absolute) leads, given the target text it holds (`read_link`), resolved the way the
+/// OS resolves it: an absolute target as is; a rooted one without a drive (`\x`) on the link's own drive; a
+/// relative one against the link's folder, `..` taken lexically (Windows resolves link targets lexically).
+/// None for a target that names no definite place (Windows `C:x`: "x in drive C's current folder").
+pub fn link_target(link: &Path, target: &Path) -> Option<PathBuf> {
+    if target.is_absolute() {
+        return Some(target.to_path_buf());
+    }
+    let mut comps = target.components().peekable();
+    let base: PathBuf = match comps.peek() {
+        Some(Component::Prefix(_)) => return None,
+        Some(Component::RootDir) => {
+            comps.next();
+            let mut b = PathBuf::new();
+            if let Some(Component::Prefix(p)) = link.components().next() {
+                b.push(p.as_os_str());
+            }
+            b.push(Component::RootDir.as_os_str());
+            b
+        }
+        _ => link.parent()?.to_path_buf(),
+    };
+    let mut out = base;
+    for c in comps {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+/// Why the link at `link`, holding `target`, must not be followed (it leads to a network or device path), or
+/// None. Pure: the text rule the walk below applies to every link it meets.
+pub fn link_target_problem(link: &Path, target: &Path) -> Option<&'static str> {
+    match link_target(link, target) {
+        None => Some("a link in that path names no definite place"),
+        Some(t) if remote_or_device_path(&t) || remote_or_device_path(target) => Some("a link in that path leads to a network or device path"),
+        Some(_) => None,
+    }
+}
+
+/// Walks `p` from its first part down WITHOUT following links; every link met is read (not followed), judged by
+/// `link_target_problem` plus `bad`, and its target walked the same way (chains share `hops`). Parts that do not
+/// exist end the walk (nothing below them can be a link). Generic over `bad` so the walk itself is tested on
+/// every OS; `check_links` is the real use.
+fn walk_links(p: &Path, hops: &mut usize, bad: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
+    use std::io::{Error as IoError, ErrorKind};
+    let refuse = |why: &str| IoError::new(ErrorKind::PermissionDenied, why.to_string());
+    if remote_or_device_path(p) || bad(p) {
+        return Err(refuse("that path leads to a network or device path"));
+    }
+    // Windows takes `..` off the path TEXT before the file system sees it (`a\link\..\b` is `a\b`, never
+    // "beside where link leads"): resolve them the same way first.
+    let mut parts: Vec<Component> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut cur = PathBuf::new();
+    for c in parts {
+        match c {
+            Component::Normal(n) => cur.push(n),
+            other => {
+                cur.push(other.as_os_str());
+                continue;
+            }
+        }
+        let meta = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        *hops += 1;
+        if *hops > MAX_LINK_HOPS {
+            return Err(refuse("that path goes through too many links"));
+        }
+        // Windows: read_link reads symlinks, junctions and mount points; any other link kind is refused.
+        let target = std::fs::read_link(&cur).map_err(|_| refuse("that path goes through a link BHAI can't read"))?;
+        if let Some(why) = link_target_problem(&cur, &target) {
+            return Err(refuse(why));
+        }
+        let next = link_target(&cur, &target).ok_or_else(|| refuse("a link in that path names no definite place"))?;
+        walk_links(&next, hops, bad)?;
+        // The rest of the path continues below where the link leads (already walked, so safe to look into).
+        cur = next;
+    }
+    Ok(())
+}
+
+/// Refuses a path whose links (at any step, through chains of links) lead to a network or device path, or that
+/// goes through more than `MAX_LINK_HOPS` links. Looks at every part WITHOUT following a link, so nothing remote
+/// is contacted. Call it before any `canonicalize`, `metadata` or `open` of a path the model or another AI chose.
+/// Windows only: on macOS and Linux a link cannot make a file call contact another computer (and the OS itself
+/// limits link chains), so there it checks nothing and behaviour is unchanged.
+pub fn check_links(p: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        walk_links(p, &mut 0, &|_| false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (p, walk_links);
+        Ok(())
+    }
+}
+
+/// `std::fs::canonicalize` after `check_links`: the real path of something the model or another AI named.
+pub fn real_path(p: &Path) -> std::io::Result<PathBuf> {
+    check_links(p)?;
+    std::fs::canonicalize(p)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -526,6 +669,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn link_targets_resolve_like_the_os() {
+        let l = Path::new("/x/y/l");
+        assert_eq!(link_target(l, Path::new("/abs/t")).unwrap(), PathBuf::from("/abs/t"));
+        assert_eq!(link_target(l, Path::new("../z")).unwrap(), PathBuf::from("/x/z"));
+        assert_eq!(link_target(l, Path::new("./a/./b")).unwrap(), PathBuf::from("/x/y/a/b"));
+        assert_eq!(link_target(l, Path::new("../../../../q")).unwrap(), PathBuf::from("/q"));
+        assert!(link_target_problem(l, Path::new("../z")).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_link_targets() {
+        let l = Path::new(r"C:\p\l");
+        for bad in [r"\\host\share", r"\\host\share\x", r"\\?\UNC\host\share\x", r"\\.\pipe\x", r"\\?\Volume{0b1f8d55-0000-0000-0000-100000000000}\", r"\\?\GLOBALROOT\Device\x", "//host/share", "C:x"] {
+            assert!(link_target_problem(l, Path::new(bad)).is_some(), "{bad}");
+        }
+        for ok in [r"C:\x", r"\\?\C:\x", r"\x", r"..\..\..\..\x", r"sub\y", r"D:\data"] {
+            assert!(link_target_problem(l, Path::new(ok)).is_none(), "{ok}");
+        }
+        assert_eq!(link_target(l, Path::new(r"\x")).unwrap(), PathBuf::from(r"C:\x"));
+        assert_eq!(link_target(l, Path::new(r"..\z")).unwrap(), PathBuf::from(r"C:\z"));
+    }
+
+    /// The walk itself, with real links, on every OS: `bad` stands in for "a network path" (which only exists
+    /// on Windows).
+    #[cfg(unix)]
+    #[test]
+    fn link_walk_refuses_bad_targets_chains_and_loops() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let far = base.join("far");
+        let ok = base.join("ok");
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::create_dir_all(ok.join("deep")).unwrap();
+        let p = base.join("proj");
+        std::fs::create_dir(&p).unwrap();
+        let bad = |x: &Path| x.starts_with(&far);
+        let walk = |x: &Path| walk_links(x, &mut 0, &bad);
+        // Direct, relative, and through a chain of links.
+        symlink(&far, p.join("a")).unwrap();
+        symlink("../far", p.join("rel")).unwrap();
+        symlink("rel", p.join("chain")).unwrap();
+        symlink(&ok, p.join("good")).unwrap();
+        assert!(walk(&p.join("a/x")).is_err());
+        assert!(walk(&p.join("a")).is_err());
+        assert!(walk(&p.join("rel/x")).is_err());
+        assert!(walk(&p.join("chain/x/y")).is_err());
+        assert!(walk(&p.join("good/deep/new.txt")).is_ok());
+        assert!(walk(&p.join("missing/a/x")).is_ok());
+        // `..` is taken off the text first: proj/a/../good never looks through `a`.
+        assert!(walk(&p.join("a/../good/deep")).is_ok());
+        // A link inside a followed target that leads to the bad place is found too.
+        symlink(&far, ok.join("back")).unwrap();
+        assert!(walk(&p.join("good/back/x")).is_err());
+        // Long chains and loops end with a refusal, not a hang.
+        let mut prev = ok.clone();
+        for i in 0..(MAX_LINK_HOPS + 2) {
+            let l = p.join(format!("c{i}"));
+            symlink(&prev, &l).unwrap();
+            prev = l;
+        }
+        assert!(walk(&prev).is_err());
+        assert!(walk(&p.join(format!("c{}", MAX_LINK_HOPS - 2))).is_ok());
+        symlink(p.join("loop2"), p.join("loop1")).unwrap();
+        symlink(p.join("loop1"), p.join("loop2")).unwrap();
+        assert!(walk(&p.join("loop1/x")).is_err());
+        // On macOS/Linux the real check changes nothing.
+        assert!(check_links(&p.join("a/x")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn no_remote_prefix_on_unix() {
         assert!(!remote_or_device_path(Path::new("//server/share/x")));
         assert!(!remote_or_device_path(Path::new("/x")));
@@ -586,5 +802,39 @@ mod tests {
         assert_eq!(opened_path(&f).unwrap(), std::fs::canonicalize(r.path().join("src/a.txt")).unwrap());
         assert!(path_is_open_file(&f, &r.path().join("src/a.txt")));
         assert!(!path_is_open_file(&f, &d.path().join("jn")));
+    }
+
+    /// A link in the project to a network share is refused WITHOUT being followed (following it would send the
+    /// user's sign-in to that host). Making a symlink needs Developer Mode or admin rights: skipped without them.
+    /// The address is a reserved TEST-NET one, so even a wrong follow reaches nobody.
+    #[cfg(windows)]
+    #[test]
+    fn windows_network_links_are_refused_unfollowed() {
+        let (d, r, _o) = setup();
+        let unc = Path::new(r"\\192.0.2.1\share");
+        if std::os::windows::fs::symlink_dir(unc, d.path().join("net")).is_ok() {
+            let t0 = std::time::Instant::now();
+            assert!(r.resolve_existing("net/x.txt").is_err());
+            assert!(r.resolve_existing("net").is_err());
+            assert!(r.resolve_for_write("net/new.txt").is_err());
+            assert!(r.resolve_for_write("net/sub/new.txt").is_err());
+            assert!(real_path(&d.path().join("net/x.txt")).is_err());
+            // Refused from the link's text: no network wait (a follow would take seconds to time out).
+            assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
+            // Through a relative link to that link.
+            if std::os::windows::fs::symlink_dir("net", d.path().join("hop")).is_ok() {
+                assert!(r.resolve_existing("hop/x.txt").is_err());
+            }
+        }
+        // A chain of junctions (no admin rights needed) longer than MAX_LINK_HOPS is refused; a short one works.
+        let mut prev = d.path().join("src");
+        for i in 0..(MAX_LINK_HOPS + 2) {
+            let l = d.path().join(format!("j{i}"));
+            let st = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&l).arg(&prev).output().unwrap();
+            assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+            prev = l;
+        }
+        assert!(r.resolve_existing("j0/a.txt").is_ok());
+        assert!(r.resolve_existing(&format!("j{}/a.txt", MAX_LINK_HOPS + 1)).is_err());
     }
 }

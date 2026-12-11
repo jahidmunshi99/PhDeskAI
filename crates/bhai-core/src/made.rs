@@ -115,8 +115,15 @@ pub fn make_with(dir: &Path, raw_name: &str, content: &str, pdf_tool: Option<&Pa
             }
             crate::docs_write::xlsx_from_sheets(&sheets)?
         }
+        // The browser first; if it is missing, or fails to start or print, the bundled maker (macOS) still makes it.
         "pdf" => match (browser.filter(|b| b.is_file()), pdf_tool.filter(|t| cfg!(target_os = "macos") && t.is_file())) {
-            (Some(b), _) => pdf_with_browser(b, dir, content)?,
+            (Some(b), tool) => match pdf_with_browser(b, dir, content) {
+                Ok(bytes) => bytes,
+                Err(e) => match tool {
+                    Some(tool) => make_pdf(tool, dir, content)?,
+                    None => return Err(e),
+                },
+            },
             (None, Some(tool)) => make_pdf(tool, dir, content)?,
             (None, None) => return Err(Error::msg(NO_PDF_MAKER)),
         },
@@ -278,6 +285,29 @@ mod tests {
         if let Some(keep) = std::env::var_os("BHAI_PDF_KEEP") {
             std::fs::copy(&m.path, keep).unwrap();
         }
+    }
+
+    /// A browser that fails to start or print never costs the PDF on macOS: the bundled maker makes it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failing_browser_falls_back_to_the_bundled_tool() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let browser = script("chrome", "exit 1");
+        let tool = script("bhai-pdf", "printf '%%PDF-1.4 fake' > \"$2\"");
+        let dir = d.path().join("files").join("c");
+        let m = make_with(&dir, "a.pdf", "# x", Some(&tool), Some(&browser)).unwrap();
+        assert!(std::fs::read(&m.path).unwrap().starts_with(b"%PDF"));
+        // Without the bundled maker the browser's error is the answer.
+        assert!(make_with(&dir, "b.pdf", "# x", None, Some(&browser)).is_err());
     }
 
     /// With the installed browser: `cargo test -p bhai-core made -- --ignored`. `BHAI_PDF_KEEP=<file>` keeps it.

@@ -119,8 +119,14 @@ echo "vulkan: headers $VULKAN_SDK_TAG, glslc $("$TOOLS/bin/glslc" --version | he
 SRC="$SRCROOT/llama.cpp"
 fetch_src "$SRC" https://github.com/ggml-org/llama.cpp.git "$LLAMA_TAG" "$LLAMA_COMMIT"
 B="$SRC/build-$TRIPLE"
+# arm64: Ubuntu 22.04's gcc 11 does not know the newest Arm CPU variants (armv9.2-a+sme) that
+# GGML_CPU_ALL_VARIANTS builds; clang 15 does. x86_64 keeps gcc.
+LLAMA_CC=()
+if [ "$(uname -m)" = aarch64 ]; then
+  LLAMA_CC=(-DCMAKE_C_COMPILER=clang-15 -DCMAKE_CXX_COMPILER=clang++-15)
+fi
 # shellcheck disable=SC2016 # $ORIGIN is for the dynamic loader, not the shell
-cmake -S "$SRC" -B "$B" "${COMMON[@]}" "${VK[@]}" -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+cmake -S "$SRC" -B "$B" "${COMMON[@]}" "${LLAMA_CC[@]}" "${VK[@]}" -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
   -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=ON -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF \
   -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_HTML=OFF \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib/BHAI/engines/llama:$ORIGIN' >/dev/null

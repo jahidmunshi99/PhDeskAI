@@ -511,6 +511,8 @@ fn generated_picture(path: &Path, folder: &Path, since: SystemTime) -> Result<St
     const MAX: u64 = 20 * 1024 * 1024;
     let bad = |m: &str| Error::msg(m);
     let folder = folder.canonicalize().map_err(|_| bad("its pictures folder was not found"))?;
+    // Windows: no link on the way may lead to a network path (looking would contact it); see paths::check_links.
+    crate::paths::check_links(path).map_err(|_| bad("the file was not found (or leads to a network path)"))?;
     // The named file itself must not be a link (a folder above it may be one: /tmp is, on macOS).
     if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
         return Err(bad("the file was not found (or is a link)"));

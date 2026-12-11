@@ -10,7 +10,10 @@
 # 2. downloads its artifacts, checks every file against the SHA256SUMS the workflow made, and checks the
 #    draft release holds byte-identical files (GitHub's sha256 digest of each asset);
 # 3. signs every installer with the BH family update key (same call as scripts/release-macos.sh);
-# 4. writes per-OS .sha256 files and uploads the .sig/.sha256 files to the draft release.
+# 4. writes per-OS .sha256 files and, right before uploading, checks once more that each .sig verifies
+#    against the local file, the local file is still the one in SHA256SUMS, and the draft still holds those
+#    exact bytes (CI never replaces a draft's asset); then uploads the .sig/.sha256 files to the draft release
+#    and checks the draft's installers one last time.
 # It never publishes a release and never deletes one.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,12 +64,16 @@ cd "$WORK/dist"
 [ "$(awk '{print $2}' SHA256SUMS | sort)" = "$(printf '%s\n' "${FILES[@]}" | sort)" ] || die "SHA256SUMS does not list exactly the five installers"
 shasum -a 256 -c SHA256SUMS
 # The draft must hold the very same bytes (GitHub records a sha256 digest per asset).
-ASSETS=$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | "\(.name) \(.digest)"')
-for f in "${FILES[@]}"; do
-  want=$(awk -v n="$f" '$2 == n {print $1}' SHA256SUMS)
-  got=$(awk -v n="$f" '$1 == n {print $2}' <<<"$ASSETS")
-  [ "$got" = "sha256:$want" ] || die "the draft's $f is not the file CI checked (draft: ${got:-missing}, CI: sha256:$want)"
-done
+draft_matches() {
+  local assets f want got
+  assets=$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | "\(.name) \(.digest)"')
+  for f in "${FILES[@]}"; do
+    want=$(awk -v n="$f" '$2 == n {print $1}' SHA256SUMS)
+    got=$(awk -v n="$f" '$1 == n {print $2}' <<<"$assets")
+    [ "$got" = "sha256:$want" ] || die "the draft's $f is not the file CI checked (draft: ${got:-missing}, CI: sha256:$want)"
+  done
+}
+draft_matches
 echo "==> all five files match SHA256SUMS and the draft release"
 
 # ---- sign (the app refuses an installer without a valid signature) ----
@@ -78,9 +85,17 @@ shasum -a 256 "BHAI-$VER-aarch64.AppImage" "bhai_${VER}_arm64.deb" > "BHAI-$VER-
 UPLOAD=("${FILES[@]/%/.sig}" "BHAI-$VER-windows.sha256" "BHAI-$VER-linux-x86_64.sha256" "BHAI-$VER-linux-aarch64.sha256")
 for f in "${UPLOAD[@]}"; do [ -s "$f" ] || die "$f was not written"; done
 
-# ---- upload (only to a draft, checked again right before) ----
+# ---- upload (only to a draft, everything checked again right before) ----
+# Signing took a while: each .sig must verify against the local file, the local file must still be the one in
+# SHA256SUMS, and the draft must still hold those bytes. Together: every .sig uploaded verifies against the
+# draft's asset of the same name. (CI's draft job never replaces an existing asset, so it cannot change after
+# this check; the check after the upload would still catch it.)
+(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- verify "${FILES[@]/#/$WORK/dist/}") || die "a signature does not match its file; nothing uploaded"
+shasum -a 256 -c SHA256SUMS >/dev/null || die "a local file changed after signing; nothing uploaded"
+draft_matches
 is_draft || die "$TAG stopped being a draft; nothing uploaded"
 gh release upload "$TAG" --repo "$REPO" --clobber "${UPLOAD[@]}"
+draft_matches
 echo "==> uploaded to the draft $TAG:"
 printf '   %s\n' "${UPLOAD[@]}"
 

@@ -5,6 +5,9 @@
 //!       key as a Rust array for crates/bhai-core/src/update_key.in.
 //!   cargo run -p bhai-core --example release_sign -- sign <secret-key-file> <installer>...
 //!       Writes <installer>.sig (base64) for each file, then checks it with the app's own verifier.
+//!   cargo run -p bhai-core --example release_sign -- verify <installer>...
+//!       Checks each <installer>.sig against the installer's bytes NOW, with the app's own verifier and the
+//!       public key built into BHAI (no secret key needed). Exits 1 on the first mismatch.
 use base64::Engine;
 use sha2::Digest;
 use std::io::{Read, Write};
@@ -14,8 +17,9 @@ fn main() {
     match a.first().map(String::as_str) {
         Some("keygen") if a.len() == 2 => keygen(&a[1]),
         Some("sign") if a.len() >= 3 => a[2..].iter().for_each(|f| sign(&a[1], f)),
+        Some("verify") if a.len() >= 2 => a[1..].iter().for_each(|f| verify(f)),
         _ => {
-            eprintln!("usage: release_sign keygen <key> | sign <key> <file>...");
+            eprintln!("usage: release_sign keygen <key> | sign <key> <file>... | verify <file>...");
             std::process::exit(2);
         }
     }
@@ -30,6 +34,18 @@ fn keygen(path: &str) {
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let pubk = key.verifying_key().to_bytes();
     println!("{:?}", pubk);
+}
+
+fn verify(file: &str) {
+    let bytes = std::fs::read(file).expect("read installer");
+    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    let name = std::path::Path::new(file).file_name().unwrap().to_str().unwrap();
+    let sig = std::fs::read_to_string(format!("{file}.sig")).unwrap_or_default();
+    if !bhai_core::update::signature_ok(name, &digest, sig.trim()) {
+        eprintln!("{name}.sig does not match {name}");
+        std::process::exit(1);
+    }
+    println!("verified {name}");
 }
 
 fn sign(key_path: &str, file: &str) {

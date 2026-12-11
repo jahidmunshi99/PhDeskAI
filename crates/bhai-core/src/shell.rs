@@ -416,8 +416,98 @@ pub(crate) fn powershell_risky(cmd: &str) -> bool {
     if low.contains("]::") || low.contains("-encodedcommand") || low.contains("-enc ") {
         return true;
     }
+    if powershell_dynamic(&low, &names) {
+        return true;
+    }
     // Redirects into a drive path ("> C:\x") are caught as words above; "Out-File"/"Set-Content" with a path too.
     false
+}
+
+/// PowerShell can do anything a cmdlet does through .NET methods, member names and code made at run time, none
+/// of which shows a cmdlet name: `(Get-Item x).Delete()`, `ls x | % Delete`, `ForEach-Object -MemberName
+/// Delete`, `[IO.File]::Delete(…)`, `$f.MoveTo(…)`, `.Invoke(…)`, `&{…}`, `. $x`, `Invoke-*`, `$(…)`. A deny
+/// list of names can't see those, so any of these FORMS asks in Auto (`low` is the lower-cased command, `names`
+/// the program of each statement). Plain programs and cmdlets with plain arguments are unaffected.
+fn powershell_dynamic(low: &str, names: &[&str]) -> bool {
+    // Backtick escapes ("Re`move-Item" is Remove-Item), subexpressions, and members of a type or of a result.
+    if low.contains('`') || low.contains("$(") || low.contains("@(") || low.contains(")::") {
+        return true;
+    }
+    let b = low.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut j: usize| {
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    for i in 0..b.len() {
+        // A method call: ".Name(" or "::Name(" (spaces allowed around the name).
+        let after = if b[i] == b'.' {
+            Some(i + 1)
+        } else if b[i] == b':' && i + 1 < b.len() && b[i + 1] == b':' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(start) = after {
+            let s = skip_ws(start);
+            let mut e = s;
+            while e < b.len() && word(b[e]) {
+                e += 1;
+            }
+            if e > s && !b[s].is_ascii_digit() {
+                let p = skip_ws(e);
+                if p < b.len() && b[p] == b'(' {
+                    return true;
+                }
+            }
+        }
+        // The call operator "&" (not "&&", not the "2>&1" redirect) or dot-sourcing "." at the start of a
+        // statement, followed by something other than a plain program name: a variable, a string, a
+        // scriptblock, an expression or a splat.
+        if b[i] != b'&' && b[i] != b'.' {
+            continue;
+        }
+        // (Both are ASCII, so `i` is a character boundary.)
+        let prev = low[..i].trim_end().chars().last();
+        let at_start = matches!(prev, None | Some(';' | '|' | '{' | '(' | '\n' | '\r' | '&'));
+        let call_op = (b[i] == b'&' && b.get(i + 1) != Some(&b'&') && prev != Some('&') && prev != Some('>'))
+            || (b[i] == b'.' && at_start && b.get(i + 1).is_none_or(|c| !word(*c) && *c != b'.' && *c != b'\\' && *c != b'/'));
+        if call_op {
+            let s = skip_ws(i + 1);
+            if s < b.len() && matches!(b[s], b'$' | b'(' | b'{' | b'\'' | b'"' | b'@' | b'[') {
+                return true;
+            }
+        }
+    }
+    // Any Invoke-* cmdlet (Invoke-Expression, Invoke-Command, Invoke-Item, Invoke-CimMethod… and ones to come).
+    if names.iter().any(|n| n.starts_with("invoke-")) {
+        return true;
+    }
+    // ForEach-Object (aliases foreach, %) given a member name instead of a scriptblock calls that method on
+    // every input: "% Delete", "foreach 'MoveTo' x", "ForEach-Object -MemberName Delete", "-m Delete".
+    for seg in low.split(|ch: char| ";|\n\r".contains(ch)) {
+        let mut ws = seg.split_whitespace();
+        let Some(first) = ws.next() else { continue };
+        // "%Delete" (no space) is the same as "% Delete".
+        if first.len() > 1 && first.starts_with('%') && !first[1..].starts_with('{') {
+            return true;
+        }
+        if !matches!(first, "foreach-object" | "foreach" | "%") {
+            continue;
+        }
+        let rest: Vec<&str> = ws.collect();
+        if rest.iter().any(|w| w.starts_with("-m")) || !rest.iter().any(|w| w.starts_with('{') || w.starts_with("-p") || w.starts_with("-b") || w.starts_with("-e")) {
+            // `foreach ($x in $y) {…}` (the loop statement) is judged by its body, which the other checks see.
+            if first == "foreach" && rest.first().is_some_and(|w| w.starts_with('(')) {
+                continue;
+            }
+            return true;
+        }
+    }
+    // -MemberName anywhere else (a cmdlet that runs a member by name).
+    low.contains("-membername")
 }
 
 /// The command as the shell will see its words: quotes and backslashes removed ('w'get = wget).
@@ -813,6 +903,85 @@ mod risky_tests {
             "winget install x", "icacls a /grant Everyone:F", "Set-Location C:\\", "scp a.txt user@host:",
         ] {
             assert!(powershell_risky(bad), "{bad}");
+        }
+    }
+
+    /// Methods, member names and code made at run time do what a deleting cmdlet does without naming one.
+    #[test]
+    fn powershell_dynamic_forms_ask() {
+        use super::powershell_risky;
+        for bad in [
+            "Get-ChildItem x | ForEach-Object -MemberName Delete",
+            "Get-ChildItem x | ForEach-Object -mem Delete",
+            "Get-ChildItem x | ForEach-Object Delete",
+            "ls build | % Delete",
+            "ls build | % 'Delete'",
+            "gci build | foreach Delete",
+            "gci build|%Delete",
+            "(Get-Item x).Delete()",
+            "(Get-Item x) . Delete ()",
+            "(gi x).MoveTo('y')",
+            "$f.MoveTo('y')",
+            "$f = Get-Item a; $f.Delete()",
+            "[IO.File]::Delete('a')",
+            "[IO.File] :: Delete('a')",
+            "[System.IO.Directory]::Delete('build', $true)",
+            "('System.IO.File' -as [type])::Delete('a')",
+            "gci x | % { $_.Delete() }",
+            "(Get-Item x).PSObject.Methods['Delete'].Invoke()",
+            "$sb.Invoke()",
+            "& { Remove-Item x }",
+            "&{ri x}",
+            ". { ri x }",
+            ".{ri x}",
+            ". $script",
+            "& $cmd",
+            "& 'Remove-Item' x",
+            "& (\"Remove\" + \"-Item\") x",
+            "& @args",
+            "Invoke-Command { ri x }",
+            "Invoke-Method x",
+            "Invoke-SomethingNew -Path x",
+            "iex 'ri x'",
+            "powershell -EncodedCommand AAAA",
+            "pwsh -enc AAAA",
+            "Get-Item $(\"x\")",
+            "@(Get-Item x).Delete()",
+            "Re`move-Item x",
+            "Get-ChildItem | Where-Object { $_.Length -gt 0 } | ForEach-Object -MemberName Delete",
+            "[scriptblock]::Create('ri x').Invoke()",
+            "gci | Select-Object @{n='x';e={$_.Delete()}}",
+        ] {
+            assert!(powershell_risky(bad), "{bad}");
+        }
+        for ok in [
+            "npm test",
+            "npm run build",
+            "cargo build",
+            "cargo test -p bhai-core paths::tests",
+            "git status",
+            "git log --oneline -5",
+            "dir",
+            "dir src",
+            "Get-ChildItem src -Recurse -Filter *.rs",
+            "Select-String -Pattern TODO -Path src\\*.rs",
+            "cat a.txt",
+            "type README.md",
+            "python script.py",
+            "python manage.py test",
+            "node x.js",
+            ".\\build.ps1",
+            "./build.ps1",
+            ". .\\env.ps1",
+            "& npm test",
+            "npm test 2>&1",
+            "npm test && npm run lint",
+            "Get-ChildItem | Where-Object Length -gt 0",
+            "Get-Content a.txt | ForEach-Object { $_ }",
+            "Get-ChildItem | ForEach-Object -Process { $_.Name }",
+            "foreach ($i in 1..3) { echo $i }",
+        ] {
+            assert!(!powershell_risky(ok), "{ok}");
         }
     }
 }
