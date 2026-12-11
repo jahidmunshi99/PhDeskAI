@@ -1879,6 +1879,10 @@ mod tests {
         assert!(ok("http://example.com/", "https://www.example.com/"));
         assert!(!ok("https://example.com/", "http://www.example.com/"), "no downgrade to the twin");
         assert!(!ok("https://example.com/", "https://www.www.example.com/"), "one www. label only");
+        assert!(!ok("https://www.example.com/", "https://www.www.example.com/"), "not a twin of the www twin");
+        assert!(!ok("https://www.www.example.com/", "https://www.example.com/"));
+        assert!(!ok("https://www.com./", "https://com./"), "trailing dot");
+        assert!(!ok("https://example.com./", "https://www.example.com./"));
         assert!(!ok("https://www.com/", "https://com/"), "a bare top-level name is not a twin");
         assert!(!ok("https://example.com/", "https://wwwexample.com/"));
         assert!(!ok("https://example.com/", "https://www.example.com.evil.net/"));

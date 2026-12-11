@@ -2528,7 +2528,7 @@ async fn web_call(host: &dyn Host, name: &str, args: &str, s: &Settings, rc: &Ru
 /// A page that moved to another site is not a failure: the step says where it went, and the model may read that
 /// address (which asks for its own approval).
 fn moved_or_failed(name: &str, summary: String, e: String) -> ToolOutcome {
-    if e.contains("moved to another site") {
+    if e.starts_with("the page moved to another site: ") || e.starts_with("this page moved to another site: ") {
         ToolOutcome::ok(name, format!("{summary} (moved to another site)"), e.clone(), e)
     } else {
         ToolOutcome::err(name, summary, e)

@@ -156,7 +156,12 @@ pub fn same_site_move(from: &reqwest::Url, to: &reqwest::Url) -> bool {
     if a.parse::<std::net::IpAddr>().is_ok() || b.parse::<std::net::IpAddr>().is_ok() || a.starts_with('[') || b.starts_with('[') {
         return false;
     }
-    let twin = |x: &str, y: &str| x.strip_prefix("www.").is_some_and(|r| r == y && r.contains('.'));
+    // A trailing dot is refused (it would make "com." look like a domain); the bare name must not itself start
+    // with "www." (www.www.example.com is not www.example.com's twin).
+    if a.ends_with('.') || b.ends_with('.') {
+        return false;
+    }
+    let twin = |x: &str, y: &str| x.strip_prefix("www.").is_some_and(|r| r == y && r.contains('.') && !r.starts_with("www."));
     twin(&a, &b) || twin(&b, &a)
 }
 
@@ -181,14 +186,21 @@ impl AlwaysSites {
         self.set.lock().unwrap().iter().cloned().collect()
     }
     pub fn add(&self, origin: &str) -> Result<()> {
+        // Allowed only once saved: a failed save must not leave the site allowed for every chat.
         let mut g = self.set.lock().unwrap();
-        g.insert(origin.to_string());
-        self.write(&g)
+        let mut next = g.clone();
+        next.insert(origin.to_string());
+        self.write(&next)?;
+        *g = next;
+        Ok(())
     }
     pub fn remove(&self, origin: &str) -> Result<()> {
         let mut g = self.set.lock().unwrap();
-        g.remove(origin);
-        self.write(&g)
+        let mut next = g.clone();
+        next.remove(origin);
+        self.write(&next)?;
+        *g = next;
+        Ok(())
     }
     fn write(&self, g: &std::collections::BTreeSet<String>) -> Result<()> {
         let body = serde_json::to_vec_pretty(&g.iter().collect::<Vec<_>>())?;
@@ -856,6 +868,10 @@ mod tests {
         assert!(!crate::agent::web_free(&st, &u("http://docs.rs/serde"), false), "another scheme is another site");
         assert!(crate::agent::web_free(&st, &u("https://always.example/page"), true), "an always-allowed site reads without asking");
         assert!(!crate::agent::web_free(&st, &u("https://always.example/x?key=SECRET"), true), "a composed query still asks there");
+        // A save that fails leaves nothing allowed.
+        let bad = super::AlwaysSites::load(std::path::PathBuf::from("/nonexistent-bhai-dir/sub/web-sites.json"));
+        assert!(bad.add("https://example.com").is_err());
+        assert!(!bad.contains("https://example.com"), "not allowed unless saved");
     }
 
     #[test]
