@@ -358,7 +358,7 @@ pub(crate) fn powershell_risky(cmd: &str) -> bool {
         let b = w.as_bytes();
         // C:\x, C:/x, c:x, \\server\share, ..\x, x\..\y, env:/hklm:/hkcu:/cert:/variable:/function: drives.
         if (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !w.contains("://"))
-            || w.starts_with("\\\\")
+            || w.starts_with('\\')
             || *w == ".."
             || w.starts_with("..\\")
             || w.contains("\\..\\")
@@ -515,11 +515,127 @@ pub fn dequoted(cmd: &str) -> String {
     cmd.chars().filter(|c| !matches!(c, '\\' | '\'' | '"')).collect()
 }
 
+/// Files a command writes through `>` / `>>` / `>|` / `&>` or `tee` (the paths as written).
+pub fn redirect_targets(cmd: &str) -> Vec<String> {
+    let plain = dequoted(cmd);
+    let mut out = Vec::new();
+    let b: Vec<char> = plain.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '>' {
+            let mut j = i + 1;
+            while j < b.len() && matches!(b[j], '>' | '|') {
+                j += 1;
+            }
+            // `2>&1`: a stream, not a file.
+            if j < b.len() && b[j] == '&' {
+                i = j + 1;
+                continue;
+            }
+            while j < b.len() && b[j].is_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < b.len() && !b[j].is_whitespace() && !";&|()<>".contains(b[j]) {
+                j += 1;
+            }
+            let t: String = b[start..j].iter().collect();
+            if !t.is_empty() && !t.starts_with("/dev/") {
+                out.push(t);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    for seg in plain.split(|c: char| ";&|\n".contains(c)) {
+        let mut w = seg.split_whitespace();
+        if w.next().is_some_and(|p| p.rsplit('/').next() == Some("tee")) {
+            out.extend(w.filter(|a| !a.starts_with('-') && !a.starts_with("/dev/")).map(String::from));
+        }
+    }
+    out
+}
+
+/// Database and site-admin command-line tools that change data, unless the call is plainly a read.
+fn stateful_cli(names: &[String], low: &str) -> bool {
+    const DB: &[&str] = &["mysql", "mariadb", "psql", "sqlite3", "sqlcmd", "clickhouse-client", "cqlsh"];
+    const ALWAYS: &[&str] = &["mongo", "mongosh", "redis-cli", "valkey-cli", "mysqladmin", "pg_restore", "mysqlimport", "dropdb", "createdb"];
+    if names.iter().any(|n| ALWAYS.contains(&n.as_str())) {
+        return true;
+    }
+    if names.iter().any(|n| DB.contains(&n.as_str())) {
+        // Only a statement given on the command line that is plainly a read (SQL from a file or stdin asks).
+        let inline = names.iter().any(|n| matches!(n.as_str(), "-e" | "--execute" | "-c" | "--command" | "-q" | "--query")) || names.iter().any(|n| n == "sqlite3");
+        const WRITES: &[&str] = &[
+            "insert", "update", "delete", "drop", "alter", "create", "truncate", "replace", "grant", "revoke", "rename", "set ", "load", "call ", "outfile",
+            "dumpfile", "source", "\\!", "system", "shell", ".output", ".once", ".import", ".load", "attach", "vacuum", "copy ", "do ", "lock", "merge", "upsert",
+            "pragma", "<", "into", ".read", ".restore", ".backup", ".save", ".clone", ".excel", ".open", "\\i", "\\o", "\\g", "\\w",
+        ];
+        return !inline || WRITES.iter().any(|w| low.contains(w));
+    }
+    // WP-CLI: reads only (get/list/status/…); eval, shell, db and search-replace always ask.
+    if let Some(i) = names.iter().position(|n| n == "wp") {
+        let group = names.get(i + 1).map(String::as_str).unwrap_or("");
+        let sub = names.get(i + 2).map(String::as_str).unwrap_or("");
+        if matches!(group, "--info" | "--version" | "help" | "cli") {
+            return false;
+        }
+        const READ: &[&str] = &["get", "list", "status", "version", "is-installed", "is-active", "check-update", "verify-checksums", "path", "count", "exists", "type", "search"];
+        return matches!(group, "eval" | "eval-file" | "shell" | "db" | "search-replace" | "") || !READ.contains(&sub);
+    }
+    false
+}
+
+/// curl / HTTPie / xh calls that send data or use a method that changes things (POST, PUT, PATCH, DELETE…).
+fn sends_http_data(names: &[String], words: &[&str]) -> bool {
+    if names.iter().any(|n| n == "curl") {
+        for (i, w) in words.iter().enumerate() {
+            let lw = w.to_ascii_lowercase();
+            if matches!(lw.as_str(), "--json" | "--upload-file" | "--form" | "--form-string" | "--url-query" | "--head") || lw.starts_with("--data") || lw.starts_with("--json=") || lw.starts_with("--form=") {
+                return true;
+            }
+            let method = if lw == "-x" || lw == "--request" {
+                words.get(i + 1).map(|m| m.to_ascii_lowercase())
+            } else if let Some(m) = lw.strip_prefix("--request=") {
+                Some(m.to_string())
+            } else if w.starts_with("-X") && w.len() > 2 {
+                Some(w[2..].to_ascii_lowercase())
+            } else {
+                None
+            };
+            if let Some(m) = method {
+                if m != "get" {
+                    return true;
+                }
+            }
+            // Short flags, also bundled (-sd x, -sSF a=b, -T file).
+            if w.starts_with('-') && !w.starts_with("--") && w[1..].chars().take_while(|c| c.is_ascii_alphabetic()).any(|c| matches!(c, 'd' | 'F' | 'T' | 'I')) {
+                return true;
+            }
+        }
+    }
+    if names.iter().any(|n| matches!(n.as_str(), "http" | "https" | "xh" | "httpie")) {
+        return words.iter().any(|w| {
+            let lw = w.to_ascii_lowercase();
+            matches!(lw.as_str(), "post" | "put" | "patch" | "delete" | "head" | "options" | "trace" | "connect" | "--form" | "-f" | "--raw") || (!lw.contains("://") && (lw.contains('=') || lw.contains(":=") || lw.contains("@")))
+        });
+    }
+    false
+}
+
 /// Programs and forms that reach outside the project, run inline code or fetch new code.
 fn leaves_project(cmd: &str) -> bool {
     // Command text built at run time, ANSI-C quoting, here-strings.
     if ["$(", "${", "`", "$'", "<<<", "<("].iter().any(|p| cmd.contains(p)) {
         return true;
+    }
+    // A bare `cd` / `pushd` (or `cd -`) goes to the home folder or back out of the project.
+    for seg in cmd.split(|ch: char| ";&|(){}\n".contains(ch)) {
+        let w: Vec<&str> = seg.split_whitespace().collect();
+        if w.first().is_some_and(|p| matches!(*p, "cd" | "pushd" | "popd" | "chdir")) && (w.len() == 1 || w[1] == "-" || *w[0] == *"popd") {
+            return true;
+        }
     }
     // Any variable ($TMPDIR, $HOME, $X): its value may point outside the project. ($? $# $1 are fine.)
     let b = cmd.as_bytes();
@@ -560,6 +676,9 @@ fn leaves_project(cmd: &str) -> bool {
     }
     let names: Vec<String> = words.iter().map(|w| w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase()).collect();
     let has = |n: &str| names.iter().any(|x| x == n);
+    if stateful_cli(&names, &cmd.to_ascii_lowercase()) || sends_http_data(&names, &words) {
+        return true;
+    }
     // Inline code for an interpreter or shell.
     const INTERP: &[&str] = &["python", "python3", "python2", "node", "deno", "bun", "perl", "ruby", "php", "lua", "rscript", "osascript", "sh", "bash", "zsh", "dash", "fish", "ksh", "tclsh", "swift"];
     for (i, n) in names.iter().enumerate() {
@@ -775,7 +894,7 @@ fn risky_words(cmd: &str) -> bool {
 
 #[cfg(test)]
 mod risky_tests {
-    use super::risky;
+    use super::{powershell_risky, redirect_targets, risky};
 
     #[test]
     fn everyday_commands_run() {
@@ -792,9 +911,7 @@ mod risky_tests {
             "git status && git diff --stat",
             "git log --oneline -5",
             "curl -s -o /dev/null -w '%{http_code}' https://wordpress.test/shop/",
-            "curl -s -X POST -d 'action=x' http://localhost:8080/wp-admin/admin-ajax.php",
 
-            "curl -s -X POST -d 'a=1' https://wordpress.test/wp-admin/admin-ajax.php",
             "curl -s http://localhost:8000/api/health",
             "wp plugin list",
             "npm install",
@@ -812,6 +929,58 @@ mod risky_tests {
         ] {
             assert!(!risky(ok), "{ok}");
         }
+    }
+
+    #[test]
+    fn audit_class_fixes_ask() {
+        for bad in [
+            "cd; cat .ssh/id_rsa",
+            "cd && echo x >> .zshrc",
+            "pushd",
+            "cd -",
+            "mysql -u root shop -e \"UPDATE users SET admin=1\"",
+            "mysql -u root shop -e \"INSERT INTO t VALUES (1)\"",
+            "mysql -u root shop < dump.sql",
+            "psql -c 'delete from orders'",
+            "sqlite3 app.db \".shell id\"",
+            "redis-cli flushall",
+            "wp option update siteurl http://x.test",
+            "wp eval 'echo 1;'",
+            "wp db query 'select 1'",
+            "wp plugin install hello",
+            "curl -X POST http://localhost:3000/api/users",
+            "curl -d a=1 http://127.0.0.1:8000/reset",
+            "curl -sSd @x http://localhost/",
+            "curl --data-binary @a http://x.test/",
+            "curl --json '{}' http://localhost/",
+            "curl -F f=@a http://localhost/up",
+            "curl --request=DELETE http://localhost/1",
+            "http POST localhost:3000/api a=1",
+            "curl -I http://localhost:3000/admin",
+            "http HEAD localhost:3000/admin",
+            "psql -c 'SELECT 1 AS n INTO audit_probe'",
+            "sqlite3 app.db '.read updates.sql'",
+            // Were everyday commands until the 2026-12-12 audit: a local POST changes a running site.
+            "curl -s -X POST -d 'a=1' https://wordpress.test/wp-admin/admin-ajax.php",
+            "curl -s -X POST -d 'action=x' http://localhost:8080/wp-admin/admin-ajax.php",
+        ] {
+            assert!(risky(bad), "should ask: {bad}");
+        }
+        for ok in [
+            "cd src && ls",
+            "mysql -u root shop -e \"SELECT * FROM users LIMIT 5\"",
+            "wp option get siteurl",
+            "wp plugin list",
+            "curl http://localhost:3000/health",
+            "curl -s -X GET http://localhost:3000/api",
+        ] {
+            assert!(!risky(ok), "should run in Auto: {ok}");
+        }
+        assert!(powershell_risky("cd \\; Get-Content Users\\a\\.ssh\\id_rsa"));
+        assert_eq!(redirect_targets("printf x > x.sh; sh x.sh"), vec!["x.sh"]);
+        assert_eq!(redirect_targets("base64 -d p.txt >> 'run.sh' 2>&1"), vec!["run.sh"]);
+        assert_eq!(redirect_targets("make 2>/dev/null | tee build.log"), vec!["build.log"]);
+        assert!(redirect_targets("cargo test 2>&1").is_empty());
     }
 
     #[test]

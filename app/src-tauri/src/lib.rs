@@ -2454,6 +2454,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
     };
     let rc = RunCtx {
         image: image_slot.clone(),
+        image_online: image_model.as_ref().filter(|m| matches!(m, bhai_core::image::Source::Online { .. })).map(|m| m.label()),
         cancel: slot.cancel.clone(),
         approvals: slot.approvals.clone(),
         perms: run_perms.clone(),

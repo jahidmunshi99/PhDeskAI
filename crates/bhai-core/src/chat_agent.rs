@@ -62,6 +62,10 @@ pub struct Outcome {
 pub async fn run(host: Arc<dyn Host>, mut chat: Chat, project: Option<Project>, rc: RunCtx, usage: Arc<crate::usage::Ledger>) -> Chat {
     let from = chat.messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
     chat.suggest = None;
+    // Outside text from earlier answers (also after a restart): web searches, and BHAI's own tools that bring it.
+    if chat.messages.iter().any(|m| m.tool.as_ref().is_some_and(|t| t.summary.starts_with("Searched the web:") || crate::agent::brings_outside_text(&t.name))) {
+        rc.sites.lock().unwrap().outside_text = true;
+    }
     let res = run_inner(host.as_ref(), &mut chat, project, &rc, &usage).await;
     host.emit(Event::Progress { text: String::new() });
     if let Err(e) = res {
@@ -579,12 +583,19 @@ async fn decide_command(host: &dyn Host, rc: &RunCtx, level: Level, who: &str, c
             _ => Decision::Deny("Commands need their own approval.".into()),
         };
     }
+    // The same Auto rules as BHAI's own model: everything asks once outside text is in, and so does running a
+    // file this chat wrote.
+    let risky = risky || crate::agent::auto_must_ask(rc, check) || crate::agent::auto_must_ask(rc, command);
     let auto = || rc.perms.bypass.load(Ordering::SeqCst) || (!risky && rc.perms.commands.load(Ordering::SeqCst));
     if auto() {
+        crate::agent::note_redirects(rc, check);
         return Decision::Allow;
     }
     match ask(host, rc, "command", &format!("{who}: {summary}"), None, Some(command.to_string()), &auto).await {
-        Decision::Allow => Decision::Allow,
+        Decision::Allow => {
+            crate::agent::note_redirects(rc, check);
+            Decision::Allow
+        }
         Decision::Deny(r) => Decision::Deny(r),
         // "Allow all edits" never covers commands.
         _ => Decision::Deny("Commands need their own approval.".into()),
@@ -593,23 +604,32 @@ async fn decide_command(host: &dyn Host, rc: &RunCtx, level: Level, who: &str, c
 
 /// A file change the other AI wants, judged like BHAI's own edits. `special`: a protected file (git hooks,
 /// editor tasks, executables…) that always asks except in Bypass.
-async fn decide_edit(host: &dyn Host, rc: &RunCtx, level: Level, summary: &str, diff: String, special: bool) -> Decision {
+async fn decide_edit(host: &dyn Host, rc: &RunCtx, level: Level, summary: &str, diff: String, special: bool, paths: &[String]) -> Decision {
     if level != Level::Work {
         return Decision::Deny("This chat is read-only: switch the permission menu to a level that may edit.".into());
     }
     let covered = || rc.perms.bypass.load(Ordering::SeqCst) || (!special && rc.perms.edits.load(Ordering::SeqCst));
-    if covered() {
-        return Decision::Allow;
-    }
-    match ask(host, rc, "edit", summary, Some(diff), None, &covered).await {
-        Decision::AllowAllEdits => {
-            rc.perms.edits.store(true, Ordering::SeqCst);
-            host.emit(Event::Notice { text: "Edits in this chat now apply without asking (Accept edits).".into() });
-            Decision::Allow
+    let d = if covered() {
+        Decision::Allow
+    } else {
+        match ask(host, rc, "edit", summary, Some(diff), None, &covered).await {
+            Decision::AllowAllEdits => {
+                rc.perms.edits.store(true, Ordering::SeqCst);
+                host.emit(Event::Notice { text: "Edits in this chat now apply without asking (Accept edits).".into() });
+                Decision::Allow
+            }
+            Decision::AllowSite => Decision::Allow,
+            d => d,
         }
-        Decision::AllowSite => Decision::Allow,
-        d => d,
+    };
+    // Files this AI changes count as written by the chat: running them later asks in Auto.
+    if matches!(d, Decision::Allow | Decision::AllowAlways) {
+        let mut st = rc.sites.lock().unwrap();
+        for p in paths {
+            st.written.insert(p.trim_start_matches("./").to_string());
+        }
     }
+    d
 }
 
 fn first_line(s: &str, n: usize) -> String {
@@ -760,7 +780,7 @@ async fn claude_permission(host: &dyn Host, rc: &RunCtx, root: &Roots, level: Le
             let diff = crate::tools::unified_diff(&rel, &old, &new);
             let special = crate::tools::needs_own_approval(&rel, &abs);
             let verb = if tool == "Write" && !abs.exists() { "Create" } else { "Edit" };
-            match decide_edit(host, rc, level, &format!("Claude Code: {verb} {rel}"), diff, special).await {
+            match decide_edit(host, rc, level, &format!("Claude Code: {verb} {rel}"), diff, special, std::slice::from_ref(&rel)).await {
                 // The approval is for the diff that was shown: refuse if the file changed while the card was open.
                 // …and if the path now leads somewhere else (a link repointed while the card was open).
                 Decision::Allow if in_project(root, &fp, true).map(|(_, a)| a) != Some(abs.clone()) => {
@@ -1238,7 +1258,7 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                         Some(r) => Decision::Deny(r),
                         None => {
                             names.dedup();
-                            decide_edit(host, rc, level, &format!("Codex: Edit {}", names.join(", ")), diff.clone(), special).await
+                            decide_edit(host, rc, level, &format!("Codex: Edit {}", names.join(", ")), diff.clone(), special, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).await
                         }
                     };
                     if let Decision::Deny(r) = &d {
@@ -1304,6 +1324,8 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                         }
                     }
                     "webSearch" if done => {
+                        // Search results are outside text: from here on Auto asks for every command.
+                        rc.sites.lock().unwrap().outside_text = true;
                         let q = item.get("query").and_then(Value::as_str).unwrap_or("").to_string();
                         steps.start(host, chat, &id, "search", format!("Searched the web: {}", first_line(&q, 80)), json!({ "query": q }));
                         steps.finish(host, chat, &id, true, "");
@@ -1629,7 +1651,7 @@ async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, r
                         if diff.len() > 300_000 {
                             Decision::Deny("This change is too large to show for approval.".into())
                         } else {
-                            match decide_edit(host, rc, level, &format!("Gemini: Edit {}", names.join(", ")), diff.clone(), special).await {
+                            match decide_edit(host, rc, level, &format!("Gemini: Edit {}", names.join(", ")), diff.clone(), special, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).await {
                                 // The approval is for what was shown: refuse if a file changed while the card was open,
                                 // or a path Gemini named now leads elsewhere (a link repointed): checked again from its request.
                                 Decision::Allow if gemini_changes(root, &tc).ok().map(|again| again.iter().map(|c| (&c.1, &c.2)).eq(ch.iter().map(|c| (&c.1, &c.2)))) != Some(true) => {

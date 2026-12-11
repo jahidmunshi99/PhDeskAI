@@ -77,26 +77,69 @@ fn allowed_url(u: &Url) -> bool {
 }
 
 fn parse_allowed(s: &str, what: &str) -> Result<Url> {
+    parse_for(s, what, true)
+}
+
+/// Whether a URL names this computer or the local network ("localhost", 127.0.0.1, 10.x, 192.168.x, fe80::…).
+fn private_host(u: &Url) -> bool {
+    let Some(h) = u.host_str() else { return true };
+    let h = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    match h.parse::<std::net::IpAddr>() {
+        Ok(ip) => !crate::web::public_ip(ip),
+        Err(_) => h == "localhost" || h.ends_with(".localhost"),
+    }
+}
+
+/// `local`: the connector itself is on this computer or the local network, so its sign-in may be too. For a
+/// connector on the internet, every sign-in address (from its own metadata, which it controls) must be public.
+fn allowed_for(u: &Url, local: bool) -> bool {
+    allowed_url(u) && (local || !private_host(u))
+}
+
+fn parse_for(s: &str, what: &str, local: bool) -> Result<Url> {
     let u = Url::parse(s.trim()).map_err(|_| Error::msg(format!("The {what} address is not a valid web address.")))?;
     if !allowed_url(&u) {
         return Err(Error::msg(format!("The {what} address must use https; refused for safety.")));
     }
+    if !local && private_host(&u) {
+        return Err(Error::msg(format!("The {what} address points to this computer or the local network, but the connector is on the internet; refused for safety.")));
+    }
     Ok(u)
 }
 
-fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+/// Name lookups for a connector on the internet: only public addresses (a name that leads to this computer or
+/// the local network is refused, also after a redirect).
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() || addrs.iter().any(|a| !crate::web::public_ip(a.ip())) {
+                return Err(format!("{host} points to a local or private address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn client_for(local: bool) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
         .no_proxy()
         .timeout(REQ_TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() >= 5 || !allowed_url(a.url()) {
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
+            if a.previous().len() >= 5 || !allowed_for(a.url(), local) {
                 a.stop()
             } else {
                 a.follow()
             }
-        }))
-        .build()
+        }));
+    if !local {
+        b = b.dns_resolver(std::sync::Arc::new(PublicOnly));
+    }
+    b.build()
         .map_err(|_| Error::msg("Could not set up the network connection for sign-in."))
 }
 
@@ -120,9 +163,9 @@ async fn read_limited(mut resp: reqwest::Response) -> Result<Vec<u8>> {
 }
 
 /// GET a JSON document; None for any failure (missing, not JSON, wrong status).
-async fn get_json(c: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
+async fn get_json(c: &reqwest::Client, url: &str, local: bool) -> Option<serde_json::Value> {
     let u = Url::parse(url).ok()?;
-    if !allowed_url(&u) {
+    if !allowed_for(&u, local) {
         return None;
     }
     let resp = c.get(u).header("Accept", "application/json").header("MCP-Protocol-Version", "2025-06-18").send().await.ok()?;
@@ -220,7 +263,7 @@ struct AuthServer {
     registration_endpoint: Option<Url>,
 }
 
-fn as_from_metadata(v: &serde_json::Value) -> Result<AuthServer> {
+fn as_from_metadata(v: &serde_json::Value, local: bool) -> Result<AuthServer> {
     let auth = str_field(v, "authorization_endpoint")
         .ok_or_else(|| Error::msg("The sign-in server did not say where to sign in."))?;
     let token =
@@ -231,25 +274,25 @@ fn as_from_metadata(v: &serde_json::Value) -> Result<AuthServer> {
         }
     }
     let registration = match str_field(v, "registration_endpoint") {
-        Some(r) => Some(parse_allowed(&r, "registration")?),
+        Some(r) => Some(parse_for(&r, "registration", local)?),
         None => None,
     };
     Ok(AuthServer {
-        authorization_endpoint: parse_allowed(&auth, "sign-in page")?,
-        token_endpoint: parse_allowed(&token, "token")?,
+        authorization_endpoint: parse_for(&auth, "sign-in page", local)?,
+        token_endpoint: parse_for(&token, "token", local)?,
         registration_endpoint: registration,
     })
 }
 
 /// Authorization server metadata: RFC 8414 (path inserted), then OpenID (path inserted, then path appended).
-async fn discover_as(c: &reqwest::Client, issuer: &Url) -> Option<serde_json::Value> {
+async fn discover_as(c: &reqwest::Client, issuer: &Url, local: bool) -> Option<serde_json::Value> {
     let mut urls = vec![well_known(issuer, "oauth-authorization-server"), well_known(issuer, "openid-configuration")];
     let path = issuer.path().trim_end_matches('/');
     if !path.is_empty() {
         urls.push(format!("{}{}/.well-known/openid-configuration", issuer.origin().ascii_serialization(), path));
     }
     for u in urls {
-        if let Some(v) = get_json(c, &u).await {
+        if let Some(v) = get_json(c, &u, local).await {
             return Some(v);
         }
     }
@@ -434,7 +477,8 @@ pub async fn sign_in(
     cancel: &CancellationToken,
 ) -> Result<Tokens> {
     let mcp = parse_allowed(mcp_url, "server")?;
-    let c = client()?;
+    let local = private_host(&mcp);
+    let c = client_for(local)?;
     let mut resource = canonical_resource(&mcp);
 
     // 1. Protected resource metadata.
@@ -452,7 +496,7 @@ pub async fn sign_in(
         if cancel.is_cancelled() {
             return Err(Error::msg("Sign-in was cancelled."));
         }
-        if let Some(v) = get_json(&c, u).await {
+        if let Some(v) = get_json(&c, u, local).await {
             prm = Some(v);
             break;
         }
@@ -463,7 +507,7 @@ pub async fn sign_in(
     if let Some(p) = &prm {
         if let Some(first) = p.get("authorization_servers").and_then(|a| a.as_array()).and_then(|a| a.first()) {
             if let Some(s) = first.as_str() {
-                issuer = Some(parse_allowed(s, "sign-in server")?);
+                issuer = Some(parse_for(s, "sign-in server", local)?);
             }
         }
         if scope.is_none() {
@@ -490,8 +534,8 @@ pub async fn sign_in(
     let issuer = issuer.unwrap_or_else(|| {
         Url::parse(&format!("{}/", mcp.origin().ascii_serialization())).unwrap_or_else(|_| mcp.clone())
     });
-    let asm = match discover_as(&c, &issuer).await {
-        Some(v) => as_from_metadata(&v)?,
+    let asm = match discover_as(&c, &issuer, local).await {
+        Some(v) => as_from_metadata(&v, local)?,
         None if fallback => {
             // Older MCP servers: default endpoints on the server's own origin.
             let o = mcp.origin().ascii_serialization();
@@ -599,8 +643,11 @@ pub async fn refresh(t: &Tokens) -> Result<Tokens> {
     let Some(rt) = t.refresh_token.as_deref().filter(|s| !s.is_empty()) else {
         return Err(Error::msg("The sign-in has expired. Sign in again."));
     };
-    let endpoint = parse_allowed(&t.token_endpoint, "token")?;
-    let c = client()?;
+    // Local only when the connector itself is local (a sign-in saved before this check could pair an internet
+    // connector with a loopback token address: refused).
+    let local = Url::parse(&t.resource).is_ok_and(|r| private_host(&r));
+    let endpoint = parse_for(&t.token_endpoint, "token", local)?;
+    let c = client_for(local)?;
     let mut form: Vec<(&str, &str)> =
         vec![("grant_type", "refresh_token"), ("refresh_token", rt), ("client_id", &t.client_id), ("resource", &t.resource)];
     if let Some(s) = &t.client_secret {
@@ -623,6 +670,19 @@ pub async fn refresh(t: &Tokens) -> Result<Tokens> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn internet_connector_sign_in_stays_on_the_internet() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        for private in ["http://127.0.0.1:8080/x", "https://10.0.0.5/meta", "https://192.168.1.1/", "https://[::1]/", "https://localhost/", "https://169.254.169.254/latest"] {
+            assert!(private_host(&u(private)), "{private}");
+            assert!(!allowed_for(&u(private), false), "remote connector may not reach {private}");
+        }
+        assert!(allowed_for(&u("http://127.0.0.1:8080/x"), true), "a local connector signs in locally");
+        assert!(allowed_for(&u("https://auth.example.com/.well-known/x"), false));
+        assert!(parse_for("https://10.1.2.3/token", "token", false).is_err());
+        assert!(parse_for("https://auth.example.com/token", "token", false).is_ok());
+    }
 
     #[test]
     fn pkce_rfc7636_example() {

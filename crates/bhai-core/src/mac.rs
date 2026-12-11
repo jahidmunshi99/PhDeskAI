@@ -592,6 +592,7 @@ mod tests {
             chrome_sites: Default::default(),
             last_browser: Default::default(),
             image: None,
+            image_online: None,
             tasks: None,
             devservers: None,
             memory: None,
