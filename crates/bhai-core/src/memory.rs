@@ -24,6 +24,8 @@ use crate::{Error, Result};
 
 /// One lock for skill saves and undos (see `save_skill_stamped`).
 static SKILL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One lock for changes to the on/off list.
+static OFF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Longest memory body / skill text kept.
 pub const MAX_MEMORY: usize = 4_000;
 /// The project memory that holds the handoff note, and the heading another AI writes it under.
@@ -92,6 +94,8 @@ pub struct Memory {
     pub kind: String,
     pub body: String,
     pub updated: i64,
+    /// Unticked by the user: kept, but not given to the AI.
+    pub off: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +105,8 @@ pub struct Skill {
     pub description: String,
     pub body: String,
     pub updated: i64,
+    /// Unticked by the user: kept, but not given to the AI and not offered as /name.
+    pub off: bool,
 }
 
 /// `name` as a safe file name: lowercase a-z, 0-9 and dashes, at most 60 characters.
@@ -220,8 +226,48 @@ impl MemoryStore {
 
     // ------------------------------------------------------------ memory
 
+    // ------------------------------------------------------------ on/off (the user's tick boxes)
+
+    fn off_path(&self) -> PathBuf {
+        self.root.join("memory").join("off.json")
+    }
+
+    fn off_key(what: &str, scope: &Scope, project: Option<&str>, name: &str) -> String {
+        match scope {
+            Scope::Global => format!("{what}|global|{name}"),
+            Scope::Project => format!("{what}|project:{}|{name}", project.unwrap_or("")),
+        }
+    }
+
+    /// The unticked memories and skills. A missing or damaged file means everything is on.
+    fn off_set(&self) -> std::collections::HashSet<String> {
+        fs::read(self.off_path()).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).unwrap_or_default().into_iter().collect()
+    }
+
+    /// Ticks (on) or unticks (off) a memory or skill. `what` is "memory" or "skill".
+    pub fn set_off(&self, what: &str, scope: &Scope, project: Option<&str>, name: &str, off: bool) -> Result<()> {
+        if what != "memory" && what != "skill" {
+            return Err(Error::msg("bad kind"));
+        }
+        let name = slug(name).ok_or_else(|| Error::msg("bad name"))?;
+        self.dir(what, scope, project)?; // checks the project id
+        let _g = OFF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self.off_set();
+        let key = Self::off_key(what, scope, project, &name);
+        if off {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+        let mut v: Vec<String> = set.into_iter().collect();
+        v.sort();
+        make_private_dir(&self.root.join("memory"))?;
+        write_private(&self.off_path(), serde_json::to_string_pretty(&v)?.as_bytes())
+    }
+
     pub fn memories(&self, scope: &Scope, project: Option<&str>) -> Vec<Memory> {
         let Ok(dir) = self.dir("memory", scope, project) else { return vec![] };
+        let offs = self.off_set();
         let mut out = vec![];
         let Ok(rd) = fs::read_dir(&dir) else { return out };
         for e in rd.flatten().take(MAX_ENTRIES) {
@@ -239,6 +285,7 @@ impl MemoryStore {
                 kind: get(&kv, "type").unwrap_or("note").to_string(),
                 body: cap(&body, MAX_MEMORY),
                 updated: mtime(&p),
+                off: offs.contains(&Self::off_key("memory", scope, project, stem)),
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -246,11 +293,13 @@ impl MemoryStore {
     }
 
     /// Global then project memories.
+    /// The memories the AI uses (unticked ones left out).
     pub fn all_memories(&self, project: Option<&str>) -> Vec<Memory> {
         let mut v = self.memories(&Scope::Global, None);
         if project.is_some() {
             v.extend(self.memories(&Scope::Project, project));
         }
+        v.retain(|m| !m.off);
         v
     }
 
@@ -319,7 +368,11 @@ impl MemoryStore {
         let dir = self.dir("memory", scope, project)?;
         let _ = fs::remove_file(dir.join(format!("{name}.md.prev")));
         match fs::remove_file(dir.join(format!("{name}.md"))) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                // A later memory with this name starts ticked.
+                let _ = self.set_off("memory", scope, project, &name, false);
+                Ok(true)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -342,6 +395,7 @@ impl MemoryStore {
 
     pub fn skills(&self, scope: &Scope, project: Option<&str>) -> Vec<Skill> {
         let Ok(dir) = self.dir("skills", scope, project) else { return vec![] };
+        let offs = self.off_set();
         let mut out = vec![];
         let Ok(rd) = fs::read_dir(&dir) else { return out };
         for e in rd.flatten().take(MAX_ENTRIES) {
@@ -359,6 +413,7 @@ impl MemoryStore {
                 description: get(&kv, "description").unwrap_or("").to_string(),
                 body: cap(&body, MAX_SKILL),
                 updated: mtime(&f),
+                off: offs.contains(&Self::off_key("skill", scope, project, n)),
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -373,6 +428,8 @@ impl MemoryStore {
             v.retain(|g| !proj.iter().any(|p| p.name == g.name));
             v.extend(proj);
         }
+        // The AI and /name only get the ticked ones.
+        v.retain(|k| !k.off);
         v
     }
 
@@ -446,6 +503,7 @@ impl MemoryStore {
         // Only BHAI's own skill folders, and only what BHAI wrote there.
         let _ = fs::remove_file(dir.join("SKILL.md"));
         let _ = fs::remove_dir(&dir);
+        let _ = self.set_off("skill", scope, project, &name, false);
         Ok(())
     }
 
@@ -539,7 +597,7 @@ impl MemoryStore {
     /// What the system prompt says about memory and skills.
     /// The project's handoff note: where the work stands, for whichever AI comes next.
     pub fn handoff(&self, project: &str) -> Option<String> {
-        self.memories(&Scope::Project, Some(project)).into_iter().find(|m| m.name == HANDOFF).map(|m| m.body).filter(|b| !b.trim().is_empty())
+        self.memories(&Scope::Project, Some(project)).into_iter().find(|m| m.name == HANDOFF && !m.off).map(|m| m.body).filter(|b| !b.trim().is_empty())
     }
 
     /// Whether this project's handoff note is rewritten without asking after work that changed things
@@ -777,6 +835,31 @@ mod tests {
             let dirs: Vec<PathBuf> = crate::import::scan_skills(from).into_iter().map(|s| s.dir).collect();
             self.import_skill_dirs(&dirs, scope, project)
         }
+    }
+
+    #[test]
+    fn unticked_memories_and_skills_are_kept_but_not_used() {
+        let d = std::env::temp_dir().join(format!("bhai-off-{}", crate::new_id()));
+        let m = MemoryStore::new(&d);
+        m.save_memory(&Scope::Global, None, "style", "how", "feedback", "short replies").unwrap();
+        m.save_memory(&Scope::Global, None, "other", "x", "feedback", "y").unwrap();
+        m.save_skill(&Scope::Global, None, "ship", "release", "steps").unwrap();
+        m.set_off("memory", &Scope::Global, None, "style", true).unwrap();
+        m.set_off("skill", &Scope::Global, None, "ship", true).unwrap();
+        // Still listed (for the tick boxes), not given to the AI or to /ship.
+        assert!(m.memories(&Scope::Global, None).iter().any(|x| x.name == "style" && x.off));
+        assert!(!m.all_memories(None).iter().any(|x| x.name == "style"));
+        assert!(!m.prompt_section(None).contains("short replies") && !m.prompt_section(None).contains("ship"));
+        assert!(m.find_skill(None, "ship").is_none());
+        // Ticked again: back in use.
+        m.set_off("skill", &Scope::Global, None, "ship", false).unwrap();
+        assert!(m.find_skill(None, "ship").is_some());
+        // A deleted then re-made memory starts ticked.
+        m.delete_memory(&Scope::Global, None, "style").unwrap();
+        m.save_memory(&Scope::Global, None, "style", "how", "feedback", "again").unwrap();
+        assert!(m.all_memories(None).iter().any(|x| x.name == "style"));
+        assert!(m.set_off("other-kind", &Scope::Global, None, "x", true).is_err());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

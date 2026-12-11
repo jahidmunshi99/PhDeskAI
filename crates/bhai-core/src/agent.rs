@@ -2392,6 +2392,10 @@ async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&s
                     return ToolOutcome::denied(name, format!("Memory not deleted: {shown}"), &r);
                 }
             }
+            // Unticked memories are not the AI's to see, so not its to delete either.
+            if !m.all_memories(project).iter().any(|x| x.scope == scope && Some(x.name.as_str()) == crate::memory::slug(&n).as_deref()) {
+                return ToolOutcome::err(name, format!("Delete memory: {n}"), "no memory with that name in that scope".into());
+            }
             match m.delete_memory(&scope, project, &n) {
                 Ok(true) => ToolOutcome::ok(name, format!("Deleted memory: {n}"), "Deleted.".into(), String::new()),
                 Ok(false) => ToolOutcome::err(name, format!("Delete memory: {n}"), "no memory with that name in that scope".into()),

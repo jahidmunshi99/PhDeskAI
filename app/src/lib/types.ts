@@ -205,8 +205,8 @@ export interface TaskView {
 export type PanelKind = "browser" | "changes" | "files" | "terminal" | "side" | "tasks";
 
 export type MemScope = "global" | "project";
-export interface MemoryItem { scope: MemScope; name: string; description: string; kind: string; body: string; updated: number }
-export interface SkillItem { scope: MemScope; name: string; description: string; body: string; updated: number }
+export interface MemoryItem { scope: MemScope; name: string; description: string; kind: string; body: string; updated: number; off: boolean }
+export interface SkillItem { scope: MemScope; name: string; description: string; body: string; updated: number; off: boolean }
 
 export interface ServerItem { name: string; host: string; port: number; user: string; key: string | null; note: string }
 export interface SshKey { path: string; label: string; public: string | null; bhai: boolean }

@@ -48,6 +48,7 @@ export const api = {
   backupCreate: (password: string) => invoke<[string, { files: number; bytes: number }] | null>("backup_create", { password }),
   backupStage: (password: string) => invoke<{ files: number; bytes: number } | null>("backup_stage", { password }),
   appRestart: () => invoke<void>("app_restart"),
+  memorySetOff: (scope: MemScope, projectId: string | null, what: "memory" | "skill", name: string, off: boolean) => invoke<void>("memory_set_off", { scope, projectId, what, name, off }),
   skillUndo: (scope: MemScope, projectId: string | null, name: string, stamp: string | null) => invoke<void>("skill_undo", { scope, projectId, name, stamp }),
   memoryUndo: (scope: MemScope, projectId: string | null, name: string, stamp: string | null) => invoke<void>("memory_undo", { scope, projectId, name, stamp }),
   skillSave: (scope: MemScope, projectId: string | null, name: string, description: string, body: string) => invoke<string>("skill_save", { scope, projectId, name, description, body }),

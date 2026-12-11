@@ -53,6 +53,18 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
     }
   }
 
+  async function setOn(what: "memory" | "skill", name: string, on: boolean) {
+    // Shown at once; the list is re-read from disk afterwards.
+    if (what === "memory") setMems((l) => l.map((m) => (m.name === name ? { ...m, off: !on } : m)));
+    else setSkills((l) => l.map((k) => (k.name === name ? { ...k, off: !on } : k)));
+    try {
+      await api.memorySetOff(scope, pid, what, name, !on);
+    } catch (e) {
+      onError(errText(e));
+    }
+    load();
+  }
+
   async function importSkills() {
     try {
       const r = await api.skillImportScan(scope, pid);
@@ -249,12 +261,18 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
               </>
             )}
           </div>
+          {(tab === "memory" ? mems : skills).length > 0 && (
+            <p className="small muted mem-count">
+              {(tab === "memory" ? mems : skills).filter((x) => !x.off).length} of {(tab === "memory" ? mems : skills).length} in use · untick one to keep it without BHAI using it
+            </p>
+          )}
           <ul className="mem-list">
             {tab === "memory" && mems.length === 0 && <li className="small muted pad">No memories here yet.</li>}
             {tab === "skills" && skills.length === 0 && <li className="small muted pad">No skills here yet.</li>}
             {tab === "memory" &&
               mems.map((m) => (
-                <li key={m.name} className="mem-row">
+                <li key={m.name} className={`mem-row ${m.off ? "off" : ""}`}>
+                  <label className="mem-on-box"><input type="checkbox" className="mem-on" checked={!m.off} aria-label={`Use ${m.name}`} title={m.off ? "Not used: tick to use it again" : "In use: untick to keep it without using it"} onChange={(e) => void setOn("memory", m.name, e.target.checked)} /></label>
                   <div className="mem-text">
                     <span className="mem-name">
                       {m.name} <span className="mem-kind">{KINDS.find((k) => k.v === m.kind)?.label ?? m.kind}</span>
@@ -271,7 +289,8 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
               ))}
             {tab === "skills" &&
               skills.map((k) => (
-                <li key={k.name} className="mem-row">
+                <li key={k.name} className={`mem-row ${k.off ? "off" : ""}`}>
+                  <label className="mem-on-box"><input type="checkbox" className="mem-on" checked={!k.off} aria-label={`Use /${k.name}`} title={k.off ? "Not used: tick to use it again" : "In use: untick to keep it without using it"} onChange={(e) => void setOn("skill", k.name, e.target.checked)} /></label>
                   <div className="mem-text">
                     <span className="mem-name">/{k.name}</span>
                     <span className="small muted mem-desc">{k.description}</span>

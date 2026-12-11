@@ -847,3 +847,7 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 .backup-section .row-gap { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.mem-on-box { flex: none; display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; cursor: pointer; }
+.mem-row .mem-on { width: 16px; height: 16px; margin: 0; cursor: pointer; }
+.mem-row.off .mem-text { opacity: 0.5; }
+.mem-count { margin: 4px 0 2px; }

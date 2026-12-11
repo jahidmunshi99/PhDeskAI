@@ -1014,6 +1014,13 @@ fn memory_list(state: State<'_, AppState>, scope: String, project_id: Option<Str
     Ok(MemoryLists { memories: state.memory.memories(&sc, p.as_deref()), skills: state.memory.skills(&sc, p.as_deref()) })
 }
 
+/// The tick box on a memory or skill: unticked = kept, but not given to the AI.
+#[tauri::command]
+fn memory_set_off(state: State<'_, AppState>, scope: String, project_id: Option<String>, what: String, name: String, off: bool) -> CmdResult<()> {
+    let p = scope_project(&state, &scope, project_id)?;
+    state.memory.set_off(&what, &scope_of(&scope), p.as_deref(), &name, off).map_err(e2s)
+}
+
 #[tauri::command]
 fn memory_save(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, description: String, kind: String, body: String) -> CmdResult<String> {
     let p = scope_project(&state, &scope, project_id)?;
@@ -3017,6 +3024,7 @@ pub fn run() {
             app_restart,
             memory_list,
             memory_save,
+            memory_set_off,
             skill_undo,
             memory_delete,
             memory_undo,
