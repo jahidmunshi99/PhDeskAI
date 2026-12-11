@@ -136,7 +136,7 @@ function Test-Deps([string]$File, [string]$AlsoAllowed = '^$') {
     }
     if ($bad) { Fail "$(Split-Path $File -Leaf) needs DLLs BHAI does not ship: $($bad -join ', ')" }
 }
-$Shipped = '^(vulkan-1|msvcp140(_\d+|_atomic_wait|_codecvt_ids)?|vcruntime140(_1)?|llama|llama-common|ggml|ggml-base|mtmd)\.dll$'
+$Shipped = '^(vulkan-1|msvcp140(_\d+|_atomic_wait|_codecvt_ids)?|vcruntime140(_1)?|llama|llama-common|llama-server-impl|ggml|ggml-base|mtmd)\.dll$'
 
 # ---- Vulkan build toolchain: headers, SPIR-V headers, loader, glslc (pinned; cached by marker) ----
 $VkTag = Pin VULKAN_SDK_TAG; $ShadercCommit = Pin SHADERC_COMMIT

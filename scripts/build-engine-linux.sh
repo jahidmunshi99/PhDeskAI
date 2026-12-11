@@ -146,8 +146,8 @@ for need in libllama.so libggml.so libggml-base.so libggml-vulkan.so; do
   ls "$LIBS/$need"* >/dev/null 2>&1 || die "llama.cpp build lacks $need"
 done
 ls "$LIBS"/libggml-cpu-*.so >/dev/null 2>&1 || die "llama.cpp build lacks the CPU backends"
-check_deps "$OUT/llama-server-$TRIPLE" '^lib(llama|llama-common|ggml|ggml-base|mtmd)\.so(\.[0-9]+)*$|^libstdc\+\+\.so\.6$'
-for f in "$LIBS"/*; do check_deps "$f" '^lib(llama|llama-common|ggml|ggml-base|mtmd)\.so(\.[0-9]+)*$|^libstdc\+\+\.so\.6$'; done
+check_deps "$OUT/llama-server-$TRIPLE" '^lib(llama|llama-common|llama-server-impl|ggml|ggml-base|mtmd)\.so(\.[0-9]+)*$|^libstdc\+\+\.so\.6$'
+for f in "$LIBS"/*; do check_deps "$f" '^lib(llama|llama-common|llama-server-impl|ggml|ggml-base|mtmd)\.so(\.[0-9]+)*$|^libstdc\+\+\.so\.6$'; done
 echo "engine: $OUT/llama-server-$TRIPLE + $(find "$LIBS" -name '*.so*' | wc -l) libraries ($LLAMA_TAG)"
 
 # ---- whisper.cpp (voice input): static whisper-cli + whisper-quantize, Vulkan inside ----
