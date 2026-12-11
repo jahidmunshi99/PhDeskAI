@@ -714,6 +714,10 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mem-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 .mem-list { list-style: none; margin: 0; padding: 0; max-height: min(52vh, 460px); overflow: auto; border-top: 1px solid var(--line); }
 .mem-row { display: flex; align-items: center; gap: 4px; padding: 8px 4px; border-bottom: 1px solid var(--line); min-width: 0; }
+.mem-pick-li { list-style: none; }
+.mem-pick { gap: 10px; cursor: pointer; min-height: 36px; }
+.mem-pick input { flex: none; width: 16px; height: 16px; }
+.mem-pick-src { padding: 10px 4px 4px; font-weight: 600; color: var(--muted); }
 .mem-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mem-name { font-size: 13.5px; font-weight: 500; overflow-wrap: anywhere; }
 .mem-kind { margin-left: 6px; padding: 1px 6px; border-radius: 5px; background: var(--bg-3); color: var(--fg-2); font-size: 11px; font-weight: 400; }

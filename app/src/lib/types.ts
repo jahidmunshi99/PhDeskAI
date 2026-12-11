@@ -282,3 +282,24 @@ export function picturePaths(t: Pick<ToolRecord, "name" | "summary" | "status">)
   }
   return [...new Set(parts)].slice(0, 4);
 }
+
+/** A skill found by Import… (only its number goes back to BHAI). */
+export interface FoundSkill {
+  id: number;
+  name: string;
+  description: string;
+  place: string;
+  claude_only: boolean;
+}
+
+/** A memory (file or file section) found by Import from Claude Code / Codex. */
+export interface FoundMemory {
+  id: number;
+  source: string;
+  name: string;
+  description: string;
+  kind: string;
+  chars: number;
+  ticked: boolean;
+  part_count: number;
+}

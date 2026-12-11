@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod agents;
 pub mod chat_agent;
+pub mod import;
 pub mod context;
 pub mod browser;
 pub mod hub;

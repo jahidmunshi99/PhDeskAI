@@ -79,6 +79,8 @@ struct AppState {
     tasks: Arc<bhai_core::tasks::Tasks>,
     /// Memory and skills (global + per project).
     memory: Arc<bhai_core::memory::MemoryStore>,
+    /// The last import scan (skills or memory), with the scope it was made for. The window answers with numbers into it.
+    import_scan: Mutex<Option<ImportScan>>,
     servers: Arc<bhai_core::servers::Servers>,
     /// Held while side chats are listed+deleted with their main chat, or one is created.
     sides: std::sync::Mutex<()>,
@@ -1045,20 +1047,91 @@ fn skill_delete(state: State<'_, AppState>, scope: String, project_id: Option<St
 }
 
 /// Import skills from a folder the user picks (native dialog). Returns the names added ([] = cancelled).
+enum ImportFound {
+    Skills(Vec<bhai_core::import::FoundSkill>),
+    Memory(Vec<bhai_core::import::FoundMemory>),
+}
+
+struct ImportScan {
+    /// Changes with every scan, so a tick list from an earlier scan can never pick from a later one.
+    token: String,
+    scope: String,
+    project: Option<String>,
+    found: ImportFound,
+}
+
+/// "Import…" on Skills: pick a folder, then BHAI lists every skill up to 3 folders down (Claude keeps them in
+/// skills/synced/<id>/<skill>). Nothing is copied yet. None = the picker was cancelled.
+#[derive(Serialize)]
+struct Scanned<T> {
+    token: String,
+    items: Vec<T>,
+}
+
 #[tauri::command]
-async fn skill_import(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Vec<String>> {
+async fn skill_import_scan(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Option<Scanned<bhai_core::import::FoundSkill>>> {
     use tauri_plugin_dialog::DialogExt;
     let p = scope_project(&state, &scope, project_id)?;
-    let mut d = app.dialog().file().set_title("Import skills: pick a skill folder, or a folder of skills (e.g. ~/.claude/skills)");
+    let mut d = app.dialog().file().set_title("Import skills: pick a skills folder (e.g. ~/.claude/skills or ~/.codex/skills)");
     if let Some(home) = dirs::home_dir() {
         let claude = home.join(".claude").join("skills");
         d = d.set_directory(if claude.is_dir() { claude } else { home });
     }
-    let Some(fp) = d.blocking_pick_folder() else { return Ok(vec![]) };
+    let Some(fp) = d.blocking_pick_folder() else { return Ok(None) };
     let path = fp.into_path().map_err(e2s)?;
+    let found = tokio::task::spawn_blocking(move || bhai_core::import::scan_skills(&path)).await.map_err(e2s)?;
+    if found.is_empty() {
+        return Err("No SKILL.md found in that folder or up to 3 folders below it.".into());
+    }
+    let token = bhai_core::new_id();
+    *state.import_scan.lock().unwrap() = Some(ImportScan { token: token.clone(), scope, project: p, found: ImportFound::Skills(found.clone()) });
+    Ok(Some(Scanned { token, items: found }))
+}
+
+/// What Claude Code / Codex memory can be imported into this scope (fixed places in the home folder only).
+#[tauri::command]
+async fn memory_import_scan(state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Scanned<bhai_core::import::FoundMemory>> {
+    let p = scope_project(&state, &scope, project_id.clone())?;
+    let path = match &p {
+        Some(_) => project_by_id(&state, &project_id)?.map(|x| x.path),
+        None => None,
+    };
+    let home = dirs::home_dir().ok_or("No home folder.")?;
+    let found = tokio::task::spawn_blocking(move || bhai_core::import::scan_memory(&home, path.as_deref())).await.map_err(e2s)?;
+    let token = bhai_core::new_id();
+    *state.import_scan.lock().unwrap() = Some(ImportScan { token: token.clone(), scope, project: p, found: ImportFound::Memory(found.clone()) });
+    Ok(Scanned { token, items: found })
+}
+
+/// Imports the ticked entries of the last scan (by number), into the scope that scan was made for.
+#[tauri::command]
+async fn import_pick(state: State<'_, AppState>, token: String, scope: String, project_id: Option<String>, ids: Vec<usize>) -> CmdResult<Vec<String>> {
+    let p = scope_project(&state, &scope, project_id)?;
+    let scan = {
+        let mut g = state.import_scan.lock().unwrap();
+        if g.as_ref().map(|s| s.token != token).unwrap_or(true) {
+            return Err("Scan again: this list is out of date.".into());
+        }
+        g.take().unwrap()
+    };
+    if scan.scope != scope || scan.project != p {
+        return Err("Scan again: the list was made for another place.".into());
+    }
     let mem = state.memory.clone();
     let sc = scope_of(&scope);
-    tokio::task::spawn_blocking(move || mem.import_skills(&path, &sc, p.as_deref())).await.map_err(e2s)?.map_err(e2s)
+    tokio::task::spawn_blocking(move || match scan.found {
+        ImportFound::Skills(f) => {
+            let dirs: Vec<std::path::PathBuf> = f.into_iter().filter(|s| ids.contains(&s.id)).map(|s| s.dir).collect();
+            mem.import_skill_dirs(&dirs, &sc, p.as_deref())
+        }
+        ImportFound::Memory(f) => {
+            let pick: Vec<_> = f.into_iter().filter(|m| ids.contains(&m.id)).collect();
+            mem.import_memories(&pick, &sc, p.as_deref())
+        }
+    })
+    .await
+    .map_err(e2s)?
+    .map_err(e2s)
 }
 
 // ------------------------------------------------------------ SSH servers
@@ -2734,6 +2807,7 @@ pub fn run() {
             .map(bhai_core::outside::Grants::new),
         tasks: bhai_core::tasks::Tasks::new(),
         memory: Arc::new(bhai_core::memory::MemoryStore::new(&data_root())),
+        import_scan: Mutex::new(None),
         sides: Default::default(),
         mac: Default::default(),
         servers: Arc::new(bhai_core::servers::Servers::new(&data_root())),
@@ -2862,7 +2936,9 @@ pub fn run() {
             handoff_auto,
             skill_save,
             skill_delete,
-            skill_import,
+            skill_import_scan,
+            memory_import_scan,
+            import_pick,
             skill_export,
             term_open,
             term_write,

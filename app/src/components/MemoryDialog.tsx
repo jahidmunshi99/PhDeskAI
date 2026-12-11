@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Brain, Download, Pencil, Plus, Trash2, Upload, BookOpen } from "lucide-react";
 import { api, errText } from "../lib/api";
-import type { MemoryItem, MemScope, Project, SkillItem } from "../lib/types";
+import type { FoundMemory, FoundSkill, MemoryItem, MemScope, Project, SkillItem } from "../lib/types";
 import { Modal } from "./Dialogs";
 
 type Tab = "memory" | "skills";
+type Picker = { what: "skills"; token: string; items: FoundSkill[]; on: Set<number> } | { what: "memory"; token: string; items: FoundMemory[]; on: Set<number> };
 type Edit =
   | { what: "memory"; isNew: boolean; name: string; description: string; kind: string; body: string }
   | { what: "skill"; isNew: boolean; name: string; description: string; body: string };
@@ -24,6 +25,8 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
   const [mems, setMems] = useState<MemoryItem[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [edit, setEdit] = useState<Edit | null>(null);
+  const [picker, setPicker] = useState<Picker | null>(null);
+  const [busy, setBusy] = useState(false);
   const scope: MemScope = where ? "project" : "global";
   const pid = where || null;
 
@@ -52,12 +55,51 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
 
   async function importSkills() {
     try {
-      const added = await api.skillImport(scope, pid);
-      if (added.length) onToast(`Imported ${added.length} skill${added.length === 1 ? "" : "s"}: ${added.join(", ")}`);
-      load();
+      const r = await api.skillImportScan(scope, pid);
+      if (r) setPicker({ what: "skills", token: r.token, items: r.items, on: new Set(r.items.filter((f) => !f.claude_only).map((f) => f.id)) });
     } catch (e) {
       onError(errText(e));
     }
+  }
+
+  async function importMemory() {
+    try {
+      const r = await api.memoryImportScan(scope, pid);
+      const found = r.items;
+      if (!found.length) {
+        onError("No Claude Code or Codex memory found (~/.claude/memory, ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md" + (pid ? ", or this project's Claude memory)." : ")."));
+        return;
+      }
+      setPicker({ what: "memory", token: r.token, items: found, on: new Set(found.filter((f) => f.ticked).map((f) => f.id)) });
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  async function pickDone() {
+    if (!picker) return;
+    setBusy(true);
+    try {
+      const added = await api.importPick(picker.token, scope, pid, [...picker.on]);
+      const what = picker.what === "skills" ? "skill" : "memor";
+      const plural = picker.what === "skills" ? "s" : "ies";
+      const one = picker.what === "skills" ? "" : "y";
+      onToast(added.length ? `Imported ${added.length} ${what}${added.length === 1 ? one : plural}` : "Nothing new to import (already here).");
+      setPicker(null);
+      load();
+    } catch (e) {
+      onError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(id: number) {
+    if (!picker) return;
+    const on = new Set(picker.on);
+    if (on.has(id)) on.delete(id);
+    else on.add(id);
+    setPicker({ ...picker, on } as Picker);
   }
 
   async function exportSkill(name: string) {
@@ -73,7 +115,57 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
 
   return (
     <Modal title="Memory & skills" onClose={onClose} wide>
-      {edit ? (
+      {picker ? (
+        <div className="mem-edit">
+          <button className="link-btn" onClick={() => setPicker(null)}>
+            <ArrowLeft size={14} /> Back
+          </button>
+          <p className="small muted mem-help">
+            {picker.what === "skills"
+              ? `Tick the skills to copy into ${whereName === "All chats" ? "global skills" : whereName}. Only their SKILL.md text is copied. Unticked: skills that drive Claude's own tools (they won't work in BHAI).`
+              : `Tick what to copy into ${whereName === "All chats" ? "global memory" : `${whereName}'s memory`}. Long sections are saved in parts. Memory goes to whichever AI answers in BHAI, so leave out anything private (server addresses, keys).`}
+          </p>
+          <div className="mem-actions">
+            <button className="btn sm" onClick={() => setPicker({ ...picker, on: new Set(picker.items.map((i) => i.id)) } as Picker)}>
+              Select all
+            </button>
+            <button className="btn sm" onClick={() => setPicker({ ...picker, on: new Set<number>() } as Picker)}>
+              Select none
+            </button>
+          </div>
+          <ul className="mem-list">
+            {picker.items.map((it, i) => {
+              const src = "source" in it ? it.source : "";
+              const prev = i > 0 && "source" in picker.items[i - 1] ? (picker.items[i - 1] as FoundMemory).source : "";
+              return (
+                <li key={it.id} className="mem-pick-li">
+                  {src && src !== prev && <div className="mem-pick-src small">{src}</div>}
+                  <label className="mem-row mem-pick">
+                    <input type="checkbox" checked={picker.on.has(it.id)} onChange={() => toggle(it.id)} />
+                    <span className="mem-text">
+                      <span className="mem-name">
+                        {it.name}
+                        {"claude_only" in it && it.claude_only && <span className="mem-kind">Claude only</span>}
+                        {"part_count" in it && it.part_count > 1 && <span className="mem-kind">{it.part_count} parts</span>}
+                        {"chars" in it && <span className="mem-kind">{it.chars.toLocaleString()} chars</span>}
+                      </span>
+                      <span className="small muted mem-desc">{it.description || ("place" in it ? it.place : "")}</span>
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="modal-actions">
+            <button className="btn" onClick={() => setPicker(null)}>
+              Cancel
+            </button>
+            <button className="btn primary" disabled={busy || picker.on.size === 0} onClick={() => void pickDone()}>
+              Import {picker.on.size}
+            </button>
+          </div>
+        </div>
+      ) : edit ? (
         <div className="mem-edit">
           <button className="link-btn" onClick={() => setEdit(null)}>
             <ArrowLeft size={14} /> Back
@@ -138,9 +230,14 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
           </p>
           <div className="mem-actions">
             {tab === "memory" ? (
-              <button className="btn sm" onClick={() => setEdit({ what: "memory", isNew: true, name: "", description: "", kind: "feedback", body: "" })}>
-                <Plus size={14} /> New memory
-              </button>
+              <>
+                <button className="btn sm" onClick={() => setEdit({ what: "memory", isNew: true, name: "", description: "", kind: "feedback", body: "" })}>
+                  <Plus size={14} /> New memory
+                </button>
+                <button className="btn sm" onClick={() => void importMemory()} title="Copy memory from Claude Code and Codex (you tick what)">
+                  <Download size={14} /> Import from Claude / Codex…
+                </button>
+              </>
             ) : (
               <>
                 <button className="btn sm" onClick={() => setEdit({ what: "skill", isNew: true, name: "", description: "", body: "" })}>

@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -48,7 +48,9 @@ export const api = {
   memoryUndo: (scope: MemScope, projectId: string | null, name: string, stamp: string | null) => invoke<void>("memory_undo", { scope, projectId, name, stamp }),
   skillSave: (scope: MemScope, projectId: string | null, name: string, description: string, body: string) => invoke<string>("skill_save", { scope, projectId, name, description, body }),
   skillDelete: (scope: MemScope, projectId: string | null, name: string) => invoke<void>("skill_delete", { scope, projectId, name }),
-  skillImport: (scope: MemScope, projectId: string | null) => invoke<string[]>("skill_import", { scope, projectId }),
+  skillImportScan: (scope: MemScope, projectId: string | null) => invoke<{ token: string; items: FoundSkill[] } | null>("skill_import_scan", { scope, projectId }),
+  memoryImportScan: (scope: MemScope, projectId: string | null) => invoke<{ token: string; items: FoundMemory[] }>("memory_import_scan", { scope, projectId }),
+  importPick: (token: string, scope: MemScope, projectId: string | null, ids: number[]) => invoke<string[]>("import_pick", { token, scope, projectId, ids }),
   skillExport: (scope: MemScope, projectId: string | null, name: string) => invoke<string | null>("skill_export", { scope, projectId, name }),
   serversList: () => invoke<{ servers: ServerItem[]; keys: SshKey[] }>("servers_list"),
   serverSave: (server: ServerItem, old: string | null) => invoke<ServerItem>("server_save", { server, old }),

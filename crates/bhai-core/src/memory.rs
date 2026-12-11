@@ -137,11 +137,39 @@ pub fn parse(text: &str) -> (Vec<(String, String)>, String) {
     let head = &rest[..end];
     let body = rest[end + 4..].trim_start_matches(['\r', '\n']).to_string();
     let mut kv = vec![];
-    for line in head.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            kv.push((k.trim().to_lowercase(), v));
+    let lines: Vec<&str> = head.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if line.starts_with([' ', '\t']) {
+            continue; // nested lines belong to the key above (only "metadata:\n  type: x" is read, below)
         }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let mut v = v.trim().to_string();
+        // A YAML block value ("description: |" or ">") continues on the indented lines below it.
+        if matches!(v.as_str(), "|" | "|-" | ">" | ">-" | "") {
+            let mut parts = vec![];
+            // A blank line inside the block continues it when an indented line follows.
+            let more = |j: usize| lines[j..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with([' ', '\t']));
+            while i < lines.len() && (lines[i].starts_with([' ', '\t']) || (lines[i].trim().is_empty() && more(i))) {
+                if lines[i].trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if v.is_empty() {
+                    // "metadata:" with nested keys: read them as keys of their own.
+                    if let Some((nk, nv)) = lines[i].trim().split_once(':') {
+                        kv.push((nk.trim().to_lowercase(), nv.trim().trim_matches('"').trim_matches('\'').to_string()));
+                    }
+                } else {
+                    parts.push(lines[i].trim());
+                }
+                i += 1;
+            }
+            v = parts.join(" ");
+        }
+        kv.push((k.trim().to_lowercase(), v.trim().trim_matches('"').trim_matches('\'').to_string()));
     }
     (kv, body)
 }
@@ -372,22 +400,10 @@ impl MemoryStore {
     /// Imports skills from a folder picked by the user: the folder itself when it holds a SKILL.md, else
     /// every sub-folder that does. Only SKILL.md text is copied (never scripts or other files); a name
     /// that already exists gets a -2, -3… suffix. Returns the names added.
-    pub fn import_skills(&self, from: &Path, scope: &Scope, project: Option<&str>) -> Result<Vec<String>> {
-        let mut sources = vec![];
-        if from.join("SKILL.md").is_file() {
-            sources.push(from.to_path_buf());
-        } else {
-            for e in fs::read_dir(from)?.flatten().take(MAX_ENTRIES) {
-                let p = e.path();
-                // Real folders only (a link could point anywhere).
-                if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) && p.join("SKILL.md").is_file() {
-                    sources.push(p);
-                }
-            }
-        }
-        if sources.is_empty() {
-            return Err(Error::msg("no SKILL.md found there: pick a skill folder, or a folder of skill folders (for example ~/.claude/skills)"));
-        }
+    /// Imports the skill folders the user ticked (found by `import::scan_skills`).
+    pub fn import_skill_dirs(&self, sources: &[PathBuf], scope: &Scope, project: Option<&str>) -> Result<Vec<String>> {
+        // Checked again now: a scanned folder replaced by a link since the scan is skipped.
+        let sources: Vec<PathBuf> = sources.iter().filter(|p| fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)).cloned().collect();
         let existing: Vec<String> = self.skills(scope, project).into_iter().map(|s| s.name).collect();
         // The list stops at MAX_ENTRIES: the folder itself is the final word on whether a name is taken.
         let sdir = self.dir("skills", scope, project)?;
@@ -416,6 +432,33 @@ impl MemoryStore {
             }
             self.save_skill(scope, project, &name, get(&kv, "description").unwrap_or(""), &body)?;
             added.push(name);
+        }
+        Ok(added)
+    }
+
+    /// Saves the memories the user ticked (found by `import::scan_memory`). Never replaces a memory: a name that is
+    /// taken gets "-2", "-3"…; one that already holds the same text is skipped (importing twice adds nothing).
+    pub fn import_memories(&self, found: &[crate::import::FoundMemory], scope: &Scope, project: Option<&str>) -> Result<Vec<String>> {
+        let existing = self.memories(scope, project);
+        let dir = self.dir("memory", scope, project)?;
+        let mut added: Vec<String> = vec![];
+        let mut saved_texts: Vec<String> = vec![];
+        for f in found {
+            for (base, text) in &f.parts {
+                if existing.iter().any(|m| m.body.trim() == text.trim()) || saved_texts.iter().any(|t: &String| t.trim() == text.trim()) {
+                    continue;
+                }
+                let mut name = base.clone();
+                let mut i = 2;
+                while existing.iter().any(|m| m.name == name) || added.contains(&name) || fs::symlink_metadata(dir.join(format!("{name}.md"))).is_ok() {
+                    let tail = format!("-{i}");
+                    name = format!("{}{tail}", base.chars().take(60 - tail.len()).collect::<String>().trim_end_matches('-'));
+                    i += 1;
+                }
+                let (saved, _) = self.save_memory(scope, project, &name, &f.description, &f.kind, text)?;
+                added.push(saved);
+                saved_texts.push(text.clone());
+            }
         }
         Ok(added)
     }
@@ -666,6 +709,51 @@ mod tests {
         m.undo_memory(&Scope::Project, Some(p), "stack", None).unwrap();
         assert!(m.memories(&Scope::Project, Some(p)).is_empty());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    impl MemoryStore {
+        fn import_skills(&self, from: &Path, scope: &Scope, project: Option<&str>) -> Result<Vec<String>> {
+            let dirs: Vec<PathBuf> = crate::import::scan_skills(from).into_iter().map(|s| s.dir).collect();
+            self.import_skill_dirs(&dirs, scope, project)
+        }
+    }
+
+    #[test]
+    fn front_matter_block_values_and_nested_keys() {
+        let (kv, body) = parse("---\nname: learn\ndescription: |\n  Teach things\n\n  step by step\nmetadata:\n  type: feedback\n---\nBody\n");
+        assert_eq!(get(&kv, "description"), Some("Teach things step by step"));
+        assert_eq!(get(&kv, "type"), Some("feedback"));
+        assert_eq!(body.trim(), "Body");
+    }
+
+    #[test]
+    fn memory_import_never_replaces_and_skips_repeats() {
+        let d = tmp();
+        let home = tmp();
+        let mem = home.join(".claude/memory");
+        fs::create_dir_all(&mem).unwrap();
+        fs::write(mem.join("MEMORY.md"), "- index\n").unwrap();
+        fs::write(mem.join("feedback_x.md"), "---\nname: feedback-x\ndescription: be short\nmetadata:\n  type: feedback\n---\nKeep replies short.\n").unwrap();
+        fs::write(home.join(".claude/CLAUDE.md"), format!("# Top\n## Rules\nrule one\n## Big\n{}\n", "para text here.\n\n".repeat(400))).unwrap();
+        let found = crate::import::scan_memory(&home, None);
+        let names: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.ticked, f.part_count)).collect();
+        assert_eq!(names[0], ("feedback-x", true, 1));
+        assert!(found.iter().any(|f| f.name == "claude-rules" && !f.ticked));
+        let big = found.iter().find(|f| f.name == "claude-big").unwrap();
+        assert!(big.part_count > 1);
+        let m = MemoryStore::new(&d);
+        m.save_memory(&Scope::Global, None, "feedback-x", "mine", "user", "my own text").unwrap();
+        let added = m.import_memories(&found, &Scope::Global, None).unwrap();
+        assert!(added.contains(&"feedback-x-2".to_string()));
+        assert_eq!(m.memories(&Scope::Global, None).iter().find(|x| x.name == "feedback-x").unwrap().body.trim(), "my own text");
+        assert_eq!(m.memories(&Scope::Global, None).iter().find(|x| x.name == "feedback-x-2").unwrap().kind, "feedback");
+        // Every part of the big section is saved whole (no silent cut).
+        let total: usize = m.memories(&Scope::Global, None).iter().filter(|x| x.name.starts_with("claude-big")).map(|x| x.body.matches("para text here.").count()).sum();
+        assert_eq!(total, 400);
+        assert!(m.import_memories(&found, &Scope::Global, None).unwrap().is_empty());
+        for x in [d, home] {
+            fs::remove_dir_all(&x).unwrap();
+        }
     }
 
     #[test]
