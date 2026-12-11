@@ -177,9 +177,20 @@ pub struct VisionLater {
     pub reload: Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<Settings, String>> + Send>> + Send + Sync>,
 }
 
+/// The small tool a chat without a project gets instead of the browser tools.
+pub const USE_BROWSER: &str = "use_browser";
+
+fn use_browser_definition() -> Value {
+    json!({"type":"function","function":{
+        "name": USE_BROWSER,
+        "description": "Load the web browser tools (open pages, click, type, screenshots, console). Call it only when a real browser is needed; for reading public pages use web_search/web_fetch.",
+        "parameters": {"type":"object","properties":{}}}})
+}
+
 /// What the system prompt says about the browsers.
-fn browser_info(rc: &RunCtx) -> Option<context::BrowserInfo> {
+fn browser_info(rc: &RunCtx, lazy: bool) -> Option<context::BrowserInfo> {
     (rc.browser.is_some() || rc.chrome.is_some()).then(|| context::BrowserInfo {
+        lazy,
         panel: rc.browser.is_some(),
         chrome: rc.chrome.is_some(),
         chrome_connected: rc.chrome.as_ref().is_some_and(|c| c.connected()),
@@ -342,11 +353,17 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         Some(p) => Some(ProjectRoot::new(&p.path)?),
         None => None,
     };
-    let make_system = |chat: &mut Chat| {
+    // A chat with no project gets the browser tools (2,500–4,000 tokens) only once the model asks for them with
+    // use_browser, or when the chat has used the browser before. Keeps requests small for paid APIs with a
+    // tokens-per-minute limit (his 1/a, 2026-12-11). Project chats keep them from the start.
+    let has_browser = rc.browser.is_some() || rc.chrome.is_some();
+    let mut browser_full = root.is_some()
+        || chat.messages.iter().any(|m| m.tool_calls.iter().any(|c| crate::browser::is_browser_tool(&c.name) || c.name == USE_BROWSER));
+    let make_system = |chat: &mut Chat, browser_full: bool| {
         let overview = root.as_ref().map(|r| {
             chat.overview.get_or_insert_with(|| tools::project_overview(r, context::overview_chars(ctx))).clone()
         });
-        context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), os_name(), browser_info(rc))
+        context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), os_name(), browser_info(rc, !browser_full))
     };
     let pid = project.map(|p| p.id.clone());
     let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() };
@@ -355,12 +372,11 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         rc.memory.as_ref().map(|m| m.prompt_section(pid.as_deref()) + &pid.as_deref().map(|p| m.handoff_section(p, true, asked_handoff)).unwrap_or_default()).unwrap_or_default() + &srv_text
     };
     let next_line = if rc.suggest { format!("\n\n## Suggested next message\n{}", crate::suggest::INSTRUCTION) } else { String::new() };
-    let mut system = make_system(chat) + &mem_text(&pid) + &next_line;
-    let tool_defs = {
-        let mut defs: Vec<Value> = root.as_ref().map(|_| tools::definitions(&chat.mode)).and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        if rc.browser.is_some() || rc.chrome.is_some() {
-            defs.extend(crate::browser::definitions(rc.chrome.is_some(), rc.chrome_default));
-        }
+    let mut system = make_system(chat, browser_full) + &mem_text(&pid) + &next_line;
+    let project_defs: Vec<Value> = root.as_ref().map(|_| tools::definitions(&chat.mode)).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    let browser_defs: Vec<Value> = if has_browser { crate::browser::definitions(rc.chrome.is_some(), rc.chrome_default) } else { Vec::new() };
+    let other_defs = {
+        let mut defs: Vec<Value> = Vec::new();
         if rc.web {
             defs.extend(crate::web::definitions(!s.brave_key.is_empty()));
             if rc.render_tmp.is_some() && crate::web_render::find_chrome().is_some() {
@@ -397,8 +413,19 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         if let Some(m) = &rc.memory {
             defs.extend(crate::memory::definitions(pid.is_some(), !m.all_skills(pid.as_deref()).is_empty()));
         }
+        defs
+    };
+    let assemble = |browser_full: bool| {
+        let mut defs = project_defs.clone();
+        if browser_full {
+            defs.extend(browser_defs.iter().cloned());
+        } else if has_browser {
+            defs.push(use_browser_definition());
+        }
+        defs.extend(other_defs.iter().cloned());
         (!defs.is_empty()).then(|| Value::Array(defs))
     };
+    let mut tool_defs = assemble(browser_full);
 
     for step in 0..s.max_steps {
         if rc.cancel.is_cancelled() {
@@ -418,7 +445,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 host.emit(Event::Notice { text: "The chat is near the model's context limit; summarising older messages (auto-compact)…".into() });
                 match compact_upto(client, s, &model, chat, last_user, &rc.cancel).await {
                     Ok(()) => {
-                        system = make_system(chat) + &mem_text(&pid) + &next_line;
+                        system = make_system(chat, browser_full) + &mem_text(&pid) + &next_line;
                         host.save(chat)?;
                         host.emit(Event::Compacted { upto: last_user });
                         built = context::build(chat, &system, ctx, s.max_output_tokens, vision);
@@ -441,6 +468,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
             Delta::Reasoning(t) => host.emit(Event::Reasoning { message_id: mid.clone(), text: t }),
             Delta::Content(t) => host.emit(Event::Content { message_id: mid.clone(), text: t }),
             Delta::ToolName(n) => host.emit(Event::ToolName { message_id: mid.clone(), name: n }),
+            Delta::Waiting(secs) => host.emit(Event::Notice { text: format!("Waiting for the server's rate limit ({secs} s)…") }),
         })
         .await;
         let res = match res {
@@ -519,7 +547,24 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                     Some(slot) => make_image_call(&call.arguments, slot),
                     None => ToolOutcome::err(&call.name, call.name.clone(), "no image model is installed".into()),
                 }
+            } else if call.name == USE_BROWSER {
+                if has_browser {
+                    if !browser_full {
+                        browser_full = true;
+                        tool_defs = assemble(true);
+                        system = make_system(chat, true) + &mem_text(&pid) + &next_line;
+                    }
+                    ToolOutcome::ok(&call.name, "Loaded the browser tools".into(), "The browser tools are loaded; use them from your next step.".into(), String::new())
+                } else {
+                    ToolOutcome::err(&call.name, "Load the browser tools".into(), "no browser is available in this chat".into())
+                }
             } else if crate::browser::is_browser_tool(&call.name) {
+                if !browser_full {
+                    // A model that skipped use_browser: load them now and still run the call.
+                    browser_full = true;
+                    tool_defs = assemble(true);
+                    system = make_system(chat, true) + &mem_text(&pid) + &next_line;
+                }
                 run_browser(host, &call.name, &call.arguments, rc, root.as_ref(), &chat.id).await
             } else if crate::web::is_web_tool(&call.name) {
                 web_call(host, &call.name, &call.arguments, s, rc).await

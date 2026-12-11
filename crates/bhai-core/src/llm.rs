@@ -116,6 +116,80 @@ pub enum Delta {
     Content(String),
     /// A tool call has started streaming (name known).
     ToolName(String),
+    /// The server said "too many requests"; waiting this many seconds before asking again.
+    Waiting(u64),
+}
+
+/// How many times one request is retried after a 429 before the error is shown.
+const RATE_RETRIES: u32 = 5;
+/// A wait longer than this (e.g. a daily limit) is not waited out: the user sees the error.
+const RATE_MAX_WAIT: f64 = 120.0;
+
+/// Seconds since 1970 of an IMF-fixdate ("Wed, 21 Oct 2026 07:28:00 GMT"), the date form HTTP servers send.
+fn http_date_secs(v: &str) -> Option<f64> {
+    let p: Vec<&str> = v.split_whitespace().collect();
+    let [_, day, mon, year, time, "GMT"] = p.as_slice() else { return None };
+    let d: i64 = day.parse().ok()?;
+    let m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|x| x == mon)? as i64 + 1;
+    let y: i64 = year.parse().ok()?;
+    let t: Vec<i64> = time.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let [hh, mm, ss] = t.as_slice() else { return None };
+    if !(1..=31).contains(&d) || *hh > 23 || *mm > 59 || *ss > 60 {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm).
+    let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + hh * 3600 + mm * 60 + ss) as f64)
+}
+
+/// Seconds to wait from a 429: the Retry-After header, else "try again in 8.985s" / "1m2.5s" / "450ms" in the message.
+pub fn rate_wait(retry_after: Option<&str>, body: &str) -> Option<f64> {
+    if let Some(v) = retry_after.map(str::trim) {
+        if let Ok(n) = v.parse::<f64>() {
+            return Some(n.max(0.0));
+        }
+        // The other allowed form: an HTTP date ("Wed, 21 Oct 2026 07:28:00 GMT").
+        if let (Some(at), Ok(now)) = (http_date_secs(v), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)) {
+            return Some((at - now.as_secs_f64()).max(0.0));
+        }
+    }
+    let low = body.to_ascii_lowercase();
+    let at = low.find("try again in ")? + "try again in ".len();
+    let rest = &low[at..];
+    let mut total = 0.0;
+    let mut num = String::new();
+    let mut any = false;
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let n: f64 = num.parse().ok()?;
+        num.clear();
+        let unit = match c {
+            'h' => 3600.0,
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                0.001
+            }
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return None,
+        };
+        total += n * unit;
+        any = true;
+        match chars.peek() {
+            Some(c) if c.is_ascii_digit() => {}
+            _ => break,
+        }
+    }
+    any.then_some(total)
 }
 
 #[derive(Debug, Default)]
@@ -205,17 +279,33 @@ pub async fn stream_chat(
 ) -> Result<StreamResult> {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
-    let started = Instant::now();
-    let req = auth(c.post(format!("{}/chat/completions", s.base_url)), s).json(&body).send();
-    let resp = tokio::select! {
-        r = req => r.map_err(|e| connect_error(e, s))?,
-        _ = cancel.cancelled() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
-    };
-    let status = resp.status();
-    if !status.is_success() {
+    let mut tries = 0;
+    let (resp, started) = loop {
+        let started = Instant::now();
+        let req = auth(c.post(format!("{}/chat/completions", s.base_url)), s).json(&body).send();
+        let resp = tokio::select! {
+            r = req => r.map_err(|e| connect_error(e, s))?,
+            _ = cancel.cancelled() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
+        };
+        let status = resp.status();
+        if status.is_success() {
+            break (resp, started);
+        }
+        let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_string);
         let t = read_capped(resp, 64 * 1024).await.unwrap_or_default();
-        return Err(http_error(status, &t));
-    }
+        // A paid API's per-minute limit: wait what the server asks (plus a little) and ask again.
+        let wait = (status == reqwest::StatusCode::TOO_MANY_REQUESTS && tries < RATE_RETRIES)
+            .then(|| rate_wait(retry_after.as_deref(), &t).unwrap_or(5.0 * 2f64.powi(tries as i32)))
+            .filter(|w| *w <= RATE_MAX_WAIT);
+        let Some(wait) = wait else { return Err(http_error(status, &t)) };
+        tries += 1;
+        let wait = wait + 0.5;
+        on_delta(Delta::Waiting(wait.ceil() as u64));
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+            _ = cancel.cancelled() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
+        }
+    };
     let mut res = StreamResult::default();
     let mut calls: Vec<ToolCall> = vec![];
     let mut splitter = ThinkSplitter::default();
@@ -345,7 +435,7 @@ pub async fn stream_chat(
                         }
                         res.content.push_str(t)
                     }
-                    Delta::ToolName(_) => {}
+                    Delta::ToolName(_) | Delta::Waiting(_) => {}
                 }
                 on_delta(dl);
             }
@@ -458,5 +548,76 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert!(calls[0].arguments.contains("\"path\""));
+    }
+
+    #[test]
+    fn rate_wait_reads_header_and_message() {
+        assert_eq!(rate_wait(Some("7"), ""), Some(7.0));
+        let groq = "Rate limit reached for model `x` on tokens per minute (TPM): Limit 8000, Used 3795, Requested 5403. Please try again in 8.985s. Need more tokens?";
+        assert!((rate_wait(None, groq).unwrap() - 8.985).abs() < 1e-9);
+        assert!((rate_wait(None, "Please try again in 1m2.5s.").unwrap() - 62.5).abs() < 1e-9);
+        assert!((rate_wait(None, "try again in 450ms").unwrap() - 0.45).abs() < 1e-9);
+        assert!((rate_wait(None, "Try again in 2h3m.").unwrap() - 7380.0).abs() < 1e-9);
+        assert_eq!(rate_wait(None, "no hint here"), None);
+        assert_eq!(rate_wait(None, "try again in a moment"), None);
+        assert_eq!(http_date_secs("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0.0));
+        assert_eq!(http_date_secs("Fri, 11 Dec 2026 08:00:00 GMT"), Some(1_796_976_000.0));
+        assert_eq!(http_date_secs("Tue, 29 Feb 2028 12:30:15 GMT"), Some(1_835_440_215.0));
+        assert_eq!(rate_wait(Some("Thu, 01 Jan 1970 00:00:00 GMT"), "try again in 9s"), Some(0.0));
+        assert_eq!(http_date_secs("soon"), None);
+    }
+
+    /// One fake server: the first request gets a 429 with a short wait, the next a normal stream.
+    async fn rate_server(always_429: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else { return };
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let reply = if always_429 || n == 0 {
+                    let b = r#"{"error":{"message":"Rate limit reached. Please try again in 0.05s."}}"#;
+                    format!("HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len())
+                } else {
+                    let b = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len())
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), hits)
+    }
+
+    #[tokio::test]
+    async fn a_429_waits_and_retries() {
+        let (url, hits) = rate_server(false).await;
+        let s = Settings { base_url: url, ..Default::default() };
+        let mut waits = vec![];
+        let r = stream_chat(&reqwest::Client::new(), &s, json!({"model":"m","messages":[]}), &CancellationToken::new(), |d| {
+            if let Delta::Waiting(n) = d {
+                waits.push(n)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.content, "hi");
+        assert_eq!(waits, vec![1]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_429_gives_up_after_the_retries() {
+        let (url, hits) = rate_server(true).await;
+        let s = Settings { base_url: url, ..Default::default() };
+        let e = stream_chat(&reqwest::Client::new(), &s, json!({"model":"m","messages":[]}), &CancellationToken::new(), |_| {}).await.unwrap_err();
+        assert!(e.to_string().contains("429"), "{e}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), RATE_RETRIES as usize + 1);
     }
 }

@@ -32,7 +32,10 @@ import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/D
 /** Must match bhai_core::mac::CONTROL_PROGRESS. */
 const CONTROL_PROGRESS = "BHAI is controlling ";
 /** "Loading the model…" and "Loading the model with picture support…": progress lines, gone once the model answers. */
-const isLoadingNotice = (n: string) => n.startsWith("Loading the model");
+const WAITING = "Waiting for the server's rate limit";
+const isLoadingNotice = (n: string) => n.startsWith("Loading the model") || n.startsWith(WAITING);
+/** The rate-limit line goes away as soon as the retried request answers (same array when there is none). */
+const dropWaiting = (notices: string[]) => (notices.some((n) => n.startsWith(WAITING)) ? notices.filter((n) => !n.startsWith(WAITING)) : notices);
 
 const emptyLive = (): LiveRun => ({ streaming: null, toolName: null, approvals: [], usage: null, notices: [], error: null, running: true });
 
@@ -200,16 +203,16 @@ export default function App() {
           patchLive(chatId, (r) => ({ ...r, notices: r.notices.filter((n) => !isLoadingNotice(n)), streaming: { id: e.message_id, role: "assistant", content: "", reasoning: "", created: Date.now() }, toolName: null }));
           break;
         case "reasoning":
-          patchLive(chatId, (r) => (r.streaming?.id === e.message_id ? { ...r, streaming: { ...r.streaming, reasoning: (r.streaming.reasoning ?? "") + e.text } } : r));
+          patchLive(chatId, (r) => (r.streaming?.id === e.message_id ? { ...r, notices: dropWaiting(r.notices), streaming: { ...r.streaming, reasoning: (r.streaming.reasoning ?? "") + e.text } } : r));
           break;
         case "content":
-          patchLive(chatId, (r) => (r.streaming?.id === e.message_id ? { ...r, streaming: { ...r.streaming, content: r.streaming.content + e.text } } : r));
+          patchLive(chatId, (r) => (r.streaming?.id === e.message_id ? { ...r, notices: dropWaiting(r.notices), streaming: { ...r.streaming, content: r.streaming.content + e.text } } : r));
           break;
         case "tool_name":
-          patchLive(chatId, (r) => ({ ...r, toolName: e.name }));
+          patchLive(chatId, (r) => ({ ...r, notices: dropWaiting(r.notices), toolName: e.name }));
           break;
         case "message":
-          patchLive(chatId, (r) => (r.streaming?.id === e.message.id ? { ...r, streaming: null, toolName: null } : r));
+          patchLive(chatId, (r) => (r.streaming?.id === e.message.id ? { ...r, notices: dropWaiting(r.notices), streaming: null, toolName: null } : r));
           if (sideId.current === chatId && e.message.note !== "failed") {
             setSide((c) => {
               if (!c || c.id !== chatId) return c;
@@ -239,6 +242,8 @@ export default function App() {
         case "notice":
           // Auto-compact is routine: a quiet status line while it runs, not a warning box.
           if (e.text.includes("auto-compact")) patchLive(chatId, (r) => ({ ...r, progress: "Making room: summarising older messages…" }));
+          // A second rate-limit wait replaces the first line instead of stacking.
+          else if (e.text.startsWith(WAITING)) patchLive(chatId, (r) => ({ ...r, notices: [...dropWaiting(r.notices), e.text] }));
           else patchLive(chatId, (r) => ({ ...r, notices: [...r.notices, e.text] }));
           break;
         case "progress":

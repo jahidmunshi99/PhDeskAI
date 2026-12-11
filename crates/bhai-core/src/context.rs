@@ -44,9 +44,20 @@ pub struct BrowserInfo {
     pub chrome_connected: bool,
     /// Settings › AI browser is "Your Chrome".
     pub chrome_default: bool,
+    /// The browser tools are not sent yet: the model has `use_browser` to load them (keeps plain chats small).
+    pub lazy: bool,
 }
 
+/// What the model is told while the browser tools are not loaded.
+const BROWSER_LAZY_TEXT: &str = "
+A web browser is available but its tools are not loaded. To look something up or read a public page, use web_search and \
+web_fetch (fast, no browser). Call use_browser first only when the user asks for a browser, or a page needs clicking, \
+signing in, JavaScript or a local dev server; the browser tools are then yours from the next step.\n";
+
 fn browser_text(b: &BrowserInfo) -> String {
+    if b.lazy {
+        return BROWSER_LAZY_TEXT.to_string();
+    }
     let mut s = String::from("
 You have a web browser: browser_open, browser_read, browser_click, browser_type, browser_back, browser_screenshot, \
 browser_click_at, browser_scroll, browser_key, browser_console, browser_eval.\n\
