@@ -147,6 +147,42 @@ fn effort_fallback(body: &Value, err: &str) -> Option<Value> {
     Some(out)
 }
 
+/// Tool results carry text only; their pictures move into one user message placed after each run of
+/// tool results (a user message between results of one call batch would break the order servers require).
+fn tool_pictures_to_user(body: &mut Value) {
+    let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut pics: Vec<Value> = vec![];
+    for mut m in std::mem::take(msgs) {
+        let is_tool = m.get("role").and_then(Value::as_str) == Some("tool");
+        if !is_tool && !pics.is_empty() {
+            let mut parts = vec![json!({"type": "text", "text": "Pictures returned by the tool calls above:"})];
+            parts.append(&mut pics);
+            out.push(json!({"role": "user", "content": parts}));
+        }
+        if is_tool {
+            if let Some(Value::Array(parts)) = m.get("content").cloned() {
+                let mut text = vec![];
+                for p in parts {
+                    match p.get("type").and_then(Value::as_str) {
+                        Some("image_url") => pics.push(p),
+                        _ => text.push(p.get("text").and_then(Value::as_str).unwrap_or_default().to_string()),
+                    }
+                }
+                let t = text.join("\n");
+                m["content"] = json!(if t.trim().is_empty() { "(picture: see the next message)".to_string() } else { t });
+            }
+        }
+        out.push(m);
+    }
+    if !pics.is_empty() {
+        let mut parts = vec![json!({"type": "text", "text": "Pictures returned by the tool calls above:"})];
+        parts.append(&mut pics);
+        out.push(json!({"role": "user", "content": parts}));
+    }
+    *msgs = out;
+}
+
 /// A /chat/completions body as an OpenAI /responses body (stateless: `store: false`).
 fn to_responses(b: &Value) -> Value {
     fn part(p: &Value) -> Value {
@@ -605,6 +641,11 @@ pub async fn stream_chat(
             }
         }
     }
+    // OpenAI-style servers take only text in a tool result (Anthropic's: "Input should be a valid string").
+    // Pictures from tool results go in one user message after that run of results.
+    if !openai {
+        tool_pictures_to_user(&mut body);
+    }
     let mut effort_fixed = false;
     let (resp, started) = loop {
         let started = Instant::now();
@@ -1026,5 +1067,29 @@ mod tests {
         let e = stream_chat(&reqwest::Client::new(), &s, json!({"model":"m","messages":[]}), &CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(e.to_string().contains("429"), "{e}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), RATE_RETRIES as usize + 1);
+    }
+
+    #[test]
+    fn tool_pictures_move_to_a_user_message_after_the_results() {
+        let mut b = json!({"messages": [
+            {"role": "user", "content": "look"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]},
+            {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "shot"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "plain"},
+            {"role": "assistant", "content": "done"}
+        ]});
+        tool_pictures_to_user(&mut b);
+        let m = b["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 6);
+        assert_eq!(m[2]["content"], json!("shot"));
+        assert_eq!(m[3]["content"], json!("plain"));
+        assert_eq!(m[4]["role"], "user");
+        assert_eq!(m[4]["content"][1]["image_url"]["url"], "data:image/png;base64,AA");
+        assert_eq!(m[5]["role"], "assistant");
+        // A picture in the last results (the usual case: the model looks next) still goes out.
+        let mut b = json!({"messages": [{"role": "tool", "tool_call_id": "a", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}]});
+        tool_pictures_to_user(&mut b);
+        assert_eq!(b["messages"][1]["role"], "user");
+        assert_eq!(b["messages"][0]["content"], json!("(picture: see the next message)"));
     }
 }
