@@ -142,6 +142,8 @@ pub struct RunCtx {
     pub image: Option<Arc<std::sync::Mutex<Option<crate::image::ImageRequest>>>>,
     /// Background tasks (long-running commands), when the app keeps them.
     pub tasks: Option<Arc<crate::tasks::Tasks>>,
+    /// Saved dev servers per project (browser panel Servers menu).
+    pub devservers: Option<Arc<crate::devservers::DevServers>>,
     /// Memory and skills, when the app keeps them.
     pub memory: Option<Arc<crate::memory::MemoryStore>>,
     /// Set once this run has read text from outside (web pages): from then on a memory_save asks first,
@@ -453,6 +455,9 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         if rc.tasks.is_some() && root.is_some() && chat.mode == Mode::Work {
             defs.extend(crate::tasks::definitions());
         }
+        if rc.devservers.is_some() && root.is_some() && pid.is_some() {
+            defs.extend(crate::devservers::definitions(chat.mode == Mode::Work));
+        }
         if chat.mode == Mode::Work && rc.servers.as_ref().is_some_and(|x| !x.list().is_empty()) {
             defs.push(crate::servers::definition());
         }
@@ -641,6 +646,11 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                 memory_call(host, &call.name, &call.arguments, pid.as_deref(), rc, asked_skill).await
             } else if call.name == "task_output" || call.name == "task_stop" {
                 task_call(&call.name, &call.arguments, &chat.id, rc)
+            } else if crate::devservers::is_devserver_tool(&call.name) {
+                match (root.as_ref(), pid.as_deref()) {
+                    (Some(root), Some(p)) => devserver_call(host, &call.name, &call.arguments, root, p, &chat.mode, rc).await,
+                    _ => ToolOutcome::err(&call.name, "Dev servers".into(), "no project folder is open in this chat".into()),
+                }
             } else if call.name == "ask_agent" {
                 match root.as_ref() {
                     Some(root) => agent_call(host, &call.arguments, root, &chat.mode, rc).await,
@@ -2349,6 +2359,109 @@ async fn compact_upto(client: &reqwest::Client, s: &Settings, model: &ModelInfo,
     chat.overview = None;
     chat.updated = crate::now_ms();
     Ok(())
+}
+
+/// dev_server_list / _start / _stop / _add. Saved servers start and stop without a card (the user saved
+/// them); a launch.json entry asks once (and again when its command changed); adding one always shows the
+/// exact command — in every permission level, since a saved server later runs without asking.
+async fn devserver_call(host: &dyn Host, name: &str, args: &str, root: &crate::paths::ProjectRoot, pid: &str, mode: &Mode, rc: &RunCtx) -> ToolOutcome {
+    let Some(ds) = rc.devservers.clone() else { return ToolOutcome::err(name, "Dev servers".into(), "dev servers are not available here".into()) };
+    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if name == "dev_server_list" {
+        let (ds2, r, p) = (ds.clone(), root.path().to_path_buf(), pid.to_string());
+        let list = tokio::task::spawn_blocking(move || ds2.list(&p, &r)).await.unwrap_or_default();
+        let text = crate::devservers::describe(&list);
+        return ToolOutcome::ok(name, "List dev servers".into(), text.clone(), text);
+    }
+    if *mode != Mode::Work {
+        return ToolOutcome::err(name, "Dev servers".into(), "starting, stopping and adding servers needs a work permission level".into());
+    }
+    let never = || false;
+    match name {
+        "dev_server_add" => {
+            let form = crate::devservers::ServerForm { id: None, name: s("name"), command: s("command"), port: v.get("port").and_then(|p| p.as_u64()).filter(|p| *p <= 65535).unwrap_or(0) as u16, folder: s("folder") };
+            let summary = format!("Save dev server \"{}\" (port {})", form.name, form.port);
+            if let Some(dir) = Some(form.folder.as_str()).filter(|f| !f.is_empty()) {
+                if let Err(e) = root.resolve_existing(dir) {
+                    return ToolOutcome::err(name, summary, e.to_string());
+                }
+            }
+            let shown = if form.folder.is_empty() { form.command.clone() } else { format!("cd {} && {}", form.folder, form.command) };
+            match ask(host, rc, "command", &summary, None, Some(shown), &never).await {
+                Decision::Allow | Decision::AllowAlways => {}
+                Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
+                _ => return ToolOutcome::denied(name, summary, "Saving a server needs its own approval."),
+            }
+            match ds.save(pid, &form) {
+                Ok(_) => {
+                    host.emit(Event::Tasks);
+                    ToolOutcome::ok(name, summary, format!("Saved. Start it with dev_server_start {{\"name\": \"{}\"}}.", form.name), String::new())
+                }
+                Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+            }
+        }
+        "dev_server_stop" => {
+            let which = s("name");
+            let summary = format!("Stop dev server {which}");
+            let Some(found) = ds.find(pid, root.path(), &which) else { return ToolOutcome::err(name, summary, format!("no server `{which}` in this project (see dev_server_list)")) };
+            let was = ds.stop(pid, &found.id);
+            host.emit(Event::Tasks);
+            ToolOutcome::ok(name, summary, if was { "Stopped.".into() } else { "It was not running.".into() }, String::new())
+        }
+        _ => {
+            let which = s("name");
+            let summary = format!("Start dev server {which}");
+            let Some(found) = ds.find(pid, root.path(), &which) else { return ToolOutcome::err(name, summary, format!("no server `{which}` in this project (see dev_server_list)")) };
+            let mut approve = false;
+            if ds.list(pid, root.path()).iter().any(|x| x.id == found.id && x.needs_ok) {
+                let shown = if found.folder.is_empty() { found.command.clone() } else { format!("cd {} && {}", found.folder, found.command) };
+                let summary = format!("{summary} (from .claude/launch.json)");
+                match ask(host, rc, "command", &summary, None, Some(shown), &never).await {
+                    Decision::Allow | Decision::AllowAlways => approve = true,
+                    Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
+                    _ => return ToolOutcome::denied(name, summary, "This server needs its own approval."),
+                }
+            }
+            if rc.cancel.is_cancelled() {
+                return ToolOutcome::denied(name, summary, "Stopped by the user.");
+            }
+            let (ds2, r, p, id, stop) = (ds.clone(), root.clone(), pid.to_string(), found.id.clone(), rc.cancel.clone());
+            let task = match tokio::task::spawn_blocking(move || ds2.start(&p, &r, &id, approve, &stop)).await {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => return ToolOutcome::err(name, summary, e.to_string()),
+                Err(e) => return ToolOutcome::err(name, summary, format!("start failed: {e}")),
+            };
+            host.emit(Event::Tasks);
+            // Wait (up to 30 s) for the port to answer, or for the server to end.
+            let port = found.port;
+            let mut up = false;
+            for _ in 0..60 {
+                if !task.running() || rc.cancel.is_cancelled() {
+                    break;
+                }
+                if tokio::task::spawn_blocking(move || crate::devservers::answering(port)).await.unwrap_or(false) {
+                    up = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let report = crate::tasks::report(&task, 4_000);
+            let url = crate::devservers::url_of(port);
+            let text = if up {
+                format!("Running at {url}\n{report}")
+            } else if task.running() {
+                format!("Started, but nothing answers at {url} yet (still starting, or it uses another port). Check again with dev_server_list.\n{report}")
+            } else {
+                format!("It ended before answering.\n{report}")
+            };
+            let mut o = ToolOutcome::ok(name, summary, text.clone(), format!("$ {}\n{text}", found.command));
+            if !task.running() && task.view().exit_code != Some(0) {
+                o.record.status = ToolStatus::Error;
+            }
+            o
+        }
+    }
 }
 
 /// task_output / task_stop: only tasks this chat started.

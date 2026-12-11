@@ -1386,6 +1386,7 @@ export default function App() {
           expanded={expanded}
           onExpand={setExpanded}
           canPlace={!narrow}
+          project={project ? { id: project.id, name: project.name } : null}
           onHide={() => setPanel(null)}
           onMenu={() => setPanel("menu")}
           onError={showError}
@@ -1396,7 +1397,7 @@ export default function App() {
       {panel === "changes" && <ChangesPanel chat={chat} head={head("changes")} />}
       {panel === "files" && <FilesPanel project={project} head={head("files")} onError={showError} />}
       {panel === "terminal" && <TerminalPanel key={termKey} projectId={project?.id ?? null} head={head("terminal")} onError={showError} />}
-      {panel === "tasks" && <TasksPanel head={head("tasks")} chatTitle={(id) => chats.find((c) => c.id === id)?.title ?? (chat?.id === id ? chat.title : "a chat")} onError={showError} />}
+      {panel === "tasks" && <TasksPanel head={head("tasks")} chatTitle={(id) => id.startsWith("devserver:") ? `dev server of ${projects.find((p) => `devserver:${p.id}` === id)?.name ?? "a project"}` : chats.find((c) => c.id === id)?.title ?? (chat?.id === id ? chat.title : "a chat")} onError={showError} />}
       {panel === "side" && (
         <SideChat
           head={head("side")}

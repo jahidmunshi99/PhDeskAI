@@ -80,6 +80,8 @@ struct AppState {
     model_dl: Mutex<Option<CancellationToken>>,
     /// Long-running commands the AI started (Background tasks panel); all stopped on quit.
     tasks: Arc<bhai_core::tasks::Tasks>,
+    /// Saved dev servers per project (browser Servers menu); their tasks live in `tasks`.
+    devservers: Arc<bhai_core::devservers::DevServers>,
     /// Memory and skills (global + per project).
     memory: Arc<bhai_core::memory::MemoryStore>,
     /// The last import scan (skills or memory), with the scope it was made for. The window answers with numbers into it.
@@ -1774,6 +1776,66 @@ async fn skill_export(app: tauri::AppHandle, state: State<'_, AppState>, scope: 
     state.memory.export_skill(p.as_deref(), &scope_of(&scope), &name, &path).map(|f| Some(f.to_string_lossy().into_owned())).map_err(e2s)
 }
 
+/// A project's folder, checked (the window sends only the project id).
+fn project_root(state: &AppState, project_id: &str) -> CmdResult<bhai_core::paths::ProjectRoot> {
+    let p = project_by_id(state, &Some(project_id.to_string()))?.ok_or("No project.")?;
+    bhai_core::paths::ProjectRoot::new(&p.path).map_err(e2s)
+}
+
+#[tauri::command]
+async fn devservers_list(state: State<'_, AppState>, project_id: String) -> CmdResult<Vec<bhai_core::devservers::ServerView>> {
+    let root = project_root(&state, &project_id)?;
+    let ds = state.devservers.clone();
+    tauri::async_runtime::spawn_blocking(move || ds.list(&project_id, root.path())).await.map_err(e2s)
+}
+
+#[tauri::command]
+fn devservers_save(state: State<'_, AppState>, project_id: String, form: bhai_core::devservers::ServerForm) -> CmdResult<String> {
+    let root = project_root(&state, &project_id)?;
+    let f = form.folder.trim();
+    if !f.is_empty() {
+        let dir = root.resolve_existing(f).map_err(e2s)?;
+        if !dir.is_dir() {
+            return Err(format!("`{f}` is not a folder in this project."));
+        }
+    }
+    state.devservers.save(&project_id, &form).map_err(e2s)
+}
+
+#[tauri::command]
+fn devservers_delete(state: State<'_, AppState>, project_id: String, id: String) -> CmdResult<()> {
+    state.devservers.delete(&project_id, &id).map_err(e2s)
+}
+
+/// Starts a server. A launch.json entry not approved yet answers `{needs_ok: <command>}`; the window shows the
+/// command and calls again with `approve` after the user's OK.
+#[tauri::command]
+async fn devservers_start(app: tauri::AppHandle, state: State<'_, AppState>, project_id: String, id: String, approve: bool) -> CmdResult<serde_json::Value> {
+    use tauri::Emitter;
+    let root = project_root(&state, &project_id)?;
+    let ds = state.devservers.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || ds.start(&project_id, &root, &id, approve, &Default::default())).await.map_err(e2s)?;
+    let _ = app.emit("tasks-changed", ());
+    match r {
+        Ok(t) => Ok(serde_json::json!({ "task_id": t.id })),
+        Err(e) => match e.to_string().strip_prefix(bhai_core::devservers::NEEDS_OK) {
+            Some(cmd) => Ok(serde_json::json!({ "needs_ok": cmd })),
+            None => Err(e.to_string()),
+        },
+    }
+}
+
+#[tauri::command]
+fn devservers_stop(app: tauri::AppHandle, state: State<'_, AppState>, project_id: String, id: Option<String>) -> usize {
+    use tauri::Emitter;
+    let n = match id {
+        Some(id) => state.devservers.stop(&project_id, &id) as usize,
+        None => state.devservers.stop_all(&project_id),
+    };
+    let _ = app.emit("tasks-changed", ());
+    n
+}
+
 #[tauri::command]
 fn tasks_list(state: State<'_, AppState>) -> Vec<bhai_core::tasks::TaskView> {
     state.tasks.list()
@@ -1800,6 +1862,7 @@ fn remove_project(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let next: Vec<Project> = projects.iter().filter(|p| p.id != id).cloned().collect();
     state.store.save_projects(&next).map_err(e2s)?;
     *projects = next;
+    state.devservers.forget_project(&id);
     Ok(())
 }
 
@@ -2331,6 +2394,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         chrome_sites: state.chrome_sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         last_browser: state.last_browser.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         tasks: Some(state.tasks.clone()),
+        devservers: Some(state.devservers.clone()),
         memory: Some(state.memory.clone()),
         tainted: Default::default(),
         servers: Some(state.servers.clone()),
@@ -3415,12 +3479,14 @@ pub fn run() {
             s.list_chats().unwrap_or_default().iter().filter_map(|m| s.load_chat(&m.id).ok()).collect()
         }))
     };
+    let tasks = bhai_core::tasks::Tasks::new();
     let state = AppState {
         web_always: Arc::new(bhai_core::web::AlwaysSites::load(data_root().join("web-sites.json"))),
         outside: home_dir()
             .and_then(|h| bhai_core::outside::Policy::new(&h, &[data_root()]).ok())
             .map(bhai_core::outside::Grants::new),
-        tasks: bhai_core::tasks::Tasks::new(),
+        devservers: bhai_core::devservers::DevServers::open(&data_root(), tasks.clone()),
+        tasks,
         memory: Arc::new(bhai_core::memory::MemoryStore::new(&data_root())),
         import_scan: Mutex::new(None),
         sides: Default::default(),
@@ -3584,6 +3650,11 @@ pub fn run() {
             task_output,
             task_stop,
             task_forget,
+            devservers_list,
+            devservers_save,
+            devservers_delete,
+            devservers_start,
+            devservers_stop,
             chrome_state,
             chrome_setup,
             get_settings,

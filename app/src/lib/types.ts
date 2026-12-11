@@ -322,3 +322,19 @@ export interface FoundMemory {
   private: boolean;
   part_count: number;
 }
+
+/** A project's dev server (saved by the user, or from the project's .claude/launch.json). */
+export interface DevServer {
+  id: string;
+  name: string;
+  command: string;
+  port: number;
+  folder: string;
+  source: "saved" | "launch.json";
+  running: boolean;
+  answering: boolean;
+  url: string;
+  needs_ok: boolean;
+  task_id: string | null;
+}
+export interface DevServerForm { id?: string; name: string; command: string; port: number; folder: string }

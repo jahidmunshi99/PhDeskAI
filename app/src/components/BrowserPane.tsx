@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeft, ArrowRight, ChevronDown, Globe, Loader2, MoreHorizontal, PanelRight, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronDown, Globe, Loader2, MoreHorizontal, PanelRight, Plus, RotateCw, Server, X } from "lucide-react";
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu } from "@tauri-apps/api/menu";
 import { LogicalPosition } from "@tauri-apps/api/dpi";
 import { api, errText } from "../lib/api";
 import { keys } from "../lib/platform";
-import type { BrowserState, PageView } from "../lib/types";
+import type { BrowserState, DevServer, DevServerForm, PageView } from "../lib/types";
 
 /** Where the side panel sits. */
 export type PanelPos = "right" | "left" | "bottom";
@@ -31,13 +31,16 @@ interface Props {
   onExpand: (on: boolean) => void;
   /** False in a narrow window (the panel is a drawer there). */
   canPlace: boolean;
+  /** The chat's project (its dev servers are in the Servers menu); null in a plain chat. */
+  project: { id: string; name: string } | null;
 }
 
 /**
  * The browser panel. The page itself is a separate native web view (with its own cookies) that BHAI places
  * over the `.browser-page` box below; this component draws the bar and reports where that box is.
  */
-export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos, onPos, expanded, onExpand, canPlace }: Props) {
+export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos, onPos, expanded, onExpand, canPlace, project }: Props) {
+  const [form, setForm] = useState<(DevServerForm & { portText: string }) | null>(null);
   const [st, setSt] = useState<BrowserState>({ open: false, url: "", title: "", loading: false, tabs: [], active: null, view: {}, user_view: {} });
   const [custom, setCustom] = useState<{ w: string; h: string } | null>(null);
   const [addr, setAddr] = useState("");
@@ -169,6 +172,97 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
     }
   }
 
+  /** Opens a server's page in this panel once its port answers (up to a minute). */
+  async function openWhenUp(pid: string, id: string) {
+    for (let i = 0; i < 60; i++) {
+      const s = (await api.devserversList(pid).catch(() => [] as DevServer[])).find((x) => x.id === id);
+      if (!s || !s.running) return;
+      if (s.answering) {
+        await api.browserGo(s.url).catch((e) => onError(errText(e)));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+
+  async function startServer(pid: string, s: DevServer, approve = false) {
+    try {
+      const r = await api.devserversStart(pid, s.id, approve);
+      if (r.needs_ok) {
+        onConfirm(
+          `Run "${s.name}"?`,
+          `This server comes from the project's .claude/launch.json, not from you. It runs this command in ${s.folder ? `the folder ${s.folder}` : "the project folder"}:\n\n${r.needs_ok}\n\nBHAI asks once, and again if the command changes.`,
+          "Run",
+          () => void startServer(pid, s, true),
+        );
+        return;
+      }
+      void openWhenUp(pid, s.id);
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  async function serversMenu(btn: HTMLElement) {
+    if (!project) return;
+    const pid = project.id;
+    try {
+      const list = await api.devserversList(pid);
+      const items: (MenuItem | PredefinedMenuItem | Submenu)[] = [];
+      for (const s of list) {
+        const sub: (MenuItem | PredefinedMenuItem)[] = [
+          s.running
+            ? await MenuItem.new({ text: "Stop", action: () => void api.devserversStop(pid, s.id).catch((e) => onError(errText(e))) })
+            : await MenuItem.new({ text: "Start", action: () => void startServer(pid, s) }),
+          await MenuItem.new({ text: `Open ${s.url.replace(/\/$/, "")}`, enabled: s.answering, action: () => void api.browserGo(s.url).catch((e) => onError(errText(e))) }),
+        ];
+        if (s.source === "saved") {
+          sub.push(await PredefinedMenuItem.new({ item: "Separator" }));
+          sub.push(await MenuItem.new({ text: "Edit…", action: () => setForm({ id: s.id, name: s.name, command: s.command, port: s.port, folder: s.folder, portText: String(s.port) }) }));
+          sub.push(
+            await MenuItem.new({
+              text: "Remove",
+              action: () => onConfirm(`Remove "${s.name}"?`, "BHAI forgets this server (stopping it if it runs). Your project files are not touched.", "Remove", () => void api.devserversDelete(pid, s.id).catch((e) => onError(errText(e)))),
+            }),
+          );
+        }
+        const state = s.running ? (s.answering ? "running" : "starting…") : s.answering ? "port in use" : "stopped";
+        items.push(await Submenu.new({ text: `${s.running ? "● " : ""}${s.name} · ${s.port} — ${state}${s.source === "launch.json" ? " (launch.json)" : ""}`, items: sub }));
+      }
+      if (list.length === 0) items.push(await MenuItem.new({ text: "No servers yet", enabled: false }));
+      items.push(await PredefinedMenuItem.new({ item: "Separator" }));
+      items.push(
+        await MenuItem.new({
+          text: "Stop all",
+          enabled: list.some((s) => s.running),
+          action: () => void api.devserversStop(pid, null).catch((e) => onError(errText(e))),
+        }),
+      );
+      items.push(await MenuItem.new({ text: "Add server…", action: () => setForm({ name: "", command: "", port: 0, folder: "", portText: "" }) }));
+      const m = await Menu.new({ items });
+      const r = btn.getBoundingClientRect();
+      const top = Math.max(0, window.outerHeight - window.innerHeight);
+      await m.popup(new LogicalPosition(Math.max(0, r.right - 260), r.bottom + top + 4));
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  async function saveForm() {
+    if (!form || !project) return;
+    const port = Math.round(Number(form.portText));
+    if (!(port >= 1 && port <= 65535)) {
+      onError("The port must be a number from 1 to 65535.");
+      return;
+    }
+    try {
+      await api.devserversSave(project.id, { id: form.id, name: form.name, command: form.command, port, folder: form.folder });
+      setForm(null);
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
   async function newTab() {
     try {
       await api.browserNewTab();
@@ -239,10 +333,52 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
             }
           }}
         />
+        {project && (
+          <button className="icon-btn sm" aria-label={`Dev servers of ${project.name}`} title="Dev servers" onClick={(e) => void serversMenu(e.currentTarget)}>
+            <Server size={15} />
+          </button>
+        )}
         <button className="icon-btn sm" aria-label="More browser options" title="More" onClick={(e) => void moreMenu(e.currentTarget)}>
           <MoreHorizontal size={16} />
         </button>
       </div>
+      {form && project && (
+        <form
+          className="browser-server-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveForm();
+          }}
+        >
+          <div className="small muted">{form.id ? "Edit server" : `New dev server for ${project.name}`}</div>
+          <label className="field">
+            <span className="small">Name</span>
+            <input className="input" value={form.name} placeholder="web" onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          </label>
+          <label className="field">
+            <span className="small">Command</span>
+            <input className="input mono" value={form.command} placeholder="npm run dev" spellCheck={false} onChange={(e) => setForm({ ...form, command: e.target.value })} />
+          </label>
+          <div className="browser-server-row">
+            <label className="field">
+              <span className="small">Port</span>
+              <input className="input" inputMode="numeric" value={form.portText} placeholder="3000" onChange={(e) => setForm({ ...form, portText: e.target.value })} />
+            </label>
+            <label className="field">
+              <span className="small">Folder (optional)</span>
+              <input className="input" value={form.folder} placeholder="inside the project" spellCheck={false} onChange={(e) => setForm({ ...form, folder: e.target.value })} />
+            </label>
+          </div>
+          <div className="browser-server-row end">
+            <button type="button" className="btn sm" onClick={() => setForm(null)}>
+              Cancel
+            </button>
+            <button type="submit" className="btn sm primary">
+              Save
+            </button>
+          </div>
+        </form>
+      )}
       {custom && (
         <form
           className="browser-custom"

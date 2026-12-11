@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, PluginFound, PluginInstalled, PageView, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, PluginFound, PluginInstalled, PageView, DevServer, DevServerForm, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -173,6 +173,11 @@ export const api = {
   browserOpenExternal: () => invoke<void>("browser_open_external"),
   browserCloseOthers: () => invoke<void>("browser_close_others"),
   browserSetView: (view: PageView) => invoke<void>("browser_set_view", { view }),
+  devserversList: (projectId: string) => invoke<DevServer[]>("devservers_list", { projectId }),
+  devserversSave: (projectId: string, form: DevServerForm) => invoke<string>("devservers_save", { projectId, form }),
+  devserversDelete: (projectId: string, id: string) => invoke<void>("devservers_delete", { projectId, id }),
+  devserversStart: (projectId: string, id: string, approve: boolean) => invoke<{ task_id?: string; needs_ok?: string }>("devservers_start", { projectId, id, approve }),
+  devserversStop: (projectId: string, id: string | null) => invoke<number>("devservers_stop", { projectId, id }),
   browserClearData: () => invoke<void>("browser_clear_data"),
   browserNewTab: () => invoke<void>("browser_new_tab"),
   browserSelectTab: (id: number) => invoke<void>("browser_select_tab", { id }),

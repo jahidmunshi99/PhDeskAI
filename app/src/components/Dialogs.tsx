@@ -60,7 +60,7 @@ export function Modal({ title, children, onClose, wide }: { title: string; child
 export function Confirm({ title, text, action, danger, onYes, onClose }: { title: string; text: string; action: string; danger?: boolean; onYes: () => void; onClose: () => void }) {
   return (
     <Modal title={title} onClose={onClose}>
-      <p>{text}</p>
+      <p className="confirm-text">{text}</p>
       <div className="modal-actions">
         <button className="btn" onClick={onClose}>
           Cancel

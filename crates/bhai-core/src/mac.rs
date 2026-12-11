@@ -593,6 +593,7 @@ mod tests {
             last_browser: Default::default(),
             image: None,
             tasks: None,
+            devservers: None,
             memory: None,
             tainted: Default::default(),
             servers: None,

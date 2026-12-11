@@ -43,6 +43,7 @@ pub mod mail;
 pub mod oauth;
 pub mod mcp;
 pub mod plugins;
+pub mod devservers;
 
 pub use reqwest;
 
