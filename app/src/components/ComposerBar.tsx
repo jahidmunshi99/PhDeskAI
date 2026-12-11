@@ -77,7 +77,7 @@ const SIZES: { key: string; label: string; desc: string }[] = [
 
 /** "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS" → "Qwen4 35B": the family and size, as Claude shows "Opus 5.5". */
 export function shortModel(name: string): string {
-  const base = name.replace(/\.gguf$/i, "").split("/").pop() ?? name;
+  const base = name.replace(/\.gguf$/i, "").split(/[\\/]/).pop() ?? name;
   const parts = base.split(/[-_ ]+/).filter(Boolean);
   const size = parts.findIndex((p) => /^\d+(\.\d+)?[bm]$/i.test(p));
   const pick = size >= 0 ? parts.slice(0, size + 1) : parts.slice(0, 2);

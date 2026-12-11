@@ -102,7 +102,7 @@ function StepPictures({ t }: { t: ToolRecord }) {
   return (
     <div className="step-pics">
       {urls.map((u) => (
-        <button key={u.path} className="step-pic" onClick={() => ctx?.onImage?.(u.url)} aria-label={`Open ${u.path.split("/").pop()}`} title={u.path}>
+        <button key={u.path} className="step-pic" onClick={() => ctx?.onImage?.(u.url)} aria-label={`Open ${u.path.split(/[\\/]/).pop()}`} title={u.path}>
           <img src={u.url} alt="" />
         </button>
       ))}
