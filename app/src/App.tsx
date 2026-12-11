@@ -13,7 +13,7 @@ import { ProjectsPage, SearchDialog } from "./components/Library";
 import { MemoryDialog } from "./components/MemoryDialog";
 import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
-import { keys } from "./lib/platform";
+import { isMac, keys } from "./lib/platform";
 import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
@@ -330,6 +330,13 @@ export default function App() {
           localStorage.setItem("bhai.panel", pk);
           return pk;
         });
+      }
+      // Ctrl+Q quits on Windows and Linux (macOS: ⌘Q in the app menu). Not inside the Terminal panel,
+      // where Ctrl+Q belongs to the shell.
+      if (!isMac && e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "q"
+        && !(e.target instanceof Element && e.target.closest(".xterm"))) {
+        e.preventDefault();
+        api.quitApp().catch(() => {});
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.shiftKey) {
         e.preventDefault();

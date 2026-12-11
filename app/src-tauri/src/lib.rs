@@ -228,6 +228,12 @@ fn app_info(state: State<'_, AppState>) -> AppInfo {
     }
 }
 
+/// Ctrl+Q on Windows and Linux (macOS has ⌘Q in its app menu): the same exit as the tray's "Quit BHAI".
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> SettingsView {
     state.settings.lock().unwrap().view()
@@ -3259,6 +3265,7 @@ pub fn run() {
         })
         .invoke_handler(only_main(tauri::generate_handler![
             app_info,
+            quit_app,
             rename_project,
             fork_chat,
             promote_chat,

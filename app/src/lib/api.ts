@@ -8,6 +8,7 @@ if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS_
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  quitApp: () => invoke<void>("quit_app"),
   getSettings: () => invoke<SettingsView>("get_settings"),
   saveSettings: (update: SettingsUpdate) => invoke<SettingsView>("save_settings", { update }),
   listModels: () => invoke<ModelInfo[]>("list_models"),
