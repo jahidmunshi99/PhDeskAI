@@ -77,8 +77,19 @@ fn connect_error(e: reqwest::Error, s: &Settings) -> Error {
     }
 }
 
+/// Anthropic's own address: its OpenAI-compatible part answers chats with a Bearer key, but its model list is the
+/// native API, which wants `x-api-key` + `anthropic-version` (and pages 20 at a time unless asked for more).
+fn is_anthropic(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.anthropic.com"))).unwrap_or(false)
+}
+
 pub async fn list_models(c: &reqwest::Client, s: &Settings) -> Result<Vec<ModelInfo>> {
-    let r = auth(c.get(format!("{}/models", s.base_url)), s)
+    let req = if is_anthropic(&s.base_url) {
+        c.get(format!("{}/models?limit=1000", s.base_url)).header("x-api-key", &s.api_key).header("anthropic-version", "2023-06-01")
+    } else {
+        auth(c.get(format!("{}/models", s.base_url)), s)
+    };
+    let r = req
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -92,7 +103,7 @@ pub async fn list_models(c: &reqwest::Client, s: &Settings) -> Result<Vec<ModelI
     let mut out = vec![];
     for m in v.get("data").and_then(Value::as_array).cloned().unwrap_or_default() {
         let Some(id) = m.get("id").and_then(Value::as_str) else { continue };
-        let ctx = ["context_length", "max_model_len", "context_window", "max_context_length"]
+        let ctx = ["context_length", "max_model_len", "context_window", "max_context_length", "max_input_tokens"]
             .iter()
             .find_map(|k| m.get(*k).and_then(Value::as_u64))
             .map(|n| n.min(u32::MAX as u64) as u32);
@@ -581,6 +592,14 @@ mod tests {
         // A 429 with room left (wait, don't shrink) and unrelated errors: none.
         assert_eq!(too_large_limit("server answered 429 Too Many Requests: Limit 8000, Used 3795, Requested 5403"), None);
         assert_eq!(too_large_limit("server answered 400 Bad Request: whisper"), None);
+    }
+
+    #[test]
+    fn only_anthropics_own_address_gets_its_headers() {
+        assert!(is_anthropic("https://api.anthropic.com/v1"));
+        assert!(is_anthropic("https://API.anthropic.com/v1/"));
+        assert!(!is_anthropic("https://api.anthropic.com.evil.test/v1"));
+        assert!(!is_anthropic("https://api.groq.com/openai/v1"));
     }
 
     #[test]
