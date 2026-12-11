@@ -248,18 +248,10 @@ pub fn decide(url: &str, resolved: &[IpAddr], top_level: bool) -> Result<Verdict
     }
 }
 
-/// May the page itself (the top-level document) go to `next`? Only on the approved site, or the same host moving
-/// from plain http to https (the rule web_fetch uses for redirects). Another site needs its own approval.
+/// May the page itself (the top-level document) go to `next`? Only on the approved site, the same host moving
+/// from plain http to https, or its "www." twin (the rule web_fetch uses for redirects). Another site needs its own approval.
 pub fn top_level_allowed(approved: &reqwest::Url, next: &reqwest::Url) -> bool {
-    if web::origin(next) == web::origin(approved) {
-        return true;
-    }
-    approved.scheme() == "http"
-        && approved.port_or_known_default() == Some(80)
-        && next.scheme() == "https"
-        && next.port_or_known_default() == Some(443)
-        && approved.host_str().is_some()
-        && approved.host_str() == next.host_str()
+    web::origin(next) == web::origin(approved) || web::same_site_move(approved, next)
 }
 
 /// Only reading requests leave the browser: a "read this page" approval never lets page scripts send or change data.
@@ -1882,7 +1874,15 @@ mod tests {
         assert!(ok("http://example.com/", "https://example.com/"), "http to https on the same host");
         assert!(ok("http://example.com/", "http://example.com/x"));
         assert!(!ok("https://example.com/", "https://other.example/"));
-        assert!(!ok("https://example.com/", "https://www.example.com/"), "web_fetch treats www as another site too");
+        assert!(ok("https://example.com/", "https://www.example.com/"), "the www twin is the same site (agreed 2026-12-11)");
+        assert!(ok("https://www.example.com/", "https://example.com/x"));
+        assert!(ok("http://example.com/", "https://www.example.com/"));
+        assert!(!ok("https://example.com/", "http://www.example.com/"), "no downgrade to the twin");
+        assert!(!ok("https://example.com/", "https://www.www.example.com/"), "one www. label only");
+        assert!(!ok("https://www.com/", "https://com/"), "a bare top-level name is not a twin");
+        assert!(!ok("https://example.com/", "https://wwwexample.com/"));
+        assert!(!ok("https://example.com/", "https://www.example.com.evil.net/"));
+        assert!(!ok("https://example.com/", "https://www.example.com:8443/"), "the twin on another port is another site");
         assert!(!ok("https://example.com/", "http://example.com/"), "no downgrade");
         assert!(!ok("https://example.com/", "https://example.com:8443/"), "another port is another site");
         assert!(!ok("http://example.com:8080/", "https://example.com/"), "upgrade only from the plain http port");

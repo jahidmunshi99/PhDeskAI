@@ -140,6 +140,62 @@ pub fn origin(u: &reqwest::Url) -> String {
     u.origin().ascii_serialization()
 }
 
+/// A redirect that stays on the same site: the same host moving from http to https, or between `example.com`
+/// and `www.example.com` (never to http, never to another port). Everything else is another site.
+pub fn same_site_move(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    let (Some(a), Some(b)) = (from.host_str(), to.host_str()) else { return false };
+    let plain = |u: &reqwest::Url| matches!((u.scheme(), u.port_or_known_default()), ("http", Some(80)) | ("https", Some(443)));
+    if !plain(from) || !plain(to) || (from.scheme() == "https" && to.scheme() != "https") {
+        return false;
+    }
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    if a == b {
+        return from.scheme() == "http" && to.scheme() == "https";
+    }
+    // Only names (an IP address has no "www." twin), and only one "www." label more or less.
+    if a.parse::<std::net::IpAddr>().is_ok() || b.parse::<std::net::IpAddr>().is_ok() || a.starts_with('[') || b.starts_with('[') {
+        return false;
+    }
+    let twin = |x: &str, y: &str| x.strip_prefix("www.").is_some_and(|r| r == y && r.contains('.'));
+    twin(&a, &b) || twin(&b, &a)
+}
+
+/// Sites the user allowed for every chat ("Allow always" on a page-read card). Kept in BHAI's data
+/// (`web-sites.json`, 0600); removable in Settings › Internet.
+pub struct AlwaysSites {
+    path: std::path::PathBuf,
+    set: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl AlwaysSites {
+    /// A damaged or unreadable file means an empty list (nothing is allowed by mistake).
+    pub fn load(path: std::path::PathBuf) -> Self {
+        let set = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).unwrap_or_default();
+        let set = set.into_iter().filter(|o| reqwest::Url::parse(o).is_ok_and(|u| origin(&u) == *o)).collect();
+        AlwaysSites { path, set: std::sync::Mutex::new(set) }
+    }
+    pub fn contains(&self, origin: &str) -> bool {
+        self.set.lock().unwrap().contains(origin)
+    }
+    pub fn list(&self) -> Vec<String> {
+        self.set.lock().unwrap().iter().cloned().collect()
+    }
+    pub fn add(&self, origin: &str) -> Result<()> {
+        let mut g = self.set.lock().unwrap();
+        g.insert(origin.to_string());
+        self.write(&g)
+    }
+    pub fn remove(&self, origin: &str) -> Result<()> {
+        let mut g = self.set.lock().unwrap();
+        g.remove(origin);
+        self.write(&g)
+    }
+    fn write(&self, g: &std::collections::BTreeSet<String>) -> Result<()> {
+        let body = serde_json::to_vec_pretty(&g.iter().collect::<Vec<_>>())?;
+        crate::store::write_private(&self.path, &body)
+    }
+}
+
 /// Resolves the host and refuses it unless every address is public. Returns one address to connect to.
 async fn resolve_public(u: &reqwest::Url) -> Result<SocketAddr> {
     let host = u.host_str().ok_or_else(|| Error::msg("the address has no host"))?;
@@ -195,6 +251,7 @@ async fn get(start: reqwest::Url, extra: &[(&str, &str)]) -> Result<Got> {
 
 async fn get_hops(start: reqwest::Url, extra: &[(&str, &str)]) -> Result<Got> {
     let first = origin(&start);
+    let first_url = start.clone();
     let mut url = start;
     for _ in 0..=MAX_REDIRECTS {
         let addr = resolve_public(&url).await?;
@@ -210,10 +267,9 @@ async fn get_hops(start: reqwest::Url, extra: &[(&str, &str)]) -> Result<Got> {
             };
             let next = url.join(loc).map_err(|_| Error::msg("a redirect to a bad address"))?;
             let next = check_url(next.as_str())?;
-            // Same site, or the same host moving from http to https.
-            // Only to the plain https address of the same host (another port is another site).
-            let upgrade = url.scheme() == "http" && url.port_or_known_default() == Some(80) && next.scheme() == "https" && next.port_or_known_default() == Some(443) && url.host_str() == next.host_str();
-            if origin(&next) != first && !upgrade {
+            // Same site, the same host moving from http to https, or the "www." twin of the approved site
+            // (example.com <-> www.example.com): the move is followed under the approval already given.
+            if origin(&next) != first && !same_site_move(&url, &next) && !same_site_move(&first_url, &next) {
                 return Err(Error::msg(format!(
                     "the page moved to another site: {}. Call web_fetch with that address if you want it (the user approves that site).",
                     defang(next.as_str())
@@ -791,13 +847,15 @@ mod tests {
     fn allowed_site_asks_again_for_composed_queries() {
         let u = |x: &str| reqwest::Url::parse(x).unwrap();
         let mut st = crate::browser::SiteState::default();
-        assert!(!crate::agent::web_free(&st, &u("https://docs.rs/serde")), "a new site asks");
+        assert!(!crate::agent::web_free(&st, &u("https://docs.rs/serde"), false), "a new site asks");
         st.web.insert("https://docs.rs".into());
-        assert!(crate::agent::web_free(&st, &u("https://docs.rs/tokio/latest#x")));
-        assert!(!crate::agent::web_free(&st, &u("https://docs.rs/x?key=SECRET")), "a composed query asks");
+        assert!(crate::agent::web_free(&st, &u("https://docs.rs/tokio/latest#x"), false));
+        assert!(!crate::agent::web_free(&st, &u("https://docs.rs/x?key=SECRET"), false), "a composed query asks");
         st.web_links.insert(reqwest::Url::parse("https://DOCS.rs:443/search?q=serde").unwrap().to_string()); // stored normalised
-        assert!(crate::agent::web_free(&st, &u("https://docs.rs/search?q=serde#top")), "a shown link does not");
-        assert!(!crate::agent::web_free(&st, &u("http://docs.rs/serde")), "another scheme is another site");
+        assert!(crate::agent::web_free(&st, &u("https://docs.rs/search?q=serde#top"), false), "a shown link does not");
+        assert!(!crate::agent::web_free(&st, &u("http://docs.rs/serde"), false), "another scheme is another site");
+        assert!(crate::agent::web_free(&st, &u("https://always.example/page"), true), "an always-allowed site reads without asking");
+        assert!(!crate::agent::web_free(&st, &u("https://always.example/x?key=SECRET"), true), "a composed query still asks there");
     }
 
     #[test]

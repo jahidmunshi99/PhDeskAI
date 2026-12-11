@@ -1,4 +1,5 @@
 import { VoiceLearned } from "./VoiceLearned";
+import { WebAlways } from "./WebAlways";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectionsSection } from "./ConnectionsSection";
 import { PickerChoice } from "./PickerChoice";
@@ -436,7 +437,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         <VoiceLearned onError={setError} />
         <h3>Internet</h3>
         <p className="muted small">
-          The AI searches the web and reads pages directly, without a browser. Each new site asks once per chat. Searches use DuckDuckGo
+          The AI searches the web and reads pages directly, without a browser. Each new site asks once per chat, unless you chose “Allow always” for it. Searches use DuckDuckGo
           (no account); for more reliable search, add a free Brave Search API key from api-dashboard.search.brave.com.
         </p>
         <label className="field">
@@ -448,6 +449,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
             </label>
           )}
         </label>
+        <WebAlways onError={setError} />
         <h3>AI browser</h3>
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
         <h3>{appControlTitle}</h3>

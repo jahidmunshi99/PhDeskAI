@@ -419,7 +419,7 @@ export function ApprovalCard({
   onAnswer,
 }: {
   a: PendingApproval;
-  onAnswer: (decision: "allow" | "allow_all" | "allow_site" | "deny", reason?: string) => void;
+  onAnswer: (decision: "allow" | "allow_all" | "allow_site" | "allow_always" | "deny", reason?: string) => void;
 }) {
   const [denying, setDenying] = useState(false);
   const [reason, setReason] = useState("");
@@ -484,9 +484,14 @@ export function ApprovalCard({
             </button>
           )}
           {a.kind === "fetch" && (
-            <button className="btn" onClick={() => onAnswer("allow_site")} title="Pages on this site will be read without asking again in this chat.">
-              Allow this site in this chat
-            </button>
+            <>
+              <button className="btn" onClick={() => onAnswer("allow_site")} title="Pages on this site will be read without asking again in this chat.">
+                Allow in this chat
+              </button>
+              <button className="btn" onClick={() => onAnswer("allow_always")} title="Pages on this site will be read without asking, in every chat. Remove it any time in Settings › Internet.">
+                Allow always
+              </button>
+            </>
           )}
           {a.kind === "server" && (
             <button className="btn" onClick={() => onAnswer("allow_site")} title="Read-only commands on this server will not ask again in this chat. Commands that change, delete, stop or restart something still ask every time.">

@@ -599,6 +599,7 @@ mod tests {
             web: false,
             ocr: None,
             render_tmp: None,
+            web_always: None,
             scratch: None,
             outside: None,
             agent_compact: false,

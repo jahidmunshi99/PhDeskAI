@@ -42,6 +42,8 @@ struct RunHandle {
 }
 
 struct AppState {
+    /// Sites the user allowed for every chat ("Allow always" on a page-read card).
+    web_always: Arc<bhai_core::web::AlwaysSites>,
     /// Files outside the project that the user allowed per chat (None: no home folder known).
     outside: Option<bhai_core::outside::Grants>,
     store: Arc<Store>,
@@ -1180,6 +1182,18 @@ struct ServersView {
     keys: Vec<bhai_core::servers::KeyInfo>,
 }
 
+/// Settings › Internet: the sites allowed for every chat.
+#[tauri::command]
+fn web_always_list(state: State<'_, AppState>) -> Vec<String> {
+    state.web_always.list()
+}
+
+#[tauri::command]
+fn web_always_remove(state: State<'_, AppState>, origin: String) -> CmdResult<Vec<String>> {
+    state.web_always.remove(&origin).map_err(e2s)?;
+    Ok(state.web_always.list())
+}
+
 #[tauri::command]
 fn servers_list(state: State<'_, AppState>) -> CmdResult<ServersView> {
     Ok(ServersView { servers: state.servers.list(), keys: state.servers.keys() })
@@ -2099,6 +2113,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         outside: state.outside.clone(),
         scratch: bhai_core::store::valid_id(&chat.id).then(|| data_root().join("scratch").join(&chat.id)),
         render_tmp: Some(data_root().join("tmp").join("render")),
+        web_always: Some(state.web_always.clone()),
         // bhai-pdf (TextKit) is macOS-only; Windows/Linux make PDFs with Chrome/Edge (`made::make`).
         made: Some((made_root(), cfg!(target_os = "macos").then(|| engine_host::sidecar("bhai-pdf")))),
         mac: Some(bhai_core::mac::Mac {
@@ -2616,6 +2631,7 @@ fn answer_approval(state: State<'_, AppState>, chat_id: String, approval_id: Str
         "allow" => Decision::Allow,
         "allow_all" => Decision::AllowAllEdits,
         "allow_site" => Decision::AllowSite,
+        "allow_always" => Decision::AllowAlways,
         "deny" => Decision::Deny(reason.unwrap_or_default().chars().take(2000).collect()),
         _ => return Err("bad decision".into()),
     };
@@ -3160,6 +3176,7 @@ pub fn run() {
         }))
     };
     let state = AppState {
+        web_always: Arc::new(bhai_core::web::AlwaysSites::load(data_root().join("web-sites.json"))),
         outside: home_dir()
             .and_then(|h| bhai_core::outside::Policy::new(&h, &[data_root()]).ok())
             .map(bhai_core::outside::Grants::new),
@@ -3246,6 +3263,8 @@ pub fn run() {
             fork_chat,
             promote_chat,
             servers_list,
+            web_always_list,
+            web_always_remove,
             server_save,
             server_delete,
             ssh_key_generate,

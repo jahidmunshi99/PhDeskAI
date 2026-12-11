@@ -58,6 +58,8 @@ export const api = {
   memoryImportScan: (scope: MemScope, projectId: string | null) => invoke<{ token: string; items: FoundMemory[] }>("memory_import_scan", { scope, projectId }),
   importPick: (token: string, scope: MemScope, projectId: string | null, ids: number[]) => invoke<string[]>("import_pick", { token, scope, projectId, ids }),
   skillExport: (scope: MemScope, projectId: string | null, name: string) => invoke<string | null>("skill_export", { scope, projectId, name }),
+  webAlwaysList: () => invoke<string[]>("web_always_list"),
+  webAlwaysRemove: (origin: string) => invoke<string[]>("web_always_remove", { origin }),
   serversList: () => invoke<{ servers: ServerItem[]; keys: SshKey[] }>("servers_list"),
   serverSave: (server: ServerItem, old: string | null) => invoke<ServerItem>("server_save", { server, old }),
   serverDelete: (name: string) => invoke<void>("server_delete", { name }),
@@ -155,7 +157,7 @@ export const api = {
   browserSelectTab: (id: number) => invoke<void>("browser_select_tab", { id }),
   browserCloseTab: (id: number) => invoke<void>("browser_close_tab", { id }),
   browserState: () => invoke<BrowserState>("browser_state"),
-  answerApproval: (chatId: string, approvalId: string, decision: "allow" | "allow_all" | "allow_site" | "deny", reason?: string) =>
+  answerApproval: (chatId: string, approvalId: string, decision: "allow" | "allow_all" | "allow_site" | "allow_always" | "deny", reason?: string) =>
     invoke<void>("answer_approval", { chatId, approvalId, decision, reason: reason ?? null }),
   permissionState: (chatId: string) => invoke<{ edits: boolean; commands: boolean; bypass: boolean }>("permission_state", { chatId }),
   setPermission: (chatId: string, edits: boolean, commands: boolean, bypass: boolean) => invoke<void>("set_permission", { chatId, edits, commands, bypass }),
