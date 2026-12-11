@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod browser_host;
+mod capture;
 mod chrome_link;
 mod engine_host;
 mod terminal;
@@ -131,7 +132,21 @@ fn data_root() -> PathBuf {
             return PathBuf::from(d);
         }
     }
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("BHAI")
+    bhai_data_base().unwrap_or_else(|| PathBuf::from(".")).join(DATA_DIR_NAME)
+}
+
+/// The data folder's name. Windows: not "BHAI", because the per-user installer puts the program itself in
+/// %LOCALAPPDATA%\BHAI; the bundle id is also the folder the uninstaller's "delete app data" box removes.
+pub(crate) const DATA_DIR_NAME: &str = if cfg!(windows) { "com.biswashost.bhai" } else { "BHAI" };
+
+/// Where BHAI's data folder lives: Application Support (macOS), ~/.local/share (Linux), and on Windows the LOCAL
+/// app data folder — never Roaming, which a domain profile copies at every sign-in (models are tens of GB).
+pub(crate) fn bhai_data_base() -> Option<PathBuf> {
+    if cfg!(windows) {
+        dirs::data_local_dir()
+    } else {
+        dirs::data_dir()
+    }
 }
 
 struct ChannelHost {
@@ -206,7 +221,8 @@ fn app_info(state: State<'_, AppState>) -> AppInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
         data_dir: state.store.dir().display().to_string(),
-        can_capture: cfg!(target_os = "macos"),
+        // macOS screencapture, Windows xcap + BHAI's overlay, Linux portal / region tool (capture.rs).
+        can_capture: cfg!(any(target_os = "macos", windows, target_os = "linux")),
     }
 }
 
@@ -588,7 +604,7 @@ async fn delete_model(state: State<'_, AppState>, path: String) -> CmdResult<()>
     state.engine.unload(false).await.map_err(e2s)?;
     bhai_core::hub::delete_files(&state.models, &files).map_err(e2s)?;
     let chosen = state.settings.lock().unwrap().local_model.clone();
-    if !chosen.is_empty() && files.iter().any(|f| std::fs::canonicalize(&chosen).map_or(true, |c| &c == f)) {
+    if !chosen.is_empty() && files.iter().any(|f| dunce::canonicalize(&chosen).map_or(true, |c| &c == f)) {
         let next = {
             let mut s = state.settings.lock().unwrap();
             s.local_model.clear();
@@ -639,7 +655,8 @@ async fn read_document(request: tauri::ipc::Request<'_>) -> CmdResult<String> {
     }
 }
 
-/// The bundled programs that read text in pictures (macOS text recognition + Tesseract for Bangla).
+/// The bundled programs that read text in pictures (macOS text recognition + Tesseract for Bangla). Windows/Linux
+/// ship no `bhai-ocr`: there pictures are decoded in Rust and read by Tesseract alone (`Ocr::available`).
 fn picture_reader() -> bhai_core::ocr::Ocr {
     bhai_core::ocr::Ocr {
         helper: engine_host::sidecar("bhai-ocr"),
@@ -764,7 +781,7 @@ async fn pick_model_file(app: tauri::AppHandle, state: State<'_, AppState>) -> C
     use tauri_plugin_dialog::DialogExt;
     let picked = app.dialog().file().set_title("Choose a GGUF model file").add_filter("GGUF model", &["gguf"]).blocking_pick_file();
     let Some(fp) = picked else { return Ok(None) };
-    let path = std::fs::canonicalize(fp.into_path().map_err(e2s)?).map_err(e2s)?;
+    let path = dunce::canonicalize(fp.into_path().map_err(e2s)?).map_err(e2s)?;
     let m = bhai_core::engine::describe_model(&path).map_err(e2s)?;
     state.picked_models.lock().unwrap().insert(m.path.to_string_lossy().into_owned());
     Ok(Some(m))
@@ -777,14 +794,14 @@ async fn add_project(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdRe
     let picked = app.dialog().file().set_title("Open a project folder").blocking_pick_folder();
     let Some(fp) = picked else { return Ok(None) };
     let path = fp.into_path().map_err(e2s)?;
-    let canon = std::fs::canonicalize(&path).map_err(e2s)?;
+    let canon = dunce::canonicalize(&path).map_err(e2s)?;
     if !canon.is_dir() {
         return Err("That is not a folder.".into());
     }
     if canon.parent().is_none() {
         return Err("Pick a project folder, not the whole disk.".into());
     }
-    if let Some(home) = dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok()) {
+    if let Some(home) = dirs::home_dir().and_then(|h| dunce::canonicalize(h).ok()) {
         if canon == home {
             return Err("Pick a project folder inside your home folder, not the home folder itself.".into());
         }
@@ -1431,9 +1448,21 @@ async fn backup_stage(app: tauri::AppHandle, password: String) -> CmdResult<Opti
 fn app_restart(app: tauri::AppHandle) -> CmdResult<()> {
     let exe = std::env::current_exe().map_err(e2s)?;
     let pid = std::process::id().to_string();
+    #[cfg(target_os = "macos")]
     std::process::Command::new("/bin/sh")
         .args(["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec \"$2\"", "sh", &pid])
         .arg(&exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(e2s)?;
+    // Windows/Linux: the new BHAI itself waits until this one is gone (`wait_for_previous`), then starts as
+    // usual (instance lock, single-instance check). No shell.
+    #[cfg(not(target_os = "macos"))]
+    std::process::Command::new(&exe)
+        .arg(RELAUNCH_ARG)
+        .arg(&pid)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1443,13 +1472,47 @@ fn app_restart(app: tauri::AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
+/// `bhai --after-exit <pid>`: started by `app_restart`; waits (up to a minute) for the BHAI that started it.
+#[cfg(not(target_os = "macos"))]
+const RELAUNCH_ARG: &str = "--after-exit";
+
+#[cfg(not(target_os = "macos"))]
+fn wait_for_previous() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some(RELAUNCH_ARG) {
+        return;
+    }
+    let Some(pid) = args.next().and_then(|p| p.parse::<u32>().ok()).filter(|p| *p != 0 && *p != std::process::id()) else { return };
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(h, 60_000);
+            let _ = CloseHandle(h);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
 /// "Test connection": logs in and runs a harmless echo (the user's own click: no approval card).
 #[tauri::command]
 async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<String> {
     let srv = state.servers.get(&name).ok_or("no such server")?;
-    let line = bhai_core::servers::Servers::ssh_command(&srv, "echo BHAI-OK; uname -sr");
     let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-    let out = tokio::task::spawn_blocking(move || bhai_core::shell::run(&line, &cwd, std::time::Duration::from_secs(25), &Default::default())).await.map_err(e2s)?.map_err(e2s)?;
+    // ssh is started directly (Windows: ssh.exe; no shell line anywhere).
+    let out = tokio::task::spawn_blocking(move || {
+        bhai_core::servers::Servers::run(&srv, "echo BHAI-OK; uname -sr", &cwd, std::time::Duration::from_secs(25), &CancellationToken::new())
+    })
+    .await
+    .map_err(e2s)?
+    .map_err(e2s)?;
     if out.output.contains("BHAI-OK") && out.exit_code == Some(0) {
         Ok(out.output.lines().filter(|l| !l.contains("BHAI-OK") && !l.trim().is_empty()).last().unwrap_or("").trim().to_string())
     } else if out.timed_out {
@@ -1668,8 +1731,26 @@ fn remove_old_kv_cache(dir: &std::path::Path) {
     let _ = std::fs::remove_dir(dir); // fails (and keeps it) when anything else is inside
 }
 
+/// The user's home folder. macOS/Linux: $HOME as before. Windows: the profile folder (%USERPROFILE%); a HOME
+/// variable there (Git for Windows sets one) is not the user's real home.
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).or_else(dirs::home_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        dirs::home_dir()
+    }
+}
+
 fn dirs_documents() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents")).filter(|p| p.is_dir())
+    #[cfg(target_os = "macos")]
+    let d = home_dir().map(|h| h.join("Documents"));
+    // Windows/Linux: the system's own Documents folder (localised names, OneDrive redirection, XDG).
+    #[cfg(not(target_os = "macos"))]
+    let d = dirs::document_dir();
+    d.filter(|p| p.is_dir())
 }
 
 #[tauri::command]
@@ -1682,14 +1763,19 @@ struct ChromeSetup {
     browsers: Vec<String>,
     extension_dir: String,
     extension_id: &'static str,
+    /// Linux: Flatpak/Snap browsers found, which cannot use BHAI's helper (empty elsewhere).
+    sandboxed: Vec<String>,
+    /// What to tell the user about them (`chrome_link::SANDBOXED_ONLY`).
+    sandboxed_note: &'static str,
 }
 
-/// Registers BHAI's helper with the installed Chromium browsers and shows the extension folder in Finder,
+/// Registers BHAI's helper with the installed Chromium browsers and shows the extension folder in Finder
+/// (Explorer, the file manager),
 /// for "Load unpacked". Only on the user's click.
 #[tauri::command]
 fn chrome_setup(app: tauri::AppHandle) -> CmdResult<ChromeSetup> {
-    let exe = std::env::current_exe().map_err(e2s)?;
-    let bridge = exe.parent().map(|d| d.join("bhai-chrome-bridge")).ok_or("no app folder")?;
+    use tauri_plugin_opener::OpenerExt;
+    let bridge = engine_host::sidecar("bhai-chrome-bridge");
     let browsers = chrome_link::install_host(&bridge).map_err(e2s)?;
     let src = app.path().resource_dir().map_err(e2s)?.join("chrome-extension");
     if !src.join("manifest.json").is_file() {
@@ -1697,10 +1783,17 @@ fn chrome_setup(app: tauri::AppHandle) -> CmdResult<ChromeSetup> {
     }
     // Chrome's folder picker cannot open a folder inside an app bundle: copy it to a plain folder
     // (refreshed on every setup, so an updated BHAI brings an updated extension).
-    let dir = chrome_link::socket_path().parent().map(|d| d.join("chrome-extension")).ok_or("no data folder")?;
+    let dir = chrome_link::link_dir().join("chrome-extension");
     copy_dir(&src, &dir).map_err(e2s)?;
-    let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(dir.join("manifest.json")).spawn();
-    Ok(ChromeSetup { browsers, extension_dir: dir.to_string_lossy().into_owned(), extension_id: chrome_link::EXTENSION_ID })
+    // Finder / Explorer / the file manager, with manifest.json selected (no shell involved).
+    let _ = app.opener().reveal_item_in_dir(dir.join("manifest.json"));
+    Ok(ChromeSetup {
+        browsers,
+        extension_dir: dir.to_string_lossy().into_owned(),
+        extension_id: chrome_link::EXTENSION_ID,
+        sandboxed: chrome_link::sandboxed_browsers(),
+        sandboxed_note: chrome_link::SANDBOXED_ONLY,
+    })
 }
 
 /// Copies a folder of plain files (no links) over `to`.
@@ -1917,8 +2010,10 @@ async fn browser_save_screenshot(app: tauri::AppHandle) -> CmdResult<bool> {
 }
 
 fn dirs_pictures() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let p = home.join("Pictures");
+    #[cfg(target_os = "macos")]
+    let p = home_dir()?.join("Pictures");
+    #[cfg(not(target_os = "macos"))]
+    let p = dirs::picture_dir()?;
     p.is_dir().then_some(p)
 }
 
@@ -2004,7 +2099,8 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         outside: state.outside.clone(),
         scratch: bhai_core::store::valid_id(&chat.id).then(|| data_root().join("scratch").join(&chat.id)),
         render_tmp: Some(data_root().join("tmp").join("render")),
-        made: Some((made_root(), Some(engine_host::sidecar("bhai-pdf")))),
+        // bhai-pdf (TextKit) is macOS-only; Windows/Linux make PDFs with Chrome/Edge (`made::make`).
+        made: Some((made_root(), cfg!(target_os = "macos").then(|| engine_host::sidecar("bhai-pdf")))),
         mac: Some(bhai_core::mac::Mac {
             helper: engine_host::sidecar(bhai_core::control::HELPER),
             tmp: data_root().join("tmp"),
@@ -2702,9 +2798,24 @@ async fn find_files(state: State<'_, AppState>, project_id: String, query: Strin
     .map_err(e2s)?
 }
 
+/// What "Take a screenshot" got. `pick`: the picture is the whole screen and BHAI's window now covers that
+/// screen (Windows): the window lets the user drag the region, crops it, then calls `capture_restore`.
+#[derive(Serialize)]
+struct Shot {
+    url: String,
+    pick: bool,
+}
+
+fn png_data_url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 /// macOS: interactive region capture (Space switches to window capture, Esc cancels).
+/// Windows: the screen BHAI's window is on, then BHAI's own region overlay (see `capture.rs`).
+/// Linux: the desktop's Screenshot portal (its own region picker), else an installed region tool.
 #[tauri::command]
-async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<Option<String>> {
+async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<Option<Shot>> {
     #[cfg(target_os = "macos")]
     {
         let dir = state.store.dir().join("tmp");
@@ -2732,14 +2843,79 @@ async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -
         let bytes = std::fs::read(&file).map_err(e2s);
         let _ = std::fs::remove_file(&file);
         let bytes = bytes?;
-        use base64::Engine;
-        Ok(Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))))
+        Ok(Some(Shot { url: png_data_url(&bytes), pick: false }))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = &state;
+        let win = app.get_window("main").ok_or("BHAI's window is not open")?;
+        // The screen under the middle of BHAI's window (physical pixels, as the screen list counts them).
+        let (cx, cy) = match (win.outer_position(), win.outer_size()) {
+            (Ok(p), Ok(s)) => (p.x + s.width as i32 / 2, p.y + s.height as i32 / 2),
+            _ => (0, 0),
+        };
+        let host = app.state::<Arc<browser_host::BrowserHost>>().inner().clone();
+        host.hold_back(true);
+        let _ = win.hide();
+        // Let the system draw what is behind BHAI before the picture is taken.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let png = tauri::async_runtime::spawn_blocking(move || capture::screen_png(cx, cy)).await.map_err(e2s);
+        let png = match png {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) | Err(e) => {
+                let _ = win.show();
+                let _ = win.set_focus();
+                host.hold_back(false);
+                return Err(e);
+            }
+        };
+        // BHAI's window covers that screen and shows the picture; the user drags the region there.
+        let _ = win.set_fullscreen(true);
+        let _ = win.set_always_on_top(true);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        Ok(Some(Shot { url: png_data_url(&png), pick: true }))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = state.store.dir().join("tmp");
+        store::make_private_dir(&dir).map_err(e2s)?;
+        let win = app.get_window("main");
+        if let Some(w) = &win {
+            let _ = w.minimize();
+        }
+        // Give the window time to get out of the way before the desktop's picker freezes the screen.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let r = capture::linux_region(&dir).await;
+        if let Some(w) = &win {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        Ok(r?.map(|b| Shot { url: png_data_url(&b), pick: false }))
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (app, state);
-        Err("Screen capture from BHAI is macOS-only for now. Take a screenshot and paste it (Ctrl+V).".into())
+        Err("Screen capture is not available on this system. Take a screenshot and paste it (Ctrl+V).".into())
     }
+}
+
+/// Windows: the region overlay is done (picked or cancelled): BHAI's window goes back to how it was.
+#[tauri::command]
+fn capture_restore(app: tauri::AppHandle) {
+    #[cfg(windows)]
+    {
+        if let Some(w) = app.get_window("main") {
+            let _ = w.set_always_on_top(false);
+            let _ = w.set_fullscreen(false);
+            let _ = w.set_focus();
+        }
+        app.state::<Arc<browser_host::BrowserHost>>().hold_back(false);
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 #[tauri::command]
@@ -2752,12 +2928,13 @@ fn open_url(app: tauri::AppHandle, url: String) -> CmdResult<()> {
     app.opener().open_url(url, None::<&str>).map_err(e2s)
 }
 
-/// Settings › Mac app control: does macOS let BHAI read other apps (Accessibility) and take window pictures
-/// (Screen Recording)? Asked from the bundled helper, which never prompts.
+/// Settings › Mac app control (App control on Windows/Linux): may BHAI read other apps (accessibility) and take
+/// window pictures? Asked from the bundled helper, which never prompts. Windows/Linux also get the helper's
+/// os / session ("x11", "wayland", …) / note.
 #[tauri::command]
 async fn mac_control_status() -> CmdResult<serde_json::Value> {
     let helper = engine_host::sidecar(bhai_core::control::HELPER);
-    if !cfg!(target_os = "macos") || !helper.is_file() {
+    if !bhai_core::mac::helper_present(&helper) {
         return Ok(serde_json::json!({"available": false, "accessibility": false, "screen": false}));
     }
     let v = tauri::async_runtime::spawn_blocking(move || bhai_core::control::run_helper(&helper, &["status"], None, std::time::Duration::from_secs(10)))
@@ -2765,7 +2942,9 @@ async fn mac_control_status() -> CmdResult<serde_json::Value> {
         .map_err(e2s)?
         .map_err(e2s)?;
     let flag = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
-    Ok(serde_json::json!({"available": true, "accessibility": flag("accessibility"), "screen": flag("screen")}))
+    let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(|s| s.chars().take(600).collect::<String>());
+    Ok(serde_json::json!({"available": true, "accessibility": flag("accessibility"), "screen": flag("screen"),
+        "os": text("os"), "session": text("session"), "note": text("note")}))
 }
 
 /// Opens System Settings at Privacy & Security › Accessibility or › Screen Recording (fixed addresses only).
@@ -2776,13 +2955,22 @@ fn mac_control_open_pane(which: String) -> CmdResult<()> {
         "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
         _ => return Err("unknown settings pane".into()),
     };
-    std::process::Command::new("/usr/bin/open").arg(url).env_clear().status().map_err(e2s)?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open").arg(url).env_clear().status().map_err(e2s)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Err("These are macOS settings.".into())
+    }
 }
 
 // ---------- menu-bar app (same pattern as BHCapture / BHChat) ----------
 // Closing the window only hides it: BHAI stays in the menu bar, and the Dock icon is shown only while
-// the window is open.
+// the window is open. Windows/Linux: the same with the tray icon; a hidden window has no taskbar button,
+// so nothing else needs switching there (`set_dock` is macOS-only).
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -2825,6 +3013,17 @@ fn hide_main(app: &tauri::AppHandle) {
     set_dock(app, false);
 }
 
+/// Stops everything BHAI started (background tasks, terminals, Claude/Codex/Gemini runs, the model engine), as
+/// quitting does. Windows: before the update installer replaces files these programs hold open.
+#[cfg(windows)]
+pub(crate) async fn stop_helpers(app: &tauri::AppHandle) {
+    app.state::<AppState>().tasks.stop_all();
+    app.state::<terminal::Terminals>().close_all();
+    bhai_core::agents::kill_all();
+    let engine = app.state::<AppState>().engine.clone();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(12), engine.unload(true)).await;
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::TrayIconBuilder;
@@ -2840,12 +3039,24 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         &[&open_i, &new_i, &PredefinedMenuItem::separator(app)?, &status_i, &unload_i, &PredefinedMenuItem::separator(app)?, &update_i, &quit_i],
     )?;
     app.manage(TrayItems { status: status_i, unload: unload_i, update: update_i });
+    // macOS: a template image is recoloured with the menu bar; otherwise it vanishes in dark mode.
+    #[cfg(target_os = "macos")]
+    let tray = TrayIconBuilder::with_id("bhai").icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?).show_menu_on_left_click(true);
+    // Windows/Linux: no template images; the black template would vanish on a dark taskbar or panel, so the
+    // coloured app icon is used. Windows: left click opens BHAI, right click shows the menu (the usual
+    // tray manners). Linux (AppIndicator): every click shows the menu.
+    #[cfg(not(target_os = "macos"))]
     let tray = TrayIconBuilder::with_id("bhai")
-        // A template image is recoloured with the menu bar; otherwise it vanishes in dark mode.
-        .icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?)
+        .show_menu_on_left_click(cfg!(not(windows)))
+        .on_tray_icon_event(|tray, ev| {
+            if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = ev {
+                show_main(tray.app_handle());
+            }
+        });
+    let tray = tray
         .tooltip("BHAI")
         .menu(&menu)
-        .show_menu_on_left_click(true)
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "open" => show_main(app),
             "new-chat" => {
@@ -2869,23 +3080,40 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn run() {
-    // macOS: one BHAI per data folder, by a lock file inside the private (0700) data folder. The
-    // single-instance plugin's socket lives in /tmp, where another account could hold the name and keep
-    // BHAI from starting. A second launch asks the first one to show its window and quits.
+    #[cfg(not(target_os = "macos"))]
+    wait_for_previous();
+    let context = tauri::generate_context!();
+    // One BHAI per data folder, by a lock file inside the private data folder (every system: std's file lock
+    // is flock on macOS/Linux and LockFileEx on Windows). macOS: the single-instance plugin's socket lives in
+    // /tmp, where another account could hold the name and keep BHAI from starting, so the lock alone decides.
+    // Windows/Linux: the plugin (a per-session mutex / the session D-Bus) brings the first BHAI's window
+    // forward. A second launch asks the first one to show its window and quits.
     // Taken first: a restore (below) must never run in two BHAIs at once.
-    #[cfg(target_os = "macos")]
     let _instance_lock = {
         let dir = data_root();
         let _ = bhai_core::store::make_private_dir(&dir);
         let lock = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join("bhai.lock"))
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            o.open(dir.join("bhai.lock"))
         };
         match lock {
             Ok(f) => match f.try_lock() {
                 Ok(()) => Some(f),
                 Err(std::fs::TryLockError::WouldBlock) => {
+                    #[cfg(target_os = "macos")]
                     let _ = std::process::Command::new("/usr/bin/open").args(["-b", "com.biswashost.bhai"]).status();
+                    #[cfg(not(target_os = "macos"))]
+                    if std::env::var("BHAI_DATA_DIR").map(|v| v.is_empty()).unwrap_or(true) {
+                        // Only the plugin: during build() it finds the running BHAI, tells it to show its
+                        // window and ends this process. Nothing here is loaded or written.
+                        let _ = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|_, _, _| {})).build(context);
+                    }
                     std::process::exit(0);
                 }
                 Err(_) => None,
@@ -2922,8 +3150,8 @@ pub fn run() {
         }))
     };
     let state = AppState {
-        outside: std::env::var_os("HOME")
-            .and_then(|h| bhai_core::outside::Policy::new(std::path::Path::new(&h), &[data_root()]).ok())
+        outside: home_dir()
+            .and_then(|h| bhai_core::outside::Policy::new(&h, &[data_root()]).ok())
             .map(bhai_core::outside::Grants::new),
         tasks: bhai_core::tasks::Tasks::new(),
         memory: Arc::new(bhai_core::memory::MemoryStore::new(&data_root())),
@@ -3113,6 +3341,7 @@ pub fn run() {
             compact_chat,
             find_files,
             capture_screenshot,
+            capture_restore,
             open_url,
             mac_control_status,
             mac_control_open_pane,
@@ -3138,7 +3367,7 @@ pub fn run() {
             browser_clear_data,
             browser_state
         ]))
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building BHAI")
         .run(|app, event| {
             // Clicking the Dock icon (while it is shown) brings the window back.

@@ -19,7 +19,7 @@ regex = "1"
 similar = "2"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 sha2 = "0.10"
 # Backup encryption (AES-256-GCM + PBKDF2). Already in the build through rustls.
 ring = "0.17"
@@ -30,9 +30,19 @@ calamine = "0.40"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 docx-rs = "0.4"
 rust_xlsxwriter = "0.105"
+# Scanned PDF pages on Windows/Linux: the page's embedded picture (all already in the build through pdf-extract/image).
+lopdf = { version = "0.42", default-features = false }
+flate2 = "1"
+weezl = "0.1"
+fax = "0.2"
+# Windows: `\\?\C:\x` → `C:\x` for paths shown or handed to programs (a no-op elsewhere).
+dunce = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Time", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
 
 [dev-dependencies]
 tempfile = "3"

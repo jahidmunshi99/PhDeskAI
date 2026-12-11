@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { AtSign, CornerDownLeft, FileText, FolderOpen, Paperclip, Plus, ScanLine, ListPlus, Square, X } from "lucide-react";
 import { VoiceButton } from "./VoiceButton";
+import { ScreenPick } from "./ScreenPick";
 import { PopMenu } from "./PopMenu";
 import { api, errText } from "../lib/api";
+import { keys } from "../lib/platform";
 import { dataUrlToScaled, fileToText, imageToDataUrl, isImage, uid } from "../lib/files";
 import type { DraftFile, DraftImage } from "../lib/types";
 
@@ -55,6 +57,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
   const [suggest, setSuggest] = useState<{ start: number; items: string[]; index: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState<string | null>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
   // Voice transcripts inserted since the last send, to learn from what the user corrected.
   const voiceHeard = useRef<string[]>([]);
@@ -109,18 +112,43 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
     }
   }
 
+  async function addShot(png: string) {
+    const url = await dataUrlToScaled(png);
+    setImages((x) => [...x, { id: uid(), url, name: "Screenshot" }]);
+  }
+
   async function capture() {
     try {
       const shot = await api.captureScreenshot();
-      if (shot) {
-        const url = await dataUrlToScaled(shot);
-        setImages((x) => [...x, { id: uid(), url, name: "Screenshot" }]);
+      if (shot?.pick) {
+        // Windows: the whole screen came back and the window covers it; the user picks the part (ScreenPick).
+        setPicking(shot.url);
+        return;
       }
+      if (shot) await addShot(shot.url);
       ta.current?.focus();
     } catch (e) {
       onError(errText(e));
     }
   }
+
+  async function picked(png: string | null) {
+    setPicking(null);
+    try {
+      await api.captureRestore();
+      if (png) await addShot(png);
+    } catch (e) {
+      onError(errText(e));
+    }
+    ta.current?.focus();
+  }
+
+  // The composer going away while the picture is shown must still give the window back.
+  const pickingNow = useRef(false);
+  pickingNow.current = picking !== null;
+  useEffect(() => () => {
+    if (pickingNow.current) void api.captureRestore().catch(() => {});
+  }, []);
 
   async function updateSuggest(value: string, caret: number) {
     if (!projectId) return setSuggest(null);
@@ -233,6 +261,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
         void addBlobs([...e.dataTransfer.files]);
       }}
     >
+      {picking && <ScreenPick url={picking} onDone={(png) => void picked(png)} />}
       {queued.length > 0 && (
         <div className="queued" aria-label="Queued messages">
           {queued.map((q, i) => (
@@ -293,7 +322,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           triggerClass="icon-btn plus-btn"
           trigger={<Plus size={18} />}
           items={() => [
-            { key: "files", label: "Add files or photos", icon: <Paperclip size={16} />, kbd: "⌘U", onPick: () => fileInput.current?.click() },
+            { key: "files", label: "Add files or photos", icon: <Paperclip size={16} />, kbd: keys("⌘U"), onPick: () => fileInput.current?.click() },
             ...(canCapture ? [{ key: "shot", label: "Take a screenshot", icon: <ScanLine size={16} />, onPick: () => void capture() }] : []),
             ...(projectId ? [{ key: "mention", label: "Mention a project file", icon: <AtSign size={16} />, kbd: "@", onPick: startMention }] : []),
             { key: "folder", label: projectId ? "Open another folder" : "Add folder", desc: "Work on a project folder in a new chat", icon: <FolderOpen size={16} />, onPick: onAddFolder },
@@ -376,11 +405,11 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             </button>
             <div className="send-menu" role="menu" aria-label="Send options">
               <button role="menuitem" onClick={() => void send("queue")}>
-                <span className="grow">Queue for later</span> <kbd>↵ ⌘↵</kbd>
+                <span className="grow">Queue for later</span> <kbd>↵ {keys("⌘↵")}</kbd>
               </button>
               {onFork && (
                 <button role="menuitem" onClick={() => void send("fork")}>
-                  <span className="grow">Send in a forked chat</span> <kbd>⌥⌘↵</kbd>
+                  <span className="grow">Send in a forked chat</span> <kbd>{keys("⌥⌘↵")}</kbd>
                 </button>
               )}
             </div>
@@ -400,12 +429,12 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
                 <button role="menuitem" onClick={() => void send()}>
                   <span className="grow">Send</span> <kbd>↵</kbd>
                 </button>
-                <button role="menuitem" onClick={() => void send("queue")} disabled title="Queues while an answer is running (⌘↵)">
-                  <span className="grow">Queue for later</span> <kbd>⌘↵</kbd>
+                <button role="menuitem" onClick={() => void send("queue")} disabled title={`Queues while an answer is running (${keys("⌘↵")})`}>
+                  <span className="grow">Queue for later</span> <kbd>{keys("⌘↵")}</kbd>
                 </button>
                 {onFork && (
                   <button role="menuitem" onClick={() => void send("fork")}>
-                    <span className="grow">Send in a forked chat</span> <kbd>⌥⌘↵</kbd>
+                    <span className="grow">Send in a forked chat</span> <kbd>{keys("⌥⌘↵")}</kbd>
                   </button>
                 )}
               </div>

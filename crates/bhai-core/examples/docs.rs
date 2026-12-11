@@ -1,5 +1,6 @@
 //! `cargo run -p bhai-core --example docs -- <file> [<bhai-ocr> <tesseract> <tessdata>]`: the text BHAI reads from a
-//! document or zip. `-- mkxlsx <out.xlsx>` writes a small test workbook.
+//! document or zip. `-- mkxlsx <out.xlsx>` writes a small test workbook. `BHAI_OCR_PORTABLE=1` reads scanned pages
+//! the Windows/Linux way (the page's picture decoded in Rust + Tesseract; `<bhai-ocr>` unused, pass `-`).
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a[1] == "mkxlsx" {
@@ -17,6 +18,9 @@ fn main() {
         wb.add_worksheet().set_name("Empty").unwrap();
         wb.save(&a[2]).unwrap();
         return;
+    }
+    if std::env::var_os("BHAI_OCR_PORTABLE").is_some() {
+        bhai_core::ocr::force_portable(true);
     }
     if let (Some(h), Some(t), Some(d)) = (a.get(2), a.get(3), a.get(4)) {
         let _ = bhai_core::docs::OCR.set(bhai_core::ocr::Ocr { helper: h.into(), tmp: std::env::temp_dir().join("bhai-docs-test"), tesseract: Some((t.into(), d.into())) });

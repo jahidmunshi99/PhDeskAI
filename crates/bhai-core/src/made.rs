@@ -83,9 +83,19 @@ fn free_name(dir: &Path, name: &str) -> Result<String> {
     Err(Error::msg("too many files with this name"))
 }
 
-/// Creates the file in `dir` (the chat's own folder, made private). `pdf_tool` is the bundled `bhai-pdf`.
-/// Blocking (a PDF takes a second or two).
+/// Shown when a PDF is asked for and nothing on this computer can make one.
+pub const NO_PDF_MAKER: &str = "Making PDF files needs Google Chrome, Chromium or Microsoft Edge. Install one, or ask for a Word (.docx) file.";
+
+/// Creates the file in `dir` (the chat's own folder, made private). `pdf_tool` is the bundled `bhai-pdf`
+/// (macOS only). PDFs are printed by the installed Chromium browser (Chrome, Chromium, Edge, Brave) when there is
+/// one, else by `bhai-pdf`. Blocking (a PDF takes a second or two).
 pub fn make(dir: &Path, raw_name: &str, content: &str, pdf_tool: Option<&Path>) -> Result<Made> {
+    let browser = if kind(&safe_name(raw_name).unwrap_or_default()) == "pdf" { crate::web_render::find_chrome() } else { None };
+    make_with(dir, raw_name, content, pdf_tool, browser.as_deref())
+}
+
+/// `make` with the PDF makers given (tests pass none, or a real browser).
+pub fn make_with(dir: &Path, raw_name: &str, content: &str, pdf_tool: Option<&Path>, browser: Option<&Path>) -> Result<Made> {
     let name = safe_name(raw_name)?;
     if content.len() > MAX_CONTENT {
         return Err(Error::msg("the content is larger than 5 MB"));
@@ -105,10 +115,11 @@ pub fn make(dir: &Path, raw_name: &str, content: &str, pdf_tool: Option<&Path>) 
             }
             crate::docs_write::xlsx_from_sheets(&sheets)?
         }
-        "pdf" => {
-            let tool = pdf_tool.filter(|t| t.is_file()).ok_or_else(|| Error::msg("PDF files cannot be made on this computer yet; make a .docx instead"))?;
-            make_pdf(tool, dir, content)?
-        }
+        "pdf" => match (browser.filter(|b| b.is_file()), pdf_tool.filter(|t| cfg!(target_os = "macos") && t.is_file())) {
+            (Some(b), _) => pdf_with_browser(b, dir, content)?,
+            (None, Some(tool)) => make_pdf(tool, dir, content)?,
+            (None, None) => return Err(Error::msg(NO_PDF_MAKER)),
+        },
         _ => content.as_bytes().to_vec(),
     };
     // Never executable, never through a link: a new file, private.
@@ -118,6 +129,25 @@ pub fn make(dir: &Path, raw_name: &str, content: &str, pdf_tool: Option<&Path>) 
     drop(f);
     crate::store::set_private(&path)?;
     Ok(Made { name, path, bytes: bytes.len() as u64 })
+}
+
+/// Prints the Markdown (as BHAI's HTML) in a headless browser, on a thread of its own with its own small
+/// runtime (this runs inside blocking code). The browser's temporary profile goes in a hidden folder next to the
+/// chats' folders, inside BHAI's private data, and is removed afterwards.
+fn pdf_with_browser(browser: &Path, dir: &Path, markdown: &str) -> Result<Vec<u8>> {
+    // Browsers give the page body an 8 px margin of its own (the macOS maker ignores it): the 20 mm page margin
+    // is the only one. Table rows and code blocks are not cut across pages.
+    let html = crate::docs_write::html_from_markdown(markdown).replacen("</head>", "<style>body{margin:0;}tr,pre,blockquote{break-inside:avoid;}h1,h2,h3,h4,h5,h6{break-after:avoid;}</style></head>", 1);
+    let base = dir.parent().unwrap_or(dir).join(".render");
+    let browser = browser.to_path_buf();
+    let job = std::thread::Builder::new().name("bhai-pdf".into()).spawn(move || -> Result<Vec<u8>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| Error::msg(format!("the PDF could not be made ({e})")))?;
+        rt.block_on(crate::web_render::print_pdf(&browser, &html, &base, std::time::Duration::from_secs(60), &tokio_util::sync::CancellationToken::new()))
+    })?;
+    match job.join() {
+        Ok(r) => r.map_err(|e| Error::msg(format!("the PDF could not be made: {e}"))),
+        Err(_) => Err(Error::msg("the PDF could not be made")),
+    }
 }
 
 fn make_pdf(tool: &Path, dir: &Path, markdown: &str) -> Result<Vec<u8>> {
@@ -221,7 +251,8 @@ mod tests {
         let x = make(&dir, "prices.xlsx", "Item,Price\nPen,12\n", None).unwrap();
         assert!(crate::docs::extract("prices.xlsx", &std::fs::read(&x.path).unwrap()).unwrap().text.contains("Pen | 12"));
         assert!(make(&dir, "empty.xlsx", "", None).is_err());
-        assert!(make(&dir, "a.pdf", "# x", None).is_err());
+        let e = make_with(&dir, "a.pdf", "# x", None, None).unwrap_err().to_string();
+        assert!(e.contains("Google Chrome, Chromium or Microsoft Edge"), "{e}");
         assert!(existing(&dir, "index.php").is_ok());
         for bad in ["../chat1/index.php", "", ".hidden", "nope.txt", "a/b"] {
             assert!(existing(&dir, bad).is_err(), "{bad}");
@@ -237,12 +268,35 @@ mod tests {
         let Some(tool) = std::env::var_os("BHAI_PDF").map(PathBuf::from) else { return };
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("c");
-        let m = make(&dir, "offer.pdf", "# Offer\n\nআমার নাম। Total **500**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", Some(&tool)).unwrap();
+        let md = std::env::var_os("BHAI_PDF_MD").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| "# Offer\n\nআমার নাম। Total **500**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n".into());
+        let m = make_with(&dir, "offer.pdf", &md, Some(&tool), None).unwrap();
         let bytes = std::fs::read(&m.path).unwrap();
         assert!(bytes.starts_with(b"%PDF") && bytes.len() > 1000);
         assert!(crate::docs::extract("offer.pdf", &bytes).unwrap().text.contains("Offer"));
         // Only the PDF is left: the working files are gone.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        if let Some(keep) = std::env::var_os("BHAI_PDF_KEEP") {
+            std::fs::copy(&m.path, keep).unwrap();
+        }
+    }
+
+    /// With the installed browser: `cargo test -p bhai-core made -- --ignored`. `BHAI_PDF_KEEP=<file>` keeps it.
+    #[test]
+    #[ignore]
+    fn a_pdf_is_made_with_the_browser() {
+        let Some(browser) = crate::web_render::find_chrome() else { return };
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("files").join("c");
+        let md = std::env::var_os("BHAI_PDF_MD").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| "# Offer\n\nআমার নাম। Total **500**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```\nfn main() {}\n```\n".into());
+        let m = make_with(&dir, "offer.pdf", &md, None, Some(&browser)).unwrap();
+        let bytes = std::fs::read(&m.path).unwrap();
+        assert!(bytes.starts_with(b"%PDF") && bytes.len() > 1000);
+        let text = crate::docs::extract("offer.pdf", &bytes).unwrap().text;
+        assert!(text.contains("Offer"), "{text}");
+        // Only the PDF is left in the chat's folder, and no browser profile next to it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let left = std::fs::read_dir(d.path().join("files").join(".render")).map(|r| r.count()).unwrap_or(0);
+        assert_eq!(left, 0);
         if let Some(keep) = std::env::var_os("BHAI_PDF_KEEP") {
             std::fs::copy(&m.path, keep).unwrap();
         }

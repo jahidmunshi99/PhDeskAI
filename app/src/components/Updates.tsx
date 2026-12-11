@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Download, RefreshCw, X } from "lucide-react";
 import { api } from "../lib/api";
+import { isLinux, isWindows } from "../lib/platform";
 import type { UpdateView } from "../lib/types";
 
 function errText(e: unknown) {
@@ -32,7 +33,9 @@ export function UpdatesSection() {
         : u.status === "downloading"
           ? `Downloading BHAI ${a?.version}…`
           : u.status === "ready"
-            ? "Installer opened. Follow it to finish; BHAI restarts by itself."
+            ? isWindows
+              ? "Installing: BHAI closes, updates and opens again by itself."
+              : "Installer opened. Follow it to finish; BHAI restarts by itself."
             : a
               ? `BHAI ${a.version} is available (you have ${u.current}).`
               : u.status === "failed"
@@ -49,7 +52,7 @@ export function UpdatesSection() {
         )}
         {a && (
           <button className="btn sm" onClick={() => void api.updateOpenPage().catch((e) => setErr(errText(e)))}>
-            What's new
+            {isLinux ? "Download page" : "What's new"}
           </button>
         )}
         <button className="btn sm" disabled={u.status === "checking" || u.status === "downloading"} onClick={() => void api.updateCheck()}>

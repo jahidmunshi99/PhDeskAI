@@ -31,6 +31,17 @@ const HOME_DENIED: &[&str] = &[
 /// System areas outside the home folder.
 const SYSTEM_DENIED: &[&str] = &["/etc", "/private/etc", "/var", "/private/var", "/System", "/Library", "/usr", "/bin", "/sbin", "/dev"];
 
+/// Linux: the kernel's live views, boot files, root's home and other system areas too.
+#[cfg(all(unix, not(target_os = "macos")))]
+const LINUX_DENIED: &[&str] = &["/proc", "/sys", "/run", "/boot", "/root", "/lib", "/lib32", "/lib64", "/libx32"];
+
+/// Windows: system folders at the top of ANY drive ("c:\windows", "d:\programdata"…), lower case.
+#[cfg(windows)]
+const WINDOWS_SYSTEM: &[&str] = &[
+    "windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information", "recovery", "boot",
+    "config.msi", "$windows.~bt", "$windows.~ws", "$winreagent", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "documents and settings",
+];
+
 /// A file or folder outside the project, resolved to its real location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -43,10 +54,21 @@ pub struct Target {
     pub display: String,
 }
 
+/// The parts of a path, lower case. A Windows drive or network prefix is the first part: "c:" for both
+/// `C:\x` and `\\?\C:\x`, and one part for a share in both UNC forms. So `D:\Users\me` is never
+/// `C:\Users\me`. macOS and Linux paths have no prefix.
 fn lower_parts(p: &Path) -> Vec<String> {
+    use std::path::Prefix;
     p.components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+            Component::Prefix(pre) => Some(match pre.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", (d as char).to_ascii_lowercase()),
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    format!("\\\\{}\\{}", server.to_string_lossy().to_lowercase(), share.to_string_lossy().to_lowercase())
+                }
+                _ => pre.as_os_str().to_string_lossy().to_lowercase(),
+            }),
             _ => None,
         })
         .collect()
@@ -113,7 +135,10 @@ impl Policy {
             extra.push(lower_parts(&canon_or_same(p)));
         }
         extra.retain(|e| !e.is_empty());
-        let system = SYSTEM_DENIED.iter().map(|s| lower_parts(Path::new(s))).collect();
+        #[allow(unused_mut)]
+        let mut system: Vec<Vec<String>> = SYSTEM_DENIED.iter().map(|s| lower_parts(Path::new(s))).collect();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        system.extend(LINUX_DENIED.iter().map(|s| lower_parts(Path::new(s))));
         Ok(Policy { home_parts: lower_parts(&home), home, extra, system })
     }
 
@@ -130,11 +155,19 @@ impl Policy {
         if self.extra.iter().any(|e| starts_with_parts(&parts, e)) {
             return Err(Error::msg("that is BHAI's own private data; it is not readable"));
         }
+        #[cfg(windows)]
+        windows_check(real, &parts)?;
         let below: &[String] = if starts_with_parts(&parts, &self.home_parts) {
             let rest = &parts[self.home_parts.len()..];
             if let Some(first) = rest.first() {
                 if first == "library" && rest.get(1).map(String::as_str) != Some("mobile documents") {
                     return Err(Error::msg("~/Library holds other apps' private data (passwords, mail, messages); it is not readable. iCloud Drive (~/Library/Mobile Documents) is."));
+                }
+                // Windows: AppData is what ~/Library is on a Mac (browser passwords, mail, app keys); NTUSER.DAT
+                // is the user's registry.
+                #[cfg(windows)]
+                if first == "appdata" || first.starts_with("ntuser.") || first == "ntuser.dat" {
+                    return Err(Error::msg("~/AppData and the registry files hold other apps' private data (passwords, mail, keys); they are not readable"));
                 }
                 if HOME_DENIED.contains(&first.as_str()) {
                     return Err(Error::msg(format!("~/{first} holds keys or passwords; it is never readable")));
@@ -181,6 +214,28 @@ impl Policy {
     }
 }
 
+/// Windows-only rules on a REAL path: only local drives and network shares (as a mapped drive resolves), no
+/// device paths, no stream names or device names, no system folders on any drive.
+#[cfg(windows)]
+fn windows_check(real: &Path, parts: &[String]) -> Result<()> {
+    use std::path::Prefix;
+    match real.components().next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)) => {}
+        _ => return Err(Error::msg("that is not a file or folder on a drive; it is not readable")),
+    }
+    for c in real.components() {
+        if let Component::Normal(n) = c {
+            if let Some(why) = crate::paths::windows_name_problem(&n.to_string_lossy()) {
+                return Err(Error::msg(format!("not readable: {why}")));
+            }
+        }
+    }
+    if parts.first().is_some_and(|d| d.ends_with(':')) && parts.get(1).is_some_and(|t| WINDOWS_SYSTEM.contains(&t.as_str())) {
+        return Err(Error::msg("that is a system folder; it is not readable"));
+    }
+    Ok(())
+}
+
 /// Control and direction-changing characters in a file name could make the card say something else.
 fn clean_display(s: &str) -> String {
     s.chars()
@@ -197,13 +252,39 @@ fn absolute(raw: &str, home: &Path) -> Result<PathBuf> {
     if raw == "~" {
         return Ok(home.to_path_buf());
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return Ok(home.join(rest.trim_start_matches('/')));
+    #[cfg(windows)]
+    let tilde = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    #[cfg(not(windows))]
+    let tilde = raw.strip_prefix("~/");
+    if let Some(rest) = tilde {
+        #[cfg(windows)]
+        let rest = rest.trim_start_matches(['/', '\\']);
+        #[cfg(not(windows))]
+        let rest = rest.trim_start_matches('/');
+        return Ok(home.join(rest));
     }
     if raw.starts_with('~') {
         return Err(Error::msg("only your own home folder (~/…) can be named"));
     }
     let p = Path::new(raw);
+    // Windows: a network path is contacted (with the user's sign-in) the moment it is looked at, and a device
+    // path opens a device; "C:x" means "x in the current folder of drive C". All refused before any file call.
+    if crate::paths::remote_or_device_path(p) {
+        return Err(Error::msg("network and device paths can't be named; copy the file to your computer, or map the share to a drive letter"));
+    }
+    #[cfg(windows)]
+    {
+        if matches!(p.components().next(), Some(Component::Prefix(_))) && !p.is_absolute() {
+            return Err(Error::msg("name the full path (C:\\…)"));
+        }
+        for c in p.components() {
+            if let Component::Normal(n) = c {
+                if let Some(why) = crate::paths::windows_name_problem(&n.to_string_lossy()) {
+                    return Err(Error::msg(why));
+                }
+            }
+        }
+    }
     Ok(if p.is_absolute() { p.to_path_buf() } else { home.join(p) })
 }
 
@@ -219,6 +300,9 @@ pub fn resolve(raw: &str, home: &Path) -> Result<Target> {
             Ok(r) => format!("~/{}", r.to_string_lossy()),
             Err(_) => real.to_string_lossy().into_owned(),
         };
+        // Windows: "~/Downloads/x.zip" and "D:\\Work\\x.zip", without the \\?\ of a real path.
+        #[cfg(windows)]
+        let s = if s.starts_with('~') { s.replace('\\', "/") } else { crate::paths::plain_windows_path(Path::new(&s)).to_string_lossy().into_owned() };
         clean_display(&s)
     };
     if let Some((zip, inner)) = crate::docs::zip_split(raw.trim()) {
@@ -333,23 +417,18 @@ fn recheck(t: &Target, policy: &Policy) -> Result<()> {
 /// Largest plain text file read (same as a project read).
 const MAX_TEXT_FILE: u64 = 4 * 1024 * 1024;
 
-/// An approved file, opened without following a link at its last step, checked to be a regular file whose real
-/// location is still the approved one and still allowed. Reading from this handle cannot be redirected by
-/// swapping the path for a link after the check.
-#[cfg(unix)]
+/// An approved file, opened without following a link (or, on Windows, a junction) at its last step, checked to
+/// be a regular file whose real location is still the approved one and still allowed. Reading from this handle
+/// cannot be redirected by swapping the path for a link after the check.
 fn open_checked(t: &Target, policy: &Policy) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
     let changed = || Error::msg("that path changed since it was approved; ask again");
-    // O_NONBLOCK: opening a pipe must not hang; it is refused just below.
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&t.real)
-        .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { changed() } else { Error::msg(format!("{} could not be opened", t.display)) })?;
+    // Unix: O_NONBLOCK too, so opening a pipe does not hang; it is refused just below.
+    let f = crate::paths::open_read_nofollow(&t.real)
+        .map_err(|e| if crate::paths::is_link_refusal(&e) { changed() } else { Error::msg(format!("{} could not be opened", t.display)) })?;
     if !f.metadata()?.is_file() {
         return Err(Error::msg("that is not a regular file"));
     }
-    let now = fd_path(&f).ok_or_else(changed)?;
+    let now = crate::paths::opened_path(&f).ok_or_else(changed)?;
     if now != t.real {
         return Err(changed());
     }
@@ -357,50 +436,13 @@ fn open_checked(t: &Target, policy: &Policy) -> Result<std::fs::File> {
     Ok(f)
 }
 
-#[cfg(not(unix))]
-fn open_checked(t: &Target, _policy: &Policy) -> Result<std::fs::File> {
-    let f = std::fs::File::open(&t.real)?;
-    if !f.metadata()?.is_file() {
-        return Err(Error::msg("that is not a regular file"));
-    }
-    Ok(f)
-}
-
-/// The real path of an open file.
-#[cfg(target_os = "macos")]
-fn fd_path(f: &std::fs::File) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
-    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes plus a NUL into the buffer.
-    let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
-    if r == -1 {
-        return None;
-    }
-    let len = buf.iter().position(|&b| b == 0)?;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn fd_path(f: &std::fs::File) -> Option<PathBuf> {
-    use std::os::unix::io::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()
-}
-
 /// The path still names the very file that is open (same disk and file number, not a link).
-#[cfg(unix)]
 fn same_file(f: &std::fs::File, t: &Target) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let open = f.metadata()?;
-    match std::fs::symlink_metadata(&t.real) {
-        Ok(m) if m.is_file() && m.dev() == open.dev() && m.ino() == open.ino() => Ok(()),
-        _ => Err(Error::msg("that path changed while it was being read; ask again")),
+    if crate::paths::path_is_open_file(f, &t.real) {
+        Ok(())
+    } else {
+        Err(Error::msg("that path changed while it was being read; ask again"))
     }
-}
-
-#[cfg(not(unix))]
-fn same_file(_f: &std::fs::File, _t: &Target) -> Result<()> {
-    Ok(())
 }
 
 /// Readers that only take a path (zips, and scanned PDF pages read as pictures) run right after the open file was
@@ -689,6 +731,7 @@ mod tests {
         assert!(denied(&f, "~/Downloads/test.zip/inner/.env"));
         // Volumes: hidden folders on other disks.
         assert!(f.policy.check(Path::new("/Volumes/Disk/.Trashes/x"), None).is_err());
+        #[cfg(unix)]
         assert!(f.policy.check(Path::new("/Volumes/Disk/photos/x.jpg"), None).is_ok());
     }
 
@@ -879,5 +922,50 @@ mod tests {
         let t = resolve_checked("~/Downloads/brief.rtf", &f.policy).unwrap();
         let text = read(&t, &f.policy, 1, 10).unwrap();
         assert!(text.starts_with("~/Downloads/brief.rtf — ") && text.contains("Hello client brief"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rules() {
+        let f = fake();
+        fs::create_dir_all(f.home.join("AppData/Roaming/App")).unwrap();
+        fs::write(f.home.join("AppData/Roaming/App/x.txt"), "x").unwrap();
+        fs::write(f.home.join("NTUSER.DAT"), "x").unwrap();
+        for raw in [
+            "~/AppData/Roaming/App/x.txt",
+            "~\\AppData",
+            "~/NTUSER.DAT",
+            "C:\\Windows\\win.ini",
+            "c:/windows/system32/drivers/etc/hosts",
+            "C:\\ProgramData",
+            "C:\\Program Files",
+            "\\\\server\\share\\x.txt",
+            "//server/share/x.txt",
+            "\\\\?\\UNC\\server\\share\\x.txt",
+            "\\\\.\\PhysicalDrive0",
+            "\\\\?\\GLOBALROOT\\Device\\x",
+            "C:x.txt",
+            "~/Downloads/notes.txt:hidden",
+            "~/Downloads/NUL",
+            "~/Downloads/notes.txt.",
+        ] {
+            assert!(denied(&f, raw), "{raw} should be refused");
+        }
+        // Both separators after "~", any case, and the card shows "/" after "~".
+        let a = resolve_checked("~\\Downloads\\notes.txt", &f.policy).unwrap();
+        assert_eq!(a.display, "~/Downloads/notes.txt");
+        assert!(resolve_checked("~/DOWNLOADS/Notes.TXT", &f.policy).is_ok());
+        // Another drive's "Users\<name>" is not the home folder.
+        let other = PathBuf::from(format!("Z:{}", crate::paths::plain_windows_path(&f.home).to_string_lossy().get(2..).unwrap()));
+        assert!(lower_parts(&other) != lower_parts(&f.home));
+        // A junction inside an approved folder that leads to a private folder is not read.
+        let folder = f.home.join("Downloads/client-files");
+        let o = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(folder.join("keys")).arg(f.home.join(".ssh")).output().unwrap();
+        assert!(o.status.success());
+        let g = Grants::new(f.policy.clone());
+        g.grant("c", &folder).unwrap();
+        assert!(denied(&f, "~/Downloads/client-files/keys/id_rsa"));
+        let listing = list(&resolve_checked("~/Downloads/client-files", &f.policy).unwrap(), &f.policy, 2).unwrap();
+        assert!(!listing.contains("id_rsa"), "{listing}");
     }
 }

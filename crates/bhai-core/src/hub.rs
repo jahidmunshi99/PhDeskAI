@@ -258,7 +258,23 @@ pub fn free_disk_bytes(p: &Path) -> Option<u64> {
         }
         None
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        // The nearest folder that exists (the models folder may not be made yet).
+        let mut dir = p;
+        while !dir.exists() {
+            dir = dir.parent()?;
+        }
+        let w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut free: u64 = 0;
+        if GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+            return Some(free);
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = p;
         None

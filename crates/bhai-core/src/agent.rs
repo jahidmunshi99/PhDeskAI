@@ -201,20 +201,14 @@ fn browser_info(rc: &RunCtx, lazy: bool) -> Option<context::BrowserInfo> {
     })
 }
 
-pub fn os_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macOS (zsh)"
-    } else if cfg!(target_os = "windows") {
-        "Windows (PowerShell)"
-    } else {
-        "Linux"
-    }
+pub fn os_name() -> String {
+    crate::shell::shell_name()
 }
 
 /// A model that cannot see gets the words in the latest message's pictures, read once with macOS's own text
 /// recognition (plus Tesseract for Bangla) and kept as attachments of that message (so they are not read again).
 async fn read_picture_text(host: &dyn Host, chat: &mut Chat, rc: &RunCtx) {
-    let Some(ocr) = rc.ocr.as_ref().filter(|o| o.helper.is_file()) else {
+    let Some(ocr) = rc.ocr.as_ref().filter(|o| o.available()) else {
         host.emit(Event::Notice { text: "This model cannot see pictures. Use a model with image support (a vision file next to it).".into() });
         return;
     };
@@ -384,7 +378,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         let overview = root.as_ref().map(|r| {
             chat.overview.get_or_insert_with(|| tools::project_overview(r, context::overview_chars(ctx_start))).clone()
         });
-        context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), os_name(), browser_info(rc, !browser_full))
+        context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), &os_name(), browser_info(rc, !browser_full))
     };
     let pid = project.map(|p| p.id.clone());
     let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() };
@@ -949,7 +943,8 @@ async fn run_one(host: &dyn Host, root: &ProjectRoot, mode: &Mode, s: &Settings,
                 Decision::AllowAllEdits | Decision::AllowSite => return ToolOutcome::denied(name, summary, "Commands need their own approval."),
                 Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
             }
-            let cwd = root.path().to_path_buf();
+            // Windows: `C:\…` (cmd.exe refuses a `\\?\` working folder); containment uses `root.path()`.
+            let cwd = root.plain();
             if rc.cancel.is_cancelled() {
                 return ToolOutcome::denied(name, summary, "Stopped by the user.");
             }
@@ -2574,10 +2569,9 @@ async fn server_call(host: &dyn Host, args: &str, s: &Settings, rc: &RunCtx) -> 
     if rc.cancel.is_cancelled() {
         return ToolOutcome::denied(NAME, summary, "Stopped by the user.");
     }
-    let line = crate::servers::Servers::ssh_command(&srv, &command);
-    let cwd = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let cwd = Some(crate::agents::home()).filter(|h| h.is_dir()).unwrap_or_else(std::env::temp_dir);
     let (cancel, t) = (rc.cancel.child_token(), s.command_timeout_secs);
-    let res = tokio::task::spawn_blocking(move || crate::shell::run(&line, &cwd, Duration::from_secs(t as u64), &cancel)).await;
+    let res = tokio::task::spawn_blocking(move || crate::servers::Servers::run(&srv, &command, &cwd, Duration::from_secs(t as u64), &cancel)).await;
     let mut o = match res {
         Ok(Ok(out)) => {
             let mut o = tools::command_outcome(summary, &shown, &out);

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, AtSign, ChevronDown, ChevronRight, File, FileDiff, Folder, FolderOpen, Globe, ListTree, MessagesSquare, PanelRight, RefreshCw, Square, SquareTerminal, Trash2, Workflow, X, type LucideIcon } from "lucide-react";
 import { api, errText } from "../lib/api";
+import { keys } from "../lib/platform";
 import type { Chat, DirEntry, PanelKind, Project, TaskView } from "../lib/types";
 import { DiffView } from "./Messages";
 
@@ -71,7 +72,7 @@ export function PanelLauncher({ onPick, onHide, changes }: { onPick: (k: PanelKi
                 </span>
               )}
             </span>
-            {p.keys && <kbd>{p.keys}</kbd>}
+            {p.keys && <kbd>{keys(p.keys)}</kbd>}
           </button>
         ))}
       </div>
@@ -81,7 +82,7 @@ export function PanelLauncher({ onPick, onHide, changes }: { onPick: (k: PanelKi
 
 function HideBtn({ onHide }: { onHide: () => void }) {
   return (
-    <button className="icon-btn" aria-label="Hide side panel" title="Hide side panel (⌘.)" onClick={onHide}>
+    <button className="icon-btn" aria-label="Hide side panel" title={`Hide side panel (${keys("⌘.")})`} onClick={onHide}>
       <PanelRight size={18} />
     </button>
   );

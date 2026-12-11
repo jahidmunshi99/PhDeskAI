@@ -13,6 +13,7 @@ import { ProjectsPage, SearchDialog } from "./components/Library";
 import { MemoryDialog } from "./components/MemoryDialog";
 import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
+import { keys } from "./lib/platform";
 import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
@@ -1018,7 +1019,7 @@ export default function App() {
             className="icon-btn topbar-end"
             aria-label="Show side panel"
             aria-pressed={false}
-            title="Show side panel (⌘.)"
+            title={`Show side panel (${keys("⌘.")})`}
             onClick={() => setPanel(lastPanel())}
           >
             <PanelRight size={18} />

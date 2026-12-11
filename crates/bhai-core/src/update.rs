@@ -217,7 +217,8 @@ pub fn expected_asset(version: &str, os: &str, arch: &str, linux_rpm: bool) -> O
     let arm = matches!(arch, "aarch64" | "arm64");
     Some(match os {
         "macos" => format!("BHAI-{version}.pkg"),
-        "windows" => format!("BHAI_{version}_{}-setup.exe", if arm { "arm64" } else { "x64" }),
+        // One x64 installer (Windows on Arm runs it emulated), as the release workflow names it.
+        "windows" => format!("BHAI-{version}-setup.exe"),
         "linux" if linux_rpm => format!("BHAI-{version}-1.{}.rpm", if arm { "aarch64" } else { "x86_64" }),
         "linux" => format!("BHAI_{version}_{}.deb", if arm { "arm64" } else { "amd64" }),
         _ => return None,
@@ -406,7 +407,7 @@ mod tests {
         assert_eq!(a.sig_url.as_deref(), Some("https://github.com/wpexpertinbd/BHAI/releases/download/v0.3.0/BHAI-0.3.0.pkg.sig"));
         assert!(is_official_asset(a.asset_url.as_deref().unwrap()));
         assert!(from_version("0.2.0", "0.2.0", "macos", "aarch64", false).is_none());
-        assert_eq!(expected_asset("1.2.0", "windows", "x86_64", false).as_deref(), Some("BHAI_1.2.0_x64-setup.exe"));
+        assert_eq!(expected_asset("1.2.0", "windows", "x86_64", false).as_deref(), Some("BHAI-1.2.0-setup.exe"));
     }
 
     #[test]
@@ -439,8 +440,7 @@ mod tests {
       "assets": [
         {"name":"BHAI-1.2.0-universal.pkg","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI-1.2.0-universal.pkg","size":7000000},
         {"name":"BHAI-1.2.0-universal.dmg","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI-1.2.0-universal.dmg","size":9000000},
-        {"name":"BHAI_1.2.0_x64-setup.exe","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI_1.2.0_x64-setup.exe","size":2600000},
-        {"name":"BHAI_1.2.0_arm64-setup.exe","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI_1.2.0_arm64-setup.exe","size":2200000},
+        {"name":"BHAI-1.2.0-setup.exe","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI-1.2.0-setup.exe","size":2600000},
         {"name":"BHAI_1.2.0_amd64.deb","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI_1.2.0_amd64.deb","size":3600000},
         {"name":"BHAI_1.2.0_arm64.deb","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI_1.2.0_arm64.deb","size":3400000},
         {"name":"BHAI-1.2.0-1.x86_64.rpm","browser_download_url":"https://github.com/wpexpertinbd/BHAI/releases/download/v1.2.0/BHAI-1.2.0-1.x86_64.rpm","size":3600000},
@@ -456,8 +456,8 @@ mod tests {
     fn every_platform_and_cpu_gets_its_own_installer() {
         assert_eq!(pick("macos", "aarch64", false), "BHAI-1.2.0-universal.pkg");
         assert_eq!(pick("macos", "x86_64", false), "BHAI-1.2.0-universal.pkg");
-        assert_eq!(pick("windows", "x86_64", false), "BHAI_1.2.0_x64-setup.exe");
-        assert_eq!(pick("windows", "aarch64", false), "BHAI_1.2.0_arm64-setup.exe");
+        assert_eq!(pick("windows", "x86_64", false), "BHAI-1.2.0-setup.exe");
+        assert_eq!(pick("windows", "aarch64", false), "BHAI-1.2.0-setup.exe");
         assert_eq!(pick("linux", "x86_64", false), "BHAI_1.2.0_amd64.deb");
         assert_eq!(pick("linux", "aarch64", false), "BHAI_1.2.0_arm64.deb");
         assert_eq!(pick("linux", "x86_64", true), "BHAI-1.2.0-1.x86_64.rpm");

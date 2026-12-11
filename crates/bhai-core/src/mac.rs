@@ -1,9 +1,13 @@
-//! Mac app control wired into the agent loop: the `mac_*` tools of `control.rs` run through the bundled
-//! `bhai-control` helper, with the user's approval.
+//! App control wired into the agent loop: the `mac_*` tools of `control.rs` run through the bundled
+//! `bhai-control` helper, with the user's approval. macOS: the Swift helper (tools/bhai-control, Accessibility);
+//! Windows and Linux: the Rust helper (tools/bhai-control-rs: UI Automation / AT-SPI2 + X11), same protocol.
+//! The tool names stay `mac_*` on every OS (the window and saved chats know them by these names).
 //!
 //! Enforced here (the window only shows the cards):
-//! - Work mode only, BHAI's own model only (Claude Code / Codex / Gemini chats never get these tools), macOS only,
-//!   and only when the helper is in the app bundle.
+//! - Work mode only, BHAI's own model only (Claude Code / Codex / Gemini chats never get these tools), and only
+//!   when the helper is in the app bundle (macOS, Windows, Linux).
+//! - Windows/Linux: an app's class is the stricter of `control::classify` and the helper's own lists
+//!   (`os_class`, the very file the helper uses), checked here before any card.
 //! - The first look at an app in a chat asks ("mac_app" card); every press, click, scroll, key and piece of typing
 //!   asks every time ("mac" card). NO permission mode covers them: not Accept edits, not Auto, not Bypass.
 //! - What an app class may do, password fields, blocked keys and stale looks are checked by `control::Session::plan`
@@ -22,9 +26,26 @@ use crate::control::{self, Session, Shot};
 use crate::model::Mode;
 use crate::tools::ToolOutcome;
 
+/// The Windows/Linux app lists, shared with the helper (one source of truth for both).
+#[allow(dead_code)]
+#[path = "../../../tools/bhai-control-rs/src/class.rs"]
+mod os_class;
+
 /// Shown to the user when macOS has not given BHAI the permissions (the helper never prompts).
 pub const PERMISSION_NOTICE: &str = "Mac app control needs permission: open System Settings › Privacy & Security › Accessibility \
 (and Screen & System Audio Recording for pictures) and turn on BHAI. Settings › Mac app control has buttons for both.";
+/// The same for Windows and Linux (the helper's `status` note says more when it has something to say).
+pub fn permission_notice() -> &'static str {
+    if cfg!(target_os = "macos") {
+        PERMISSION_NOTICE
+    } else if cfg!(windows) {
+        "App control could not read other apps: a Windows sign-in or administrator prompt may be showing. Close it and try again."
+    } else {
+        "App control needs the desktop's accessibility service: run `gsettings set org.gnome.desktop.interface toolkit-accessibility true` \
+(or turn on any Accessibility option in Settings), then restart the apps BHAI should use."
+    }
+}
+
 /// The progress line that makes the window show the "BHAI is controlling …" bar (with Stop) while an action runs.
 pub const CONTROL_PROGRESS: &str = "BHAI is controlling ";
 
@@ -68,8 +89,29 @@ pub struct Mac {
 
 impl Mac {
     pub fn available(&self) -> bool {
-        cfg!(target_os = "macos") && self.helper.is_file()
+        helper_present(&self.helper)
     }
+}
+
+/// Is `p` the real app-control helper? macOS: the file is there. Windows/Linux: a build without the real helper
+/// ships a placeholder (an empty file, or a marked stub script), which does not count.
+pub fn helper_present(p: &std::path::Path) -> bool {
+    if cfg!(target_os = "macos") {
+        return p.is_file();
+    }
+    cfg!(any(windows, target_os = "linux")) && is_real_helper(p)
+}
+
+/// Not empty and not the build scripts' "BHAI placeholder" stub.
+fn is_real_helper(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(p) else { return false };
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return false;
+    }
+    let mut head = Vec::new();
+    let _ = f.take(512).read_to_end(&mut head);
+    !String::from_utf8_lossy(&head).contains("BHAI placeholder")
 }
 
 pub fn is_mac_tool(name: &str) -> bool {
@@ -148,29 +190,91 @@ async fn helper(mac: &Mac, rc: &RunCtx, args: Vec<String>, stdin: Option<String>
 
 /// A helper error for the model; a missing permission also tells the user where to turn it on.
 fn failed(host: &dyn Host, tool: &str, summary: String, e: String) -> ToolOutcome {
-    if e.starts_with("BHAI needs") {
-        host.emit(Event::Notice { text: PERMISSION_NOTICE.into() });
+    if e.starts_with("BHAI needs") || e.starts_with("accessibility is off") || e.starts_with("accessibility is not reachable") {
+        host.emit(Event::Notice { text: permission_notice().into() });
         return ToolOutcome::err(tool, summary, format!("{e} The user has to turn it on; tell them, then stop using the mac_ tools."));
     }
     ToolOutcome::err(tool, summary, e)
 }
 
-/// `status` from the helper: (accessibility, screen recording).
-async fn status(mac: &Mac, rc: &RunCtx) -> std::result::Result<(bool, bool), String> {
+/// `status` from the helper: (accessibility, screen pictures, note). The note is the Windows/Linux helper's own
+/// explanation (accessibility off, Wayland limits); empty on macOS.
+async fn status(mac: &Mac, rc: &RunCtx) -> std::result::Result<(bool, bool, String), String> {
     let v = helper(mac, rc, vec!["status".into()], None, Duration::from_secs(10)).await?;
-    Ok((v.get("accessibility").and_then(Value::as_bool).unwrap_or(false), v.get("screen").and_then(Value::as_bool).unwrap_or(false)))
+    Ok((
+        v.get("accessibility").and_then(Value::as_bool).unwrap_or(false),
+        v.get("screen").and_then(Value::as_bool).unwrap_or(false),
+        control::one_line(v.get("note").and_then(Value::as_str).unwrap_or(""), 600),
+    ))
+}
+
+fn os_class_of(c: os_class::Class) -> control::AppClass {
+    match c {
+        os_class::Class::Allowed => control::AppClass::Allowed,
+        os_class::Class::ClickOnly => control::AppClass::ClickOnly,
+        os_class::Class::ReadOnly => control::AppClass::ReadOnly,
+        os_class::Class::Refused => control::AppClass::Refused,
+    }
+}
+
+fn rank(c: control::AppClass) -> u8 {
+    match c {
+        control::AppClass::Allowed => 0,
+        control::AppClass::ClickOnly => 1,
+        control::AppClass::ReadOnly => 2,
+        control::AppClass::Refused => 3,
+    }
+}
+
+/// The class BHAI uses for an app: macOS = `control::classify`; Windows/Linux = the stricter of that and the
+/// helper's own lists for that OS (program file names such as `chrome.exe` or `gnome-terminal-server`).
+pub fn app_class(bundle_id: &str, name: &str) -> control::AppClass {
+    let a = control::classify(bundle_id, name);
+    if cfg!(target_os = "macos") {
+        return a;
+    }
+    let b = os_class_of(os_class::classify(bundle_id, name));
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Windows/Linux: the checks `Session::plan` makes with `control::classify`, made again with `app_class` (which
+/// knows these OS' browsers, terminals and password managers). Also drops a menus request in a click-only app.
+fn os_checks(name: &str, v: &mut Value, app: &control::App, st: &ChatControl) -> std::result::Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let class = app_class(&app.bundle_id, &app.name);
+    control::allowed(class, name)?;
+    if class == control::AppClass::ClickOnly {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("menus");
+        }
+        if name == "mac_press" {
+            if let Some(i) = v.get("element").and_then(Value::as_u64) {
+                if st.session.element_for(&app.bundle_id, i as usize, name).is_ok_and(|e| matches!(e.role.as_str(), "AXMenuItem" | "AXMenuBarItem")) {
+                    return Err("In terminals and code editors BHAI does not use the menus.".into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One `mac_*` tool call from BHAI's own model.
 pub async fn call(host: &dyn Host, name: &str, args: &str, mode: &Mode, vision: bool, rc: &RunCtx) -> ToolOutcome {
-    let v: Value = serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }).unwrap_or(Value::Null);
+    let mut v: Value = serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }).unwrap_or(Value::Null);
     let wanted = v.get("app").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let first = label(name, if wanted.is_empty() { "an app" } else { &wanted });
     let Some(mac) = rc.mac.as_ref().filter(|m| m.available()) else {
-        return ToolOutcome::err(name, first, "Mac app control is not available here".into());
+        return ToolOutcome::err(name, first, if cfg!(target_os = "macos") { "Mac app control is not available here" } else { "App control is not available here" }.into());
     };
     if *mode != Mode::Work {
-        return ToolOutcome::err(name, first, "Mac app control needs Work mode (Read only and Plan never use other apps)".into());
+        return ToolOutcome::err(name, first, if cfg!(target_os = "macos") { "Mac app control" } else { "App control" }.to_string()
+                + " needs Work mode (Read only and Plan never use other apps)");
     }
     if !v.is_object() {
         return ToolOutcome::err(name, first, "the arguments must be a JSON object".into());
@@ -178,8 +282,13 @@ pub async fn call(host: &dyn Host, name: &str, args: &str, mode: &Mode, vision: 
     if name == "mac_look" {
         // Checked before the user is asked to allow an app that BHAI could not read anyway.
         match status(mac, rc).await {
-            Ok((true, _)) => {}
-            Ok((false, _)) => {
+            Ok((true, _, _)) => {}
+            Ok((false, _, note)) if !cfg!(target_os = "macos") => {
+                host.emit(Event::Notice { text: if note.is_empty() { permission_notice().to_string() } else { note.clone() } });
+                let why = if note.is_empty() { permission_notice().to_string() } else { note };
+                return ToolOutcome::err(name, first, format!("App control cannot read other apps here: {why} The user has to turn it on; tell them, then stop using the mac_ tools."));
+            }
+            Ok((false, _, _)) => {
                 host.emit(Event::Notice { text: PERMISSION_NOTICE.into() });
                 return ToolOutcome::err(name, first, format!("{} The user has to turn it on; tell them, then stop using the mac_ tools.", control::helper_error("no accessibility permission")));
             }
@@ -201,7 +310,11 @@ pub async fn call(host: &dyn Host, name: &str, args: &str, mode: &Mode, vision: 
         return ToolOutcome::err(name, first, format!("no open app called \u{201c}{}\u{201d}: call mac_apps (only open apps can be used)", control::defang(&control::one_line(&wanted, 60))));
     };
     let summary = label(name, &app.name);
-    let plan = match mac.state.lock().unwrap().session.plan(name, &v, &app) {
+    let planned = {
+        let st = mac.state.lock().unwrap();
+        os_checks(name, &mut v, &app, &st).and_then(|_| st.session.plan(name, &v, &app))
+    };
+    let plan = match planned {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(name, summary, e),
     };
@@ -218,7 +331,7 @@ async fn look(host: &dyn Host, mac: &Mac, rc: &RunCtx, app: &control::App, plan:
     let summary = format!("Looked at {shown}{}", if plan.screenshot { " (with a picture)" } else { "" });
     if plan.ask {
         let q = format!("Allow BHAI to see and control {shown} in this chat?");
-        let note = allow_note(control::classify(&app.bundle_id, &app.name)).to_string();
+        let note = allow_note(app_class(&app.bundle_id, &app.name)).to_string();
         match agent::ask(host, rc, "mac_app", &q, None, Some(note), &never_covered).await {
             Decision::Allow => {}
             Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
@@ -289,7 +402,11 @@ async fn look(host: &dyn Host, mac: &Mac, rc: &RunCtx, app: &control::App, plan:
 
 /// Takes a picture of the app's window into BHAI's private temp folder, reads it and deletes it.
 async fn picture(mac: &Mac, rc: &RunCtx, bundle_id: &str) -> std::result::Result<(Shot, String), String> {
-    if !status(mac, rc).await?.1 {
+    let (_, screen, note) = status(mac, rc).await?;
+    if !screen {
+        if !cfg!(target_os = "macos") {
+            return Err(if note.is_empty() { "window pictures are not available here".into() } else { note });
+        }
         return Err(control::helper_error("no screen recording permission"));
     }
     crate::store::make_private_dir(&mac.tmp).map_err(|e| e.to_string())?;
@@ -313,7 +430,7 @@ async fn picture(mac: &Mac, rc: &RunCtx, bundle_id: &str) -> std::result::Result
 
 /// A model that cannot see gets the words in the picture (macOS text recognition + Tesseract), framed as untrusted.
 async fn ocr_text(host: &dyn Host, rc: &RunCtx, data: &str) -> String {
-    let Some(ocr) = rc.ocr.as_ref().filter(|o| o.helper.is_file()) else {
+    let Some(ocr) = rc.ocr.as_ref().filter(|o| o.available()) else {
         return "(This model cannot see pictures and no text reader is available: use the element numbers.)\n".into();
     };
     host.emit(Event::Progress { text: "Reading the text in the picture…".into() });
@@ -707,6 +824,8 @@ mod tests {
         assert!(definitions(&Mode::Work, &rc2).is_empty());
     }
 
+    /// The macOS wording (System Settings); Windows/Linux get their helper's note instead (`windows_linux_*`).
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn missing_permission_is_explained() {
         let r = rig(false, OK_PRESS, Some(Decision::Allow));
@@ -744,6 +863,51 @@ mod tests {
         let last_progress = ev.iter().rev().find_map(|e| if let Event::Progress { text } = e { Some(text.clone()) } else { None });
         assert_eq!(last_progress.as_deref(), Some(""));
         assert!(ev.iter().any(|e| matches!(e, Event::Progress { text } if text == "BHAI is controlling TextEdit")));
+    }
+
+    #[test]
+    fn placeholder_helpers_are_not_helpers() {
+        let d = tempfile::tempdir().unwrap();
+        let stub = d.path().join("stub");
+        std::fs::write(&stub, "#!/bin/sh\n# BHAI placeholder (wave 2): bhai-control is not available on Linux yet.\nexit 2\n").unwrap();
+        let empty = d.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        let real = d.path().join("real");
+        std::fs::write(&real, vec![0x7fu8; 9000]).unwrap();
+        assert!(!is_real_helper(&stub) && !is_real_helper(&empty) && !is_real_helper(&d.path().join("missing")));
+        assert!(is_real_helper(&real));
+    }
+
+    #[test]
+    fn classes_for_this_os() {
+        // macOS ids keep their macOS class everywhere.
+        assert_eq!(app_class("com.apple.Safari", "Safari"), control::AppClass::ReadOnly);
+        assert_eq!(app_class("com.1password.1password", "1Password"), control::AppClass::Refused);
+        if cfg!(windows) {
+            assert_eq!(app_class("chrome.exe", "Chrome"), control::AppClass::ReadOnly);
+            assert_eq!(app_class("powershell.exe", "Powershell"), control::AppClass::ClickOnly);
+            assert_eq!(app_class("keepass.exe", "Keepass"), control::AppClass::Refused);
+            assert_eq!(app_class("notepad.exe", "Notepad"), control::AppClass::Allowed);
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(app_class("firefox", "Firefox"), control::AppClass::ReadOnly);
+            assert_eq!(app_class("gnome-terminal-server", "Terminal"), control::AppClass::ClickOnly);
+            assert_eq!(app_class("seahorse", "Passwords and Keys"), control::AppClass::Refused);
+            assert_eq!(app_class("gnome-calculator", "Calculator"), control::AppClass::Allowed);
+        }
+        // The shared lists themselves, on every OS.
+        assert_eq!(os_class_of(os_class::classify_windows("WindowsTerminal.exe", "")), control::AppClass::ClickOnly);
+        assert_eq!(os_class_of(os_class::classify_linux("keepassxc", "")), control::AppClass::Refused);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn windows_linux_missing_permission_is_explained() {
+        let r = rig(false, OK_PRESS, Some(Decision::Allow));
+        let o = r.call("mac_look", json!({"app": "TextEdit"})).await;
+        assert!(!ok(&o) && o.model_text.contains("cannot read other apps"), "{}", o.model_text);
+        assert!(r.host.cards().is_empty(), "no card for an app BHAI cannot read");
+        assert!(r.host.notices().iter().any(|n| n == permission_notice()));
     }
 
     #[test]

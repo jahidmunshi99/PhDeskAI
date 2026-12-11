@@ -99,7 +99,7 @@ export const api = {
   getChat: (id: string) => invoke<Chat>("get_chat", { id }),
   newChat: (projectId: string | null, mode?: Mode, sideOf?: string) => invoke<Chat>("new_chat", { projectId, mode: mode ?? null, sideOf: sideOf ?? null }),
   chromeState: () => invoke<import("./types").ChromeState>("chrome_state"),
-  chromeSetup: () => invoke<{ browsers: string[]; extension_dir: string; extension_id: string }>("chrome_setup"),
+  chromeSetup: () => invoke<{ browsers: string[]; extension_dir: string; extension_id: string; sandboxed: string[]; sandboxed_note: string }>("chrome_setup"),
   setChatEffort: (id: string, effort: string | null) => invoke<string | null>("set_chat_effort", { id, effort }),
   setChatOptions: (id: string, mode: Mode, effort: string | null) => invoke<Chat>("set_chat_options", { id, mode, effort }),
   renameChat: (id: string, title: string) => invoke<Chat>("rename_chat", { id, title }),
@@ -161,9 +161,11 @@ export const api = {
   setPermission: (chatId: string, edits: boolean, commands: boolean, bypass: boolean) => invoke<void>("set_permission", { chatId, edits, commands, bypass }),
   compactChat: (chatId: string) => invoke<Chat>("compact_chat", { chatId }),
   findFiles: (projectId: string, query: string) => invoke<string[]>("find_files", { projectId, query }),
-  captureScreenshot: () => invoke<string | null>("capture_screenshot"),
+  captureScreenshot: () => invoke<{ url: string; pick: boolean } | null>("capture_screenshot"),
+  captureRestore: () => invoke<void>("capture_restore"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
-  macControlStatus: () => invoke<{ available: boolean; accessibility: boolean; screen: boolean }>("mac_control_status"),
+  macControlStatus: () =>
+    invoke<{ available: boolean; accessibility: boolean; screen: boolean; os?: string | null; session?: string | null; note?: string | null }>("mac_control_status"),
   macControlOpenPane: (which: "accessibility" | "screen") => invoke<void>("mac_control_open_pane", { which }),
 };
 

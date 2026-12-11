@@ -3,6 +3,9 @@
 //! Chrome → native messaging → `bhai-chrome-bridge` (inside BHAI.app; Chrome starts it only for the extension
 //! named in the host manifest) → this Unix socket in BHAI's private data folder (folder 0700, socket 0600, and a
 //! peer must be this same user). No network port is opened, so no website can reach it.
+//! Windows: a named pipe in place of the socket — a new random name each start (written to `chrome.pipe` in
+//! the data folder, which only this user can read), first instance only (nobody can make it before us), remote
+//! clients refused, and a DACL that lets in this user alone (the default pipe DACL also gives Everyone read).
 //!
 //! The extension drives one tab of its own (blue "BHAI" tab group) through Chrome's debugger API and implements
 //! the same small `Browser` interface as BHAI's own panel, so every approval rule (sites, clicks, typing,
@@ -54,9 +57,22 @@ pub struct ChromeLink {
     notes: Mutex<Vec<String>>,
 }
 
-/// Where the bridge looks for BHAI: always the real data folder (Chrome starts the bridge without our env).
+/// BHAI's real data folder, where the bridge looks for BHAI (Chrome starts the bridge without our env, so
+/// never BHAI_DATA_DIR). Same rule as the bridge's own `data_dir`.
+pub fn link_dir() -> PathBuf {
+    crate::bhai_data_base().unwrap_or_else(|| PathBuf::from(".")).join(crate::DATA_DIR_NAME)
+}
+
+/// The Unix socket (macOS/Linux). Windows uses a named pipe instead.
+#[cfg(unix)]
 pub fn socket_path() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("BHAI").join("chrome.sock")
+    link_dir().join("chrome.sock")
+}
+
+/// A new pipe name: `\\.\pipe\bhai-chrome-` + 128 random bits as hex (the shape the bridge accepts).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pipe_name(random: u128) -> String {
+    format!(r"\\.\pipe\bhai-chrome-{random:032x}")
 }
 
 impl ChromeLink {
@@ -64,6 +80,13 @@ impl ChromeLink {
         let link = Arc::new(ChromeLink { app, conn: Mutex::new(None), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), state: Mutex::new(ChromeState::default()), dialog: Mutex::new(None), notes: Mutex::new(Vec::new()) });
         let l = link.clone();
         tauri::async_runtime::spawn(async move {
+            // AppImage: keep the stable copy of the bridge (if Chrome was set up) the same as this version's.
+            #[cfg(target_os = "linux")]
+            {
+                if let Err(e) = appimage_bridge(&crate::engine_host::sidecar("bhai-chrome-bridge"), false) {
+                    eprintln!("chrome link: could not refresh the Chrome helper: {e}");
+                }
+            }
             if let Err(e) = l.listen().await {
                 eprintln!("chrome link: {e}");
             }
@@ -79,6 +102,62 @@ impl ChromeLink {
         let _ = self.app.emit("chrome-state", self.state());
     }
 
+    /// Takes the "one BHAI owns the Chrome link" lock: held for as long as this one runs (the OS drops it on
+    /// exit or crash), taken before the socket/pipe is looked at, so two starting together cannot take each
+    /// other's.
+    fn take_lock(dir: &Path) -> std::io::Result<std::fs::File> {
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("chrome.lock"))?;
+        if lock.try_lock().is_err() {
+            return Err(std::io::Error::other("another BHAI is connected to Chrome"));
+        }
+        Ok(lock)
+    }
+
+    /// Starts serving one connection from the bridge. A second connection never takes over a live one (a
+    /// Chrome restart closes the old one first): it is dropped.
+    fn attach<R, W>(self: &Arc<Self>, rd: R, mut wr: W, serial: u64)
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        {
+            let mut c = self.conn.lock().unwrap();
+            if c.is_some() {
+                return;
+            }
+            *c = Some(Conn { serial, tx: tx.clone() });
+        }
+        tauri::async_runtime::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if wr.write_all(line.as_bytes()).await.is_err() || wr.write_all(b"\n").await.is_err() || wr.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        // BHAI's page guard runs in every page of the BHAI tab before the page's own scripts.
+        let _ = tx.send(json!({ "op": "init", "js": bhai_core::browser::INIT_JS }).to_string());
+        let me2 = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(rd);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                // Never buffer more than MAX_LINE: a longer line ends the link.
+                use tokio::io::AsyncReadExt;
+                match (&mut lines).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if buf.len() > MAX_LINE || buf.last() != Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                    me2.on_message(v);
+                }
+            }
+            me2.disconnected(serial);
+        });
+    }
+
     #[cfg(unix)]
     async fn listen(self: Arc<Self>) -> std::io::Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -86,13 +165,7 @@ impl ChromeLink {
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        // One BHAI owns the Chrome link: a lock held for as long as this one runs (the OS drops it on exit or
-        // crash), taken before the socket is looked at, so two starting together cannot unlink each other's.
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("chrome.lock"))?;
-        if lock.try_lock().is_err() {
-            return Err(std::io::Error::other("another BHAI is connected to Chrome"));
-        }
-        let _lock = lock;
+        let _lock = Self::take_lock(dir)?;
         // A socket left by a crash: remove it (only a socket, never a file or link of something else).
         if let Ok(m) = std::fs::symlink_metadata(&path) {
             use std::os::unix::fs::FileTypeExt;
@@ -118,49 +191,43 @@ impl ChromeLink {
                 _ => continue,
             }
             serial += 1;
-            let (rd, mut wr) = stream.into_split();
-            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-            // One link at a time: a second connection never takes over a live one (a Chrome restart closes the
-            // old one first).
-            {
-                let mut c = self.conn.lock().unwrap();
-                if c.is_some() {
-                    continue;
-                }
-                *c = Some(Conn { serial, tx: tx.clone() });
-            }
-            tauri::async_runtime::spawn(async move {
-                while let Some(line) = rx.recv().await {
-                    if wr.write_all(line.as_bytes()).await.is_err() || wr.write_all(b"\n").await.is_err() {
-                        break;
-                    }
-                }
-            });
-            // BHAI's page guard runs in every page of the BHAI tab before the page's own scripts.
-            let _ = tx.send(json!({ "op": "init", "js": bhai_core::browser::INIT_JS }).to_string());
-            let me2 = self.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut lines = BufReader::new(rd);
-                let mut buf = Vec::new();
-                loop {
-                    buf.clear();
-                    // Never buffer more than MAX_LINE: a longer line ends the link.
-                    use tokio::io::AsyncReadExt;
-                    match (&mut lines).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) if buf.len() > MAX_LINE || buf.last() != Some(&b'\n') => break,
-                        Ok(_) => {}
-                    }
-                    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                        me2.on_message(v);
-                    }
-                }
-                me2.disconnected(serial);
-            });
+            let (rd, wr) = stream.into_split();
+            self.attach(rd, wr, serial);
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    async fn listen(self: Arc<Self>) -> std::io::Result<()> {
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+        let dir = link_dir();
+        std::fs::create_dir_all(&dir)?;
+        let _lock = Self::take_lock(&dir)?;
+        let name = pipe_name(uuid::Uuid::new_v4().as_u128());
+        let sd = win::OwnerOnly::new()?;
+        let make = |first: bool| -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+            let mut o = ServerOptions::new();
+            // first_pipe_instance: fails if anyone already made a pipe with this name (squatting).
+            o.first_pipe_instance(first).reject_remote_clients(true).pipe_mode(PipeMode::Byte);
+            // SAFETY: the SECURITY_ATTRIBUTES (and the descriptor it points to) live in `sd` for this whole loop.
+            unsafe { o.create_with_security_attributes_raw(&name, sd.attrs()) }
+        };
+        let mut server = make(true)?;
+        // Only now tell the bridge where we are: the pipe exists, so the name is ours. Written whole
+        // (temp + rename) so the bridge never reads half a name.
+        let tmp = dir.join(".chrome.pipe.new");
+        std::fs::write(&tmp, &name)?;
+        std::fs::rename(&tmp, dir.join("chrome.pipe"))?;
+        let mut serial = 0u64;
+        loop {
+            server.connect().await?;
+            let client = std::mem::replace(&mut server, make(false)?);
+            serial += 1;
+            let (rd, wr) = tokio::io::split(client);
+            self.attach(rd, wr, serial);
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     async fn listen(self: Arc<Self>) -> std::io::Result<()> {
         Ok(())
     }
@@ -418,14 +485,32 @@ impl Browser for ChromeLink {
         Box::pin(async move {
             // Chrome reads the files itself (DOM.setFileInputFiles), when the page sends them: `files` are BHAI's
             // private copies (made and hashed before the card, checked again after it), never project paths.
-            let paths: Vec<String> = files.iter().map(|f| f.path.to_string_lossy().to_string()).collect();
+            // Windows: `C:\…`, not `\\?\C:\…`, for Chrome.
+            let paths: Vec<String> = files.iter().map(|f| bhai_core::paths::plain(&f.path).to_string_lossy().to_string()).collect();
             let js = bhai_core::browser::upload_find_js(id, tok, fp);
             self.request(json!({ "op": "upload", "js": js, "files": paths })).await.map(|_| ())
         })
     }
 }
 
-/// Browsers whose native-messaging folder we write to (only when the browser is installed).
+/// Which OS's rules to use (a parameter so every OS's rules are unit-tested on every OS).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+enum Os {
+    Mac,
+    Linux,
+    Windows,
+}
+
+#[cfg(target_os = "macos")]
+const THIS_OS: Os = Os::Mac;
+#[cfg(windows)]
+const THIS_OS: Os = Os::Windows;
+#[cfg(not(any(target_os = "macos", windows)))]
+const THIS_OS: Os = Os::Linux;
+
+/// macOS: browsers whose native-messaging folder we write to (only when the browser is installed), relative to
+/// ~/Library/Application Support.
 const BROWSER_DIRS: &[(&str, &str)] = &[
     ("Google Chrome", "Google/Chrome"),
     ("Google Chrome Beta", "Google/Chrome Beta"),
@@ -435,35 +520,363 @@ const BROWSER_DIRS: &[(&str, &str)] = &[
     ("Microsoft Edge", "Microsoft Edge"),
 ];
 
-/// Registers the bridge for the extension in each installed Chromium browser. Returns the browsers set up.
-pub fn install_host(bridge: &Path) -> Result<Vec<String>> {
-    if !bridge.is_file() {
-        return Err(Error::msg(format!("the Chrome helper is missing from BHAI ({})", bridge.display())));
+/// Linux: the same, relative to ~/.config ($XDG_CONFIG_HOME).
+const LINUX_BROWSER_DIRS: &[(&str, &str)] = &[
+    ("Google Chrome", "google-chrome"),
+    ("Google Chrome Beta", "google-chrome-beta"),
+    ("Google Chrome Dev", "google-chrome-unstable"),
+    ("Chromium", "chromium"),
+    ("Brave", "BraveSoftware/Brave-Browser"),
+    ("Microsoft Edge", "microsoft-edge"),
+    ("Microsoft Edge Beta", "microsoft-edge-beta"),
+    ("Microsoft Edge Dev", "microsoft-edge-dev"),
+];
+
+/// Linux browsers inside a Flatpak or Snap sandbox (relative to the home folder). Their sandbox does not let them
+/// start a program outside it, so BHAI's helper cannot run there.
+const LINUX_SANDBOXED: &[(&str, &str)] = &[
+    ("Google Chrome (Flatpak)", ".var/app/com.google.Chrome"),
+    ("Chromium (Flatpak)", ".var/app/org.chromium.Chromium"),
+    ("Brave (Flatpak)", ".var/app/com.brave.Browser"),
+    ("Microsoft Edge (Flatpak)", ".var/app/com.microsoft.Edge"),
+    ("Chromium (Snap)", "snap/chromium"),
+];
+
+/// Windows: (browser, its user-data folder under %LOCALAPPDATA% — there when it has been used —, the HKCU key
+/// under which it looks for native-messaging hosts). Chrome Beta/Dev/Canary read Chrome's key. Brave reads
+/// its own key (older Brave builds read Chrome's, which we write too).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_BROWSERS: &[(&str, &str, &str)] = &[
+    ("Google Chrome", r"Google\Chrome\User Data", r"Software\Google\Chrome\NativeMessagingHosts"),
+    ("Microsoft Edge", r"Microsoft\Edge\User Data", r"Software\Microsoft\Edge\NativeMessagingHosts"),
+    ("Chromium", r"Chromium\User Data", r"Software\Chromium\NativeMessagingHosts"),
+    ("Brave", r"BraveSoftware\Brave-Browser\User Data", r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts"),
+];
+
+/// What a Flatpak/Snap-only Linux setup is told.
+pub const SANDBOXED_ONLY: &str = "Your Chrome is installed as a Flatpak or Snap. Its sandbox does not let it start BHAI's helper, so BHAI cannot connect to it. Install Google Chrome from google.com/chrome (the .deb or .rpm), or Chromium/Brave/Edge from their own packages, then press Set up Chrome again.";
+
+/// The manifest file for one browser folder (macOS / Linux): `<browser folder>/NativeMessagingHosts/<host>.json`.
+fn manifest_file(base: &Path, rel: &str) -> PathBuf {
+    let mut p = base.to_path_buf();
+    for part in rel.split('/') {
+        p.push(part);
     }
-    let manifest = json!({
+    p.join("NativeMessagingHosts").join(format!("{HOST_NAME}.json"))
+}
+
+/// The registry key (under HKEY_CURRENT_USER) whose default value is the manifest's full path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registry_key(hosts_key: &str) -> String {
+    format!(r"{hosts_key}\{HOST_NAME}")
+}
+
+/// The native-messaging host manifest: only BHAI's extension may start the bridge.
+fn host_manifest(bridge: &Path) -> Value {
+    json!({
         "name": HOST_NAME,
         "description": "BHAI for Chrome",
         "path": bridge.to_string_lossy(),
         "type": "stdio",
         "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
-    });
-    let base = dirs::data_dir().ok_or_else(|| Error::msg("no Application Support folder"))?;
-    let mut done = Vec::new();
-    for (name, rel) in BROWSER_DIRS {
-        let root = base.join(rel);
-        if !root.is_dir() {
-            continue;
+    })
+}
+
+/// The pipe's DACL: protected (nothing inherited), full access for this user's SID alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn owner_only_sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;{sid})")
+}
+
+/// Linux sandboxed browsers found under `home`.
+fn sandboxed_under(home: &Path) -> Vec<String> {
+    LINUX_SANDBOXED.iter().filter(|(_, rel)| home.join(rel).is_dir()).map(|(n, _)| (*n).to_string()).collect()
+}
+
+/// Flatpak/Snap browsers on this Linux computer (they cannot use BHAI's helper). Empty on macOS/Windows.
+pub fn sandboxed_browsers() -> Vec<String> {
+    match (THIS_OS, dirs::home_dir()) {
+        (Os::Linux, Some(h)) => sandboxed_under(&h),
+        _ => Vec::new(),
+    }
+}
+
+/// Writes a file whole (temp + rename), so a browser never reads half of it.
+fn write_whole(file: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = file.parent().ok_or_else(|| Error::msg("no folder"))?;
+    std::fs::create_dir_all(dir).map_err(|e| Error::msg(e.to_string()))?;
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.new"));
+    std::fs::write(&tmp, bytes).map_err(|e| Error::msg(e.to_string()))?;
+    std::fs::rename(&tmp, file).map_err(|e| Error::msg(e.to_string()))
+}
+
+/// Registers the bridge for the extension in each installed Chromium browser. Returns the browsers set up.
+pub fn install_host(bridge: &Path) -> Result<Vec<String>> {
+    if !bridge.is_file() {
+        return Err(Error::msg(format!("the Chrome helper is missing from BHAI ({})", bridge.display())));
+    }
+    // AppImage: the bundled bridge's path changes at every start, so the browsers get a stable copy.
+    #[cfg(target_os = "linux")]
+    let stable = appimage_bridge(bridge, true).map_err(|e| Error::msg(format!("could not copy the Chrome helper: {e}")))?;
+    #[cfg(not(target_os = "linux"))]
+    let stable: Option<PathBuf> = None;
+    let bridge = stable.as_deref().unwrap_or(bridge);
+    let manifest = serde_json::to_vec_pretty(&host_manifest(bridge)).unwrap_or_default();
+    match THIS_OS {
+        Os::Windows => install_windows(&manifest),
+        Os::Mac | Os::Linux => {
+            let (base, list, place) = if THIS_OS == Os::Mac {
+                (dirs::data_dir().ok_or_else(|| Error::msg("no Application Support folder"))?, BROWSER_DIRS, "this Mac")
+            } else {
+                (dirs::config_dir().ok_or_else(|| Error::msg("no ~/.config folder"))?, LINUX_BROWSER_DIRS, "this computer")
+            };
+            let mut done = Vec::new();
+            for (name, rel) in list {
+                let file = manifest_file(&base, rel);
+                // The browser's own folder (two levels above the file) shows it is installed.
+                if !file.parent().and_then(Path::parent).is_some_and(Path::is_dir) {
+                    continue;
+                }
+                write_whole(&file, &manifest)?;
+                done.push((*name).to_string());
+            }
+            if done.is_empty() {
+                if !sandboxed_browsers().is_empty() {
+                    return Err(Error::msg(SANDBOXED_ONLY));
+                }
+                return Err(Error::msg(format!("No Chrome, Brave, Edge or Chromium found on {place}.")));
+            }
+            Ok(done)
         }
-        let dir = root.join("NativeMessagingHosts");
-        std::fs::create_dir_all(&dir).map_err(|e| Error::msg(e.to_string()))?;
-        let file = dir.join(format!("{HOST_NAME}.json"));
-        let tmp = dir.join(format!(".{HOST_NAME}.json.new"));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest).unwrap_or_default()).map_err(|e| Error::msg(e.to_string()))?;
-        std::fs::rename(&tmp, &file).map_err(|e| Error::msg(e.to_string()))?;
-        done.push((*name).to_string());
+    }
+}
+
+#[cfg(windows)]
+fn install_windows(manifest: &[u8]) -> Result<Vec<String>> {
+    // One manifest file in BHAI's data folder; each browser's registry key points at it.
+    let file = link_dir().join("chrome-host").join(format!("{HOST_NAME}.json"));
+    write_whole(&file, manifest)?;
+    let path = file.to_string_lossy().to_string();
+    let local = dirs::data_local_dir();
+    let mut done = Vec::new();
+    // Every key is written (a browser installed but never opened has no user-data folder yet; an unused HKCU
+    // key is harmless). The list names the browsers found.
+    for (name, user_data, key) in WIN_BROWSERS {
+        win::set_default_value(&registry_key(key), &path).map_err(|e| Error::msg(format!("could not register the Chrome helper for {name}: {e}")))?;
+        if local.as_ref().is_some_and(|l| l.join(user_data).is_dir()) {
+            done.push((*name).to_string());
+        }
     }
     if done.is_empty() {
-        return Err(Error::msg("No Chrome, Brave, Edge or Chromium found on this Mac."));
+        done = WIN_BROWSERS.iter().map(|(n, _, _)| (*n).to_string()).collect();
     }
     Ok(done)
+}
+
+#[cfg(not(windows))]
+fn install_windows(_manifest: &[u8]) -> Result<Vec<String>> {
+    Err(Error::msg("not Windows"))
+}
+
+/// Linux AppImage: the app runs from a new /tmp/.mount_XXXX folder every time, so a manifest pointing inside it
+/// breaks after the next start. The bridge is copied to `<data>/chrome-host/bhai-chrome-bridge` (folder 0700,
+/// file 0755, written whole) and the manifest points there. `create` = on "Set up Chrome"; otherwise (each
+/// start) an existing copy is only refreshed when its bytes differ from the running AppImage's bridge.
+/// Not an AppImage (the .deb's /usr/lib/BHAI path is stable): None.
+#[cfg(target_os = "linux")]
+fn appimage_bridge(src: &Path, create: bool) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if std::env::var_os("APPIMAGE").is_none_or(|v| v.is_empty()) {
+        return Ok(None);
+    }
+    let dir = link_dir().join("chrome-host");
+    let dest = dir.join("bhai-chrome-bridge");
+    if !create && std::fs::symlink_metadata(&dest).is_err() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&dir)?;
+    // Never through a link someone put there.
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(std::io::Error::other("chrome-host is not a folder"));
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let new = std::fs::read(src)?;
+    let same = match std::fs::symlink_metadata(&dest) {
+        Ok(m) if m.is_file() => std::fs::read(&dest).map(|old| old == new).unwrap_or(false),
+        _ => false,
+    };
+    if !same {
+        let tmp = dir.join(".bhai-chrome-bridge.new");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o755).open(&tmp)?;
+        f.write_all(&new)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &dest)?;
+    }
+    Ok(Some(dest))
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// This process's user SID as text (S-1-5-21-…).
+    fn user_sid() -> io::Result<String> {
+        unsafe {
+            let mut tok: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0u32;
+            GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut len);
+            // u64 words: TOKEN_USER needs pointer alignment.
+            let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+            let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as *mut c_void, len, &mut len);
+            CloseHandle(tok);
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut s: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(tu.User.Sid, &mut s) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut n = 0;
+            while *s.add(n) != 0 {
+                n += 1;
+            }
+            let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+            LocalFree(s as _);
+            Ok(out)
+        }
+    }
+
+    /// A security descriptor that lets in this user alone (no inherited entries; the default named-pipe DACL
+    /// would also give Everyone and Anonymous read access), with the SECURITY_ATTRIBUTES pointing at it.
+    pub struct OwnerOnly {
+        sd: PSECURITY_DESCRIPTOR,
+        sa: Box<SECURITY_ATTRIBUTES>,
+    }
+
+    // Read-only after creation; freed once in Drop.
+    unsafe impl Send for OwnerOnly {}
+    unsafe impl Sync for OwnerOnly {}
+
+    impl OwnerOnly {
+        pub fn new() -> io::Result<OwnerOnly> {
+            let sddl = wide(&super::owner_only_sddl(&user_sid()?));
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let sa = Box::new(SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 });
+            Ok(OwnerOnly { sd, sa })
+        }
+
+        pub fn attrs(&self) -> *mut c_void {
+            &*self.sa as *const SECURITY_ATTRIBUTES as *mut c_void
+        }
+    }
+
+    impl Drop for OwnerOnly {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.sd as _) };
+        }
+    }
+
+    /// HKCU\<subkey> (created if missing), default value = `value` (REG_SZ).
+    pub fn set_default_value(subkey: &str, value: &str) -> io::Result<()> {
+        let k = wide(subkey);
+        let v = wide(value);
+        unsafe {
+            let mut h: HKEY = std::ptr::null_mut();
+            let r = RegCreateKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, std::ptr::null(), &mut h, std::ptr::null_mut());
+            if r != 0 {
+                return Err(io::Error::from_raw_os_error(r as i32));
+            }
+            let r = RegSetValueExW(h, std::ptr::null(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
+            RegCloseKey(h);
+            if r != 0 {
+                return Err(io::Error::from_raw_os_error(r as i32));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_files_per_os() {
+        let mac = Path::new("/Users/u/Library/Application Support");
+        assert_eq!(manifest_file(mac, "Google/Chrome"), mac.join("Google").join("Chrome").join("NativeMessagingHosts").join("com.biswashost.bhai.json"));
+        let lin = Path::new("/home/u/.config");
+        let names: Vec<PathBuf> = LINUX_BROWSER_DIRS.iter().map(|(_, r)| manifest_file(lin, r)).collect();
+        assert!(names.contains(&lin.join("google-chrome").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
+        assert!(names.contains(&lin.join("chromium").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
+        assert!(names.contains(&lin.join("BraveSoftware").join("Brave-Browser").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
+        assert!(names.contains(&lin.join("microsoft-edge").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
+    }
+
+    #[test]
+    fn registry_keys() {
+        let keys: Vec<String> = WIN_BROWSERS.iter().map(|(_, _, k)| registry_key(k)).collect();
+        assert_eq!(
+            keys,
+            [
+                r"Software\Google\Chrome\NativeMessagingHosts\com.biswashost.bhai",
+                r"Software\Microsoft\Edge\NativeMessagingHosts\com.biswashost.bhai",
+                r"Software\Chromium\NativeMessagingHosts\com.biswashost.bhai",
+                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.biswashost.bhai",
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_pins_the_extension() {
+        let m = host_manifest(Path::new("/x/bhai-chrome-bridge"));
+        assert_eq!(m["name"], HOST_NAME);
+        assert_eq!(m["type"], "stdio");
+        assert_eq!(m["path"], "/x/bhai-chrome-bridge");
+        assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXTENSION_ID}/")]));
+    }
+
+    #[test]
+    fn pipe_names() {
+        let a = pipe_name(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(a, r"\\.\pipe\bhai-chrome-0123456789abcdef0123456789abcdef");
+        // Small numbers keep all 32 digits (the bridge accepts exactly 32 lowercase hex digits).
+        assert_eq!(pipe_name(1), r"\\.\pipe\bhai-chrome-00000000000000000000000000000001");
+        assert_eq!(pipe_name(u128::MAX).len(), r"\\.\pipe\bhai-chrome-".len() + 32);
+    }
+
+    #[test]
+    fn sddl_owner_only() {
+        assert_eq!(owner_only_sddl("S-1-5-21-1-2-3-1001"), "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)");
+    }
+
+    #[test]
+    fn sandboxed_list_reads_home() {
+        let home = std::env::temp_dir().join(format!("bhai-sbx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".var/app/com.google.Chrome")).unwrap();
+        std::fs::create_dir_all(home.join("snap/chromium")).unwrap();
+        assert_eq!(sandboxed_under(&home), vec!["Google Chrome (Flatpak)".to_string(), "Chromium (Snap)".to_string()]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

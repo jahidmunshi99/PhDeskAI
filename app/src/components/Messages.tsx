@@ -3,6 +3,7 @@ import { BookOpen, Bot, CircleHelp, Braces, Brain, Server, Camera, ChevronDown, 
 import { exitCodeOf, picturePaths, type Message, type PendingApproval, type TextOverlay, type ToolCall, type ToolRecord } from "../lib/types";
 import { useComposed } from "../lib/overlay";
 import { api } from "../lib/api";
+import { isMac, revealLabel } from "../lib/platform";
 import { Markdown } from "./Markdown";
 
 export function DiffView({ diff }: { diff: string }) {
@@ -410,7 +411,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", outside: "Let BHAI read this? It is outside the project.", extract: "Unpack this zip?", click: "Click this?", type: "Type this text?", fill: "Fill in these fields?", upload: "Upload these files?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?", mac: "Act in another app?", mac_app: "Mac app control:" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", outside: "Let BHAI read this? It is outside the project.", extract: "Unpack this zip?", click: "Click this?", type: "Type this text?", fill: "Fill in these fields?", upload: "Upload these files?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?", mac: "Act in another app?", mac_app: isMac ? "Mac app control:" : "App control:" };
 const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", fetch: "Read", outside: "Allow for this chat", extract: "Unpack", click: "Click", type: "Type", fill: "Fill in", upload: "Upload", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits", mac: "Allow", mac_app: "Allow in this chat" };
 
 export function ApprovalCard({
@@ -519,7 +520,7 @@ function sizeText(n: number): string {
 
 const FILE_KIND: Record<string, string> = { word: "Word document", excel: "Excel workbook", pdf: "PDF", text: "Text file", code: "File" };
 
-/** A file the model created for the user (make_file): save it, open it, or show it in Finder. */
+/** A file the model created for the user (make_file): save it, open it, or show it in Finder / Explorer / the file manager. */
 export function FileCard({ chat, m, onError }: { chat: string; m: Message; onError: (e: unknown) => void }) {
   const meta = m.tool?.meta as { file?: string; bytes?: number; kind?: string; opens?: boolean } | undefined;
   const [saved, setSaved] = useState(false);
@@ -541,7 +542,7 @@ export function FileCard({ chat, m, onError }: { chat: string; m: Message; onErr
         {meta.opens && (
           <button className="btn" onClick={() => api.madeOpen(chat, name).catch(onError)}>Open</button>
         )}
-        <button className="btn" onClick={() => api.madeReveal(chat, name).catch(onError)}>Show in Finder</button>
+        <button className="btn" onClick={() => api.madeReveal(chat, name).catch(onError)}>{revealLabel}</button>
       </div>
     </div>
   );

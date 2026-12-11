@@ -259,7 +259,11 @@ pub async fn generate(bin: &Path, m: &ImageModel, req: &ImageRequest, out: &Path
     cmd.args(&a).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    crate::shell::no_window_tokio(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| Error::msg(format!("could not start the image engine: {e}")))?;
+    if let Some(pid) = child.id() {
+        crate::shell::adopt(pid);
+    }
     // Both streams, split at \n and \r (progress bars redraw with \r), go to one channel.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(256);
     let mut readers = Vec::new();
@@ -349,6 +353,10 @@ fn kill_group(child: &tokio::process::Child) {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        crate::engine::win::terminate(pid);
     }
 }
 

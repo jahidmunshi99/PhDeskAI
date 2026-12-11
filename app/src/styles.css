@@ -1,3 +1,22 @@
+/* Bangla for text on pictures where the system has no Bengali font (often Linux). Noto Sans Bengali v3.011,
+   SIL OFL 1.1 (public/fonts/NotoSansBengali-OFL.txt), from github.com/notofonts/bengali release
+   NotoSansBengali-v3.011 (unhinted TTF). sha256 Regular 5dceda02816fece18ea6796f474f5d3170f1d862f21b1e809cdc94b1caa4b6ec,
+   Bold 2fe8d779e0f19576d1fc11e39f9154b4326a17b693215017dd1f5a8898c3f2c3. Bengali letters only (unicode-range). */
+@font-face {
+  font-family: "BHAI Noto Sans Bengali";
+  src: url("/fonts/NotoSansBengali-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0951-0952, U+0964-0965, U+0980-09FE, U+200C-200D, U+20B9, U+25CC;
+}
+@font-face {
+  font-family: "BHAI Noto Sans Bengali";
+  src: url("/fonts/NotoSansBengali-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+0951-0952, U+0964-0965, U+0980-09FE, U+200C-200D, U+20B9, U+25CC;
+}
+
 :root {
   /* The Claude app's own light colours, measured from its window 2026-12-10 (his ask: the same look); a few steps darker because WebKit draws these slightly lighter than Claude does. */
   --bg: #ffffff;
@@ -828,6 +847,8 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mac-why { display: block; }
 .mac-ok { color: var(--ok); font-weight: 600; }
 .mac-no { color: var(--bad); font-weight: 600; }
+.mac-cmd { margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; max-width: 100%; box-sizing: border-box; font-size: 12px; }
+.mac-box ul { margin: 4px 0 0; padding-left: 18px; }
 @media (max-width: 520px) {
   .control-bar { left: 8px; right: 8px; transform: none; }
   .mac-perm .btn { flex: 1 1 100%; justify-content: center; }
@@ -856,3 +877,10 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mem-bulk { display: flex; gap: 6px; flex-wrap: wrap; }
 .mem-kind.mem-old { color: var(--warn, #b26b00); }
 .btn.danger-text { color: var(--bad); }
+
+/* Windows "Take a screenshot": the picture of the screen under BHAI's full-screen window; drag a part. */
+.screen-pick { position: fixed; inset: 0; z-index: 100000; cursor: crosshair; background: #000; outline: none; user-select: none; touch-action: none; }
+.screen-pick-img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; filter: brightness(0.7); }
+.screen-pick-rect { position: absolute; border: 2px solid #0d6efd; background: rgba(255, 255, 255, 0.12); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); pointer-events: none; }
+.screen-pick-bar { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; max-width: calc(100% - 32px); padding: 8px 12px; border-radius: 10px; background: var(--bg); color: var(--fg); box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35); cursor: default; }
+.screen-pick-bar .btn { min-height: 36px; }

@@ -6,7 +6,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Download, FilePlus2, Gauge, X } from "lucide-react";
 import { UpdatesSection } from "./Updates";
 import { ChromeSection } from "./ChromeSection";
-import { MacControlSection } from "./MacControlSection";
+import { appControlTitle, MacControlSection } from "./MacControlSection";
 import { listen } from "@tauri-apps/api/event";
 
 export function gb(n: number) {
@@ -450,7 +450,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         </label>
         <h3>AI browser</h3>
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
-        <h3>Mac app control</h3>
+        <h3>{appControlTitle}</h3>
         <MacControlSection />
         <h3>Backup &amp; restore</h3>
         <BackupSection />

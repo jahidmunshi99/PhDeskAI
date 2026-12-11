@@ -136,7 +136,12 @@ pub struct FoundMemory {
 }
 
 /// Claude Code's folder name for a project: every character that is not a letter or digit becomes '-'.
+/// On Windows (`C:\Users\me\app` → "C--Users-me-app") a `\\?\` prefix of a real path is left out first.
 pub fn claude_project_dir(path: &str) -> String {
+    #[cfg(windows)]
+    let plain = crate::paths::plain_windows_path(std::path::Path::new(path)).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let path = plain.as_str();
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
@@ -331,6 +336,11 @@ mod tests {
     fn claude_project_folder_name() {
         assert_eq!(claude_project_dir("/Users/x/BHServe/www/bhai"), "-Users-x-BHServe-www-bhai");
         assert_eq!(claude_project_dir("/a/b.c d"), "-a-b-c-d");
+        #[cfg(windows)]
+        {
+            assert_eq!(claude_project_dir(r"C:\Users\benja\BHServe\www\x"), "C--Users-benja-BHServe-www-x");
+            assert_eq!(claude_project_dir(r"\\?\C:\Users\benja\x"), "C--Users-benja-x");
+        }
     }
 
     #[test]

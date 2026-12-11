@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Check, Copy, GitFork, Pencil, RotateCcw, Square, Volume2 } from "lucide-react";
 import type { Message } from "../lib/types";
+import { keys } from "../lib/platform";
 import { ago, shownText, speakable } from "../lib/messageText";
 
 // ---- read aloud: one voice for the whole window ----
@@ -231,7 +232,7 @@ export function MessageEditor({ initial, onSave, onCancel }: { initial: string; 
         <button type="button" className="btn sm" onClick={onCancel}>
           Cancel
         </button>
-        <button type="button" className="btn sm primary" disabled={!ok} onClick={() => onSave(text)} title="Save & send (⌘↵)">
+        <button type="button" className="btn sm primary" disabled={!ok} onClick={() => onSave(text)} title={`Save & send (${keys("⌘↵")})`}>
           Save &amp; send
         </button>
       </div>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Archive, ArchiveRestore, BarChart3, Brain, ChevronDown, ChevronRight, Code2, Download, Folder, FolderInput, GitFork, MoreHorizontal, PanelLeftClose, PanelRight, Pencil, Pin, PinOff, Plus, Search, Server, Settings, SquarePen, Trash2 } from "lucide-react";
 import type { ChatMeta, Project } from "../lib/types";
+import { keys } from "../lib/platform";
 
 export function Wordmark() {
   // Two-tone "BH" + "AI" so it reads as B-H-A-I, not one word.
@@ -222,10 +223,10 @@ export function Sidebar(p: Props) {
           )}
         </div>
         <div className="side-nav">
-          <button className="side-nav-row" onClick={p.onNew} title="New: choose a chat or a project (⌘N)">
+          <button className="side-nav-row" onClick={p.onNew} title={`New: choose a chat or a project (${keys("⌘N")})`}>
             <Plus size={16} /> New
           </button>
-          <button className="side-nav-row" onClick={p.onSearch} title="Search chats (⌘K)">
+          <button className="side-nav-row" onClick={p.onSearch} title={`Search chats (${keys("⌘K")})`}>
             <Search size={16} /> Search
           </button>
           <button className={`side-nav-row ${p.projectsOpen ? "active" : ""}`} onClick={p.onProjects} aria-pressed={p.projectsOpen}>

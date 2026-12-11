@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, ChevronDown, Globe, Loader2, MoreHorizontal, Pan
 import { Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/api/menu";
 import { LogicalPosition } from "@tauri-apps/api/dpi";
 import { api, errText } from "../lib/api";
+import { keys } from "../lib/platform";
 import type { BrowserState } from "../lib/types";
 
 interface Props {
@@ -141,7 +142,7 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm }: P
           <Plus size={16} />
         </button>
       </div>
-        <button className="icon-btn browser-hide on" aria-label="Hide side panel" aria-pressed title="Hide side panel (⌘.)" onClick={onHide}>
+        <button className="icon-btn browser-hide on" aria-label="Hide side panel" aria-pressed title={`Hide side panel (${keys("⌘.")})`} onClick={onHide}>
           <PanelRight size={18} />
         </button>
       </div>

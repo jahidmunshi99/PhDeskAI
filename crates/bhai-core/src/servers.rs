@@ -63,6 +63,147 @@ pub fn valid_user(u: &str) -> bool {
     !u.is_empty() && u.len() <= 32 && !u.starts_with('-') && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
 }
 
+/// OpenSSH's programs: /usr/bin on macOS and Linux; on Windows the built-in OpenSSH (System32\OpenSSH), else the
+/// first `<name>.exe` on PATH (Git for Windows).
+fn ssh_program(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let p = crate::shell::system32(&format!("OpenSSH\\{name}.exe"));
+        if p.is_absolute() {
+            return p;
+        }
+        let file = format!("{name}.exe");
+        return std::env::var_os("PATH")
+            .map(|v| std::env::split_paths(&v).filter(|d| d.is_absolute()).map(|d| d.join(&file)).find(|p| p.is_file()))
+            .flatten()
+            .unwrap_or_else(|| PathBuf::from(file));
+    }
+    #[allow(unreachable_code)]
+    PathBuf::from(format!("/usr/bin/{name}"))
+}
+
+/// This computer's name, without the domain (what `hostname -s` prints).
+fn short_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
+        if !ok {
+            return String::new();
+        }
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        let full = String::from_utf8_lossy(&buf[..end]).to_string();
+        return full.split('.').next().unwrap_or("").to_string();
+    }
+    #[allow(unreachable_code)]
+    std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase()
+}
+
+/// One argument as Windows programs read their command line (the MSVC rules ssh.exe uses).
+pub(crate) fn msvc_quote(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '\n', '\r', '"', '\x0b']) {
+        return a.to_string();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for ch in a.chars() {
+        match ch {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(ch);
+                slashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
+/// A PowerShell single-quoted literal (nothing inside is expanded; quote characters, the typographic ones
+/// included, are doubled).
+pub(crate) fn ps_single(s: &str) -> String {
+    let mut q = String::from("'");
+    for ch in s.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            q.push(ch);
+        }
+        q.push(ch);
+    }
+    q.push('\'');
+    q
+}
+
+/// Windows: the PowerShell line BHAI's shell runs for a server command. ssh gets its command line exactly as
+/// written here (Start-Process with ONE argument string, built by the MSVC rules ssh.exe reads), because Windows
+/// PowerShell 5.1 passes quotes inside arguments to programs wrongly. Output goes straight to BHAI's pipes.
+pub(crate) fn windows_ssh_line(program: &str, args: &[String]) -> String {
+    let line = args.iter().map(|a| msvc_quote(a)).collect::<Vec<_>>().join(" ");
+    format!("$p = Start-Process -FilePath {} -ArgumentList {} -NoNewWindow -Wait -PassThru; exit $p.ExitCode", ps_single(program), ps_single(&line))
+}
+
+/// Windows: the file keeps only this user's access (inheritance removed), like chmod 600. icacls is run directly
+/// (no shell) with the user's SID.
+#[cfg(windows)]
+fn owner_only(path: &Path) -> Result<()> {
+    let sid = current_user_sid().ok_or_else(|| Error::msg("could not read the Windows user of BHAI"))?;
+    let mut c = std::process::Command::new(crate::shell::system32("icacls.exe"));
+    c.arg(path).args(["/inheritance:r", "/grant:r"]).arg(format!("*{sid}:F")).stdin(std::process::Stdio::null());
+    crate::shell::no_window(&mut c);
+    let out = c.output().map_err(|e| Error::msg(format!("icacls: {e}")))?;
+    if !out.status.success() {
+        return Err(Error::msg(format!("could not make the key private: {}", String::from_utf8_lossy(&out.stdout).trim())));
+    }
+    Ok(())
+}
+
+/// The SID of the user BHAI runs as ("S-1-5-21-…").
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; 256];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut len);
+        if ok == 0 && len as usize > buf.len() {
+            buf = vec![0u8; len as usize];
+            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut len) == 0 {
+                CloseHandle(token);
+                return None;
+            }
+        } else if ok == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        CloseHandle(token);
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut w: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut w) == 0 || w.is_null() {
+            return None;
+        }
+        let mut n = 0;
+        while *w.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(w, n));
+        LocalFree(w as *mut _);
+        Some(s)
+    }
+}
+
 /// One argument for `sh -c`, single-quoted.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -157,7 +298,7 @@ impl Servers {
     /// Keys to choose from: the user's `~/.ssh` (files with a matching .pub) and BHAI's own.
     pub fn keys(&self) -> Vec<KeyInfo> {
         let mut out = vec![];
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = Some(crate::agents::home()).filter(|h| h.is_absolute());
         for (dir, bhai) in [(home.map(|h| h.join(".ssh")), false), (Some(self.keys.clone()), true)] {
             let Some(dir) = dir else { continue };
             let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -191,14 +332,12 @@ impl Servers {
         if fs::symlink_metadata(&path).is_ok() || fs::symlink_metadata(self.keys.join(format!("{name}.pub"))).is_ok() {
             return Err(Error::msg(format!("a key called {name} already exists")));
         }
-        let host = std::process::Command::new("/bin/hostname").arg("-s").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let comment = format!("bhai-{name}@{}", if valid_host(&host) { host } else { "mac".into() });
-        let out = std::process::Command::new("/usr/bin/ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", &comment, "-f"])
-            .arg(&path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| Error::msg(format!("ssh-keygen: {e}")))?;
+        let host = short_hostname();
+        let comment = format!("bhai-{name}@{}", if valid_host(&host) { host } else if cfg!(target_os = "macos") { "mac".into() } else { "pc".into() });
+        let mut kg = std::process::Command::new(ssh_program("ssh-keygen"));
+        kg.args(["-q", "-t", "ed25519", "-N", "", "-C", &comment, "-f"]).arg(&path).stdin(std::process::Stdio::null());
+        crate::shell::no_window(&mut kg);
+        let out = kg.output().map_err(|e| Error::msg(format!("ssh-keygen: {e}")))?;
         if !out.status.success() {
             return Err(Error::msg(format!("ssh-keygen failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
@@ -207,6 +346,9 @@ impl Servers {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
+        // Windows' ssh refuses a key others can read: only this user keeps access (no inherited entries).
+        #[cfg(windows)]
+        owner_only(&path)?;
         let public = fs::read_to_string(self.keys.join(format!("{name}.pub")))?.trim().to_string();
         Ok(KeyInfo { path: path.to_string_lossy().into_owned(), label: format!("{name} (made by BHAI)"), public: Some(public), bhai: true })
     }
@@ -227,6 +369,9 @@ impl Servers {
 
     /// The local command line that runs `remote` on `s` (every part quoted; no password prompts, no forwarding).
     pub fn ssh_command(s: &Server, remote: &str) -> String {
+        if cfg!(windows) {
+            return windows_ssh_line(&ssh_program("ssh").to_string_lossy(), &Self::ssh_args(s, remote));
+        }
         // -F none: no ~/.ssh/config or /etc/ssh/ssh_config, so a Host/HostName/Match block can't send the command to a
         // different machine than the one the user approved, nor run a local command (Match exec).
         let mut c = String::from("/usr/bin/ssh -F none -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o RequestTTY=no -o PermitLocalCommand=no");
@@ -236,6 +381,30 @@ impl Servers {
         }
         c.push_str(&format!(" -l {} -- {} {}", sh_quote(&s.user), sh_quote(&s.host), sh_quote(remote)));
         c
+    }
+
+    /// Runs `remote` on `s` (blocking: call from `spawn_blocking`). macOS/Linux: `ssh_command` in the login shell,
+    /// as before. Windows: ssh.exe started directly with its arguments (no PowerShell in between).
+    pub fn run(s: &Server, remote: &str, cwd: &Path, timeout: std::time::Duration, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::shell::CommandOutput> {
+        if cfg!(windows) {
+            return crate::shell::run_program(&ssh_program("ssh"), &Self::ssh_args(s, remote), cwd, timeout, cancel);
+        }
+        crate::shell::run(&Self::ssh_command(s, remote), cwd, timeout, cancel)
+    }
+
+    /// ssh's arguments for `remote` on `s` (the same options as `ssh_command`), one per item, for running ssh
+    /// without a shell.
+    pub fn ssh_args(s: &Server, remote: &str) -> Vec<String> {
+        let mut a: Vec<String> = ["-F", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "RequestTTY=no", "-o", "PermitLocalCommand=no"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        a.extend(["-p".into(), s.port.to_string()]);
+        if let Some(k) = &s.key {
+            a.extend(["-i".into(), k.clone(), "-o".into(), "IdentitiesOnly=yes".into()]);
+        }
+        a.extend(["-l".into(), s.user.clone(), "--".into(), s.host.clone(), remote.to_string()]);
+        a
     }
 
     /// What the system prompt says about the servers (names, user@host, notes; never key paths).
@@ -495,6 +664,24 @@ mod tests {
         assert!(valid_user("root") && !valid_user("-o") && !valid_user("a b") && !valid_user("a@b"));
     }
 
+    #[test]
+    fn windows_command_line_is_exact() {
+        assert_eq!(msvc_quote("root"), "root");
+        assert_eq!(msvc_quote("echo \"hi\"; df -h"), "\"echo \\\"hi\\\"; df -h\"");
+        assert_eq!(msvc_quote("C:\\Users\\a b\\"), "\"C:\\Users\\a b\\\\\"");
+        assert_eq!(msvc_quote(""), "\"\"");
+        assert_eq!(ps_single("it's"), "'it''s'");
+        assert_eq!(ps_single("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+        let s = Server { name: "s1".into(), host: "10.0.0.5".into(), port: 2222, user: "root".into(), key: Some("C:\\Users\\x y\\ssh\\s1".into()), note: String::new() };
+        let a = Servers::ssh_args(&s, "echo 'hi' \"$HOME\"; df -h");
+        assert_eq!(&a[..2], &["-F".to_string(), "none".to_string()]);
+        assert_eq!(a.last().unwrap(), "echo 'hi' \"$HOME\"; df -h");
+        let line = windows_ssh_line("C:\\Windows\\System32\\OpenSSH\\ssh.exe", &a);
+        assert!(line.starts_with("$p = Start-Process -FilePath 'C:\\Windows\\System32\\OpenSSH\\ssh.exe' -ArgumentList '-F none "));
+        assert!(line.contains("-- 10.0.0.5 \"echo ''hi'' \\\"$HOME\\\"; df -h\"'"));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_command_line_is_quoted() {
         let s = Server { name: "s1".into(), host: "10.0.0.5".into(), port: 2222, user: "root".into(), key: Some("/Users/x/Library/Application Support/BHAI/ssh/s1".into()), note: String::new() };

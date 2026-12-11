@@ -47,7 +47,8 @@ export function AgentsSection({ onSignIn, onInstall, pickerOnly, onPickerOnly }:
               </div>
             )}
             {a.error && <div className="warn small">{a.error}</div>}
-            {!a.installed && (
+            {!a.installed && !a.install && <div className="muted small">No official installer for this system yet.</div>}
+            {!a.installed && a.install && (
               <div className="agent-install">
                 <code>{a.install}</code>
                 <button className="btn sm" onClick={() => onInstall(a.id)} title="Opens BHAI's terminal, runs the official installer, then its sign-in">

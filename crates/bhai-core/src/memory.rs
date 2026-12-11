@@ -125,7 +125,13 @@ pub fn slug(name: &str) -> Option<String> {
             break;
         }
     }
-    let out = out.trim_end_matches('-').to_string();
+    #[allow(unused_mut)]
+    let mut out = out.trim_end_matches('-').to_string();
+    // Windows: "con", "nul", "com1"… are devices, never files ("con.md" would not be a file either).
+    #[cfg(windows)]
+    if crate::paths::windows_name_problem(&out).is_some() {
+        out.push_str("-1");
+    }
     (!out.is_empty()).then_some(out)
 }
 
@@ -816,6 +822,10 @@ mod tests {
         assert_eq!(slug("../../etc/passwd").as_deref(), Some("etc-passwd"));
         assert_eq!(slug("  "), None);
         assert_eq!(slug("ÄÖ"), None);
+        #[cfg(windows)]
+        for (dev, safe) in [("CON", "con-1"), ("nul", "nul-1"), ("com1", "com1-1"), ("lpt9", "lpt9-1"), ("console", "console")] {
+            assert_eq!(slug(dev).as_deref(), Some(safe));
+        }
     }
 
     #[test]

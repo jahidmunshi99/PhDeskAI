@@ -713,7 +713,7 @@ fn build_docx(md: &str) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// HTML (fed to bhai-pdf)
+// HTML (fed to the PDF maker: headless Chromium, or bhai-pdf on macOS)
 // ---------------------------------------------------------------------------------------------
 
 fn esc(s: &str) -> String {
@@ -749,11 +749,11 @@ fn html_inline(text: &str) -> String {
     o
 }
 
-const CSS: &str = "body{font-family:'Helvetica Neue','Kohinoor Bangla','Bangla Sangam MN',Helvetica,Arial,sans-serif;font-size:11pt;line-height:1.4;color:#111;}\
+const CSS: &str = "body{font-family:'Helvetica Neue','Kohinoor Bangla','Bangla Sangam MN',Helvetica,Arial,'Nirmala UI','Noto Sans Bengali','Noto Sans','Liberation Sans','DejaVu Sans',sans-serif;font-size:11pt;line-height:1.4;color:#111;}\
 h1{font-size:20pt;margin:14pt 0 6pt;}h2{font-size:16pt;margin:12pt 0 6pt;}h3{font-size:13pt;margin:10pt 0 4pt;}\
 h4,h5,h6{font-size:11pt;margin:8pt 0 4pt;}p{margin:0 0 8pt;}\
-code{font-family:Menlo,Courier,monospace;font-size:9.5pt;background-color:#f2f2f2;}\
-pre{font-family:Menlo,Courier,monospace;font-size:9pt;background-color:#f2f2f2;padding:6pt;margin:8pt 0 8pt;white-space:pre-wrap;}\
+code{font-family:Menlo,Consolas,'DejaVu Sans Mono','Liberation Mono',Courier,monospace;font-size:9.5pt;background-color:#f2f2f2;}\
+pre{font-family:Menlo,Consolas,'DejaVu Sans Mono','Liberation Mono',Courier,monospace;font-size:9pt;background-color:#f2f2f2;padding:6pt;margin:8pt 0 8pt;white-space:pre-wrap;}\
 table{border-collapse:collapse;margin:0 0 10pt;}th,td{border:1px solid #999;padding:3pt 6pt;text-align:left;vertical-align:top;}\
 th{background-color:#e7e6e6;font-weight:bold;}blockquote{margin:0 0 8pt 18pt;color:#555;font-style:italic;}\
 hr{border:0;border-top:1px solid #999;margin:8pt 0;}ul,ol{margin:8pt 0 8pt;}";

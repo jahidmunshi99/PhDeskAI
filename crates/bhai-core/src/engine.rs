@@ -492,6 +492,8 @@ impl Engine {
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| Error::msg(format!("could not start the model engine: {e}")))?;
         let guard_pipe = child.stdin.take();
+        #[cfg(windows)]
+        win::adopt(&child);
         self.log.lock().unwrap().clear();
         if let Some(err) = child.stderr.take() {
             let log = self.log.clone();
@@ -587,6 +589,9 @@ impl Engine {
     async fn shutdown(mut r: Running) {
         // Closing the pipe makes the guard send SIGTERM to the server and wait for it.
         drop(r.guard_pipe.take());
+        // Windows has no guard shell: the server is stopped directly (its prompt cache was saved over HTTP first).
+        #[cfg(windows)]
+        kill_group(&r.child);
         if tokio::time::timeout(STOP_GRACE, r.child.wait()).await.is_err() {
             kill_group(&r.child);
             let _ = r.child.kill().await;
@@ -627,6 +632,27 @@ impl Engine {
 
 #[cfg(unix)]
 fn guard_command(binary: &Path, args: &[String]) -> tokio::process::Command {
+    let mut c = unix_guard(binary, args);
+    // Linux packages put llama.cpp's GPU/CPU backend libraries in <prefix>/lib/BHAI/engines/llama; ggml looks for
+    // them in the program's folder and the working directory, so the server starts in that folder.
+    if let Some(libs) = linux_engine_libs(binary) {
+        c.current_dir(libs);
+    }
+    c
+}
+
+/// `<prefix>/bin/llama-server` → `<prefix>/lib/BHAI/engines/llama` (deb: /usr, AppImage: $APPDIR/usr), when it exists.
+#[cfg(unix)]
+fn linux_engine_libs(binary: &Path) -> Option<std::path::PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let d = binary.parent()?.parent()?.join("lib").join("BHAI").join("engines").join("llama");
+    d.is_dir().then_some(d)
+}
+
+#[cfg(unix)]
+fn unix_guard(binary: &Path, args: &[String]) -> tokio::process::Command {
     // fd 3 = BHAI's pipe. The server gets neither the pipe nor a terminal. A background reader waits for
     // the pipe to close (BHAI stopped it, quit or crashed) and then stops the server; `wait` makes the
     // guard exit when the server exits on its own, so BHAI sees a dead engine at once.
@@ -639,13 +665,15 @@ fn guard_command(binary: &Path, args: &[String]) -> tokio::process::Command {
 
 #[cfg(not(unix))]
 fn guard_command(binary: &Path, args: &[String]) -> tokio::process::Command {
-    // Windows: a Job Object takes this role (phase C). Until then kill_on_drop covers a normal quit.
+    // Windows: the server joins BHAI's Job Object right after it starts (`win::adopt`); the job is closed by the
+    // OS when BHAI exits or crashes, which ends every process in it.
     let mut c = tokio::process::Command::new(binary);
     c.args(args);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console window flashes up
     c
 }
 
-#[cfg(unix)]
 impl Drop for Running {
     fn drop(&mut self) {
         // However this ends (unload, quit with a time limit, a dropped task), the server goes with it:
@@ -656,6 +684,7 @@ impl Drop for Running {
     }
 }
 
+#[cfg(unix)]
 fn kill_group(child: &Child) {
     if let Some(pid) = child.id() {
         unsafe {
@@ -664,14 +693,25 @@ fn kill_group(child: &Child) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_group(child: &Child) {
+    if let Some(pid) = child.id() {
+        win::terminate(pid);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_group(_child: &Child) {}
 
 /// True when the process listening on the endpoint's port belongs to our server's process group (the
 /// port was free when picked but not reserved, so another program could have taken it).
-#[cfg(unix)]
+fn endpoint_port(ep: &Endpoint) -> Option<u16> {
+    ep.base_url.rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse::<u16>().ok())
+}
+
+#[cfg(target_os = "macos")]
 fn listener_is_ours(ep: &Endpoint, child: &Child) -> bool {
-    let (Some(group), Some(port)) = (child.id(), ep.base_url.rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse::<u16>().ok())) else {
+    let (Some(group), Some(port)) = (child.id(), endpoint_port(ep)) else {
         return false;
     };
     let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-nP", &format!("-iTCP@127.0.0.1:{port}"), "-sTCP:LISTEN", "-t"]).output() else {
@@ -681,9 +721,159 @@ fn listener_is_ours(ep: &Endpoint, child: &Child) -> bool {
     !pids.is_empty() && pids.iter().all(|&p| unsafe { libc::getpgid(p) } == group as i32)
 }
 
-#[cfg(not(unix))]
+/// Linux: the listening socket's inode (/proc/net/tcp) must be held open by a process of our group.
+#[cfg(target_os = "linux")]
+fn listener_is_ours(ep: &Endpoint, child: &Child) -> bool {
+    let (Some(group), Some(port)) = (child.id(), endpoint_port(ep)) else { return false };
+    let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") else { return false };
+    // local_address is hex "0100007F:PPPP"; state 0A = LISTEN; field 9 = inode.
+    let want = format!("0100007F:{port:04X}");
+    let inodes: Vec<String> = tcp
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() > 9 && f[1] == want && f[3] == "0A").then(|| f[9].to_string())
+        })
+        .collect();
+    if inodes.is_empty() {
+        return false;
+    }
+    let targets: Vec<String> = inodes.iter().map(|i| format!("socket:[{i}]")).collect();
+    let mut holders = 0;
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        let holds = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| targets.iter().any(|x| t.as_os_str() == x.as_str())));
+        if holds {
+            if unsafe { libc::getpgid(pid) } != group as i32 {
+                return false;
+            }
+            holders += 1;
+        }
+    }
+    holders > 0
+}
+
+#[cfg(windows)]
+fn listener_is_ours(ep: &Endpoint, child: &Child) -> bool {
+    match (child.id(), endpoint_port(ep)) {
+        (Some(pid), Some(port)) => win::listener_pid(port) == Some(pid),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn listener_is_ours(_ep: &Endpoint, _child: &Child) -> bool {
-    true // Windows: checked again in phase C (owning-process lookup on the port).
+    false
+}
+
+/// Windows: BHAI's Job Object (engines die with BHAI, even on a crash), process stop, port owner, memory.
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    struct Job(HANDLE);
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    /// One job for the life of BHAI; its handle is never closed by us, so it closes when BHAI's process ends.
+    fn job() -> Option<HANDLE> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(h);
+                return None;
+            }
+            Some(Job(h))
+        })
+        .as_ref()
+        .map(|j| j.0)
+    }
+
+    /// Puts a started helper process (engine, whisper, sd-cli, other AIs …) into BHAI's job.
+    pub fn adopt_pid(pid: u32) {
+        let Some(j) = job() else { return };
+        unsafe {
+            let p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if !p.is_null() {
+                AssignProcessToJobObject(j, p);
+                CloseHandle(p);
+            }
+        }
+    }
+
+    pub fn adopt(child: &tokio::process::Child) {
+        if let Some(pid) = child.id() {
+            adopt_pid(pid);
+        }
+    }
+
+    pub fn terminate(pid: u32) {
+        unsafe {
+            let p = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !p.is_null() {
+                TerminateProcess(p, 1);
+                CloseHandle(p);
+            }
+        }
+    }
+
+    /// The process listening on 127.0.0.1:`port` (TCP), if any.
+    pub fn listener_pid(port: u16) -> Option<u32> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+        use windows_sys::Win32::Networking::WinSock::AF_INET;
+        unsafe {
+            let mut size: u32 = 0;
+            GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize + 64];
+            if GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0 {
+                return None;
+            }
+            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+            let rows = std::slice::from_raw_parts(table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID, table.dwNumEntries as usize);
+            rows.iter()
+                .find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port && (r.dwLocalAddr == u32::from_ne_bytes([127, 0, 0, 1]) || r.dwLocalAddr == 0))
+                .map(|r| r.dwOwningPid)
+        }
+    }
+
+    /// (total, available) physical memory in bytes.
+    pub fn memory() -> (u64, u64) {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        unsafe {
+            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut m) == 0 {
+                return (0, 0);
+            }
+            (m.ullTotalPhys, m.ullAvailPhys)
+        }
+    }
 }
 
 // ---------- local model files ----------
@@ -1173,7 +1363,11 @@ pub fn total_ram_bytes() -> u64 {
             .map(|kb| kb * 1024)
             .unwrap_or(0)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        win::memory().0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         0
     }
@@ -1199,7 +1393,11 @@ pub fn available_ram_bytes() -> u64 {
             .map(|kb| kb * 1024)
             .unwrap_or(0)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        win::memory().1
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         0
     }

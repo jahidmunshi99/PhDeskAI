@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { BarChart3 } from "lucide-react";
 import { api } from "../lib/api";
+import { thisComputer } from "../lib/platform";
 import type { AgentTotals, AgentUsage, ConnectionView, UsageSummary, UsageTotals } from "../lib/types";
 import { Modal } from "./Dialogs";
 import { LimitBar, type LimitInfo } from "./LimitBar";
@@ -120,7 +121,7 @@ function AgentTab({ u, limitInfo, name }: { u: AgentUsage; limitInfo?: LimitInfo
   const isApi = u.id.startsWith("api:");
   const [range, setRange] = useState<Range>("week");
   const t = u[range];
-  // Same chart rule as "This Mac": Today/7 days show the last 7 days; Month only this month's days.
+  // Same chart rule as "This Mac" (This PC / This computer): Today/7 days show the last 7 days; Month only this month's days.
   const thisMonth = u.daily.length ? u.daily[u.daily.length - 1][0].slice(0, 7) : "";
   const days = range === "today" || range === "week" ? u.daily.slice(-7) : range === "month" ? u.daily.filter(([k]) => k.startsWith(thisMonth)) : u.daily;
   const rows: [string, UsageTotals][] = days.map(([k, v]) => [k, asTotals(v)]);
@@ -202,7 +203,7 @@ export function UsageDialog({ onClose }: { onClose: () => void }) {
       {err && <p className="warn">{err}</p>}
       {agents.length > 0 && (
         <div className="usage-tabs" role="tablist">
-          {[{ id: "local", label: "This Mac" }, ...agents.map((a) => ({ id: a.id, label: tabName(a.id, conns) }))].map((x) => (
+          {[{ id: "local", label: thisComputer }, ...agents.map((a) => ({ id: a.id, label: tabName(a.id, conns) }))].map((x) => (
             <button key={x.id} role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
               {x.label}
             </button>

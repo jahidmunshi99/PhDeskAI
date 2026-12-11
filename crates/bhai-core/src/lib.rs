@@ -35,6 +35,7 @@ pub mod unzip;
 pub mod web_render;
 pub mod docs_write;
 pub mod ocr;
+pub mod picture;
 pub mod web;
 pub mod control;
 pub mod mac;

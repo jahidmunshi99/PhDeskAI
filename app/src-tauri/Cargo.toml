@@ -29,6 +29,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 base64 = "0.22"
 portable-pty = "0.9"
+# Windows: canonical paths without the \\?\ prefix (cmd, terminals and other tools refuse those). Same as std elsewhere.
+dunce = "1"
 
 # cfg(desktop) is not a Cargo predicate; list the platforms.
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
@@ -44,3 +46,21 @@ objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfigura
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
+
+# Windows: "Take a screenshot" (xcap captures the screen BHAI's window is on; the user picks the region in
+# BHAI's own full-screen overlay) and the browser panel's page pictures (WebView2 CapturePreview). The
+# webview2-com / windows versions are the ones wry uses, so the COM types are the same.
+[target.'cfg(windows)'.dependencies]
+xcap = { version = "0.10", default-features = false }
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading"] }
+# Chrome link: the named pipe's owner-only DACL, the native-messaging registry keys, and a random pipe name.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Registry"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Linux: "Take a screenshot" through the desktop's own Screenshot portal (Wayland and X11), and the browser
+# panel's page pictures (WebKitGTK snapshot). webkit2gtk / cairo-rs are the versions tauri/wry use.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "screenshot"] }
+webkit2gtk = "3.1"
+cairo-rs = { version = "0.22", features = ["png"] }

@@ -60,6 +60,11 @@ fn allowed(rel: &str) -> bool {
     if parts.iter().any(|s| s.is_empty() || *s == "." || *s == "..") || p.components().count() != parts.len() {
         return false;
     }
+    // Windows: a stream name ("a:b"), a device name (CON, NUL…) or a trailing dot/space is never a plain file.
+    #[cfg(windows)]
+    if parts.iter().any(|s| crate::paths::windows_name_problem(s).is_some()) {
+        return false;
+    }
     !excluded_top(parts[0]) && !excluded_file(parts[parts.len() - 1])
 }
 
@@ -534,6 +539,10 @@ mod tests {
         }
         for good in ["settings.json", "chats/a.json", "memory/projects/p/x.md", "ssh/id_ed25519"] {
             assert!(allowed(good), "{good}");
+        }
+        #[cfg(windows)]
+        for bad in ["C:x", "settings.json:s", "chats/CON", "chats/nul.json", "memory/x.md.", "a\\..\\..\\x"] {
+            assert!(!allowed(bad), "{bad}");
         }
     }
 

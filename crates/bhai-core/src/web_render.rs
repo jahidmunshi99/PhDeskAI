@@ -43,31 +43,96 @@ pub const MAX_SHOT_HEIGHT: u32 = 6000;
 const MAX_MESSAGE: usize = 64 << 20;
 const PROFILE_PREFIX: &str = "bhai-chrome-";
 
-/// Where Chrome (or a Chromium-based browser) is installed. macOS only for now.
+/// Where Chrome (or a Chromium-based browser: Chromium, Brave, Microsoft Edge) is installed.
 pub fn find_chrome() -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
+    let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    let cands: Vec<String> = if cfg!(target_os = "macos") {
+        mac_candidates(env("HOME").as_deref())
+    } else if cfg!(windows) {
+        windows_candidates(&env)
+    } else if cfg!(target_os = "linux") {
+        linux_candidates(env("PATH").as_deref())
+    } else {
+        Vec::new()
+    };
+    cands.into_iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+/// macOS: the app bundles in /Applications, then in ~/Applications.
+pub fn mac_candidates(home: Option<&str>) -> Vec<String> {
     const APPS: &[(&str, &str)] = &[
         ("Google Chrome.app", "Google Chrome"),
         ("Chromium.app", "Chromium"),
         ("Brave Browser.app", "Brave Browser"),
         ("Microsoft Edge.app", "Microsoft Edge"),
     ];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut out = Vec::new();
     for (app, bin) in APPS {
-        let mut roots = vec![PathBuf::from("/Applications")];
-        if let Some(h) = &home {
-            roots.push(h.join("Applications"));
-        }
-        for root in roots {
-            let p = root.join(app).join("Contents/MacOS").join(bin);
-            if p.is_file() {
-                return Some(p);
-            }
+        out.push(format!("/Applications/{app}/Contents/MacOS/{bin}"));
+        if let Some(h) = home.filter(|h| h.starts_with('/')) {
+            out.push(format!("{}/Applications/{app}/Contents/MacOS/{bin}", h.trim_end_matches('/')));
         }
     }
-    None
+    out
+}
+
+/// A Windows folder from the environment, only when it is an absolute drive path (`C:\…`): a relative or empty
+/// value would make the search look in the current folder.
+fn win_root(v: Option<String>) -> Option<String> {
+    let v = v?;
+    let b = v.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !v.contains('"')).then(|| v.trim_end_matches(['\\', '/']).to_string())
+}
+
+/// Windows: Chrome (machine-wide, then per user), Chromium, then Microsoft Edge (always present on Windows 10/11).
+pub fn windows_candidates(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let pf = win_root(env("ProgramFiles"));
+    let pf6432 = win_root(env("ProgramW6432"));
+    let pf86 = win_root(env("ProgramFiles(x86)"));
+    let local = win_root(env("LOCALAPPDATA"));
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |root: &Option<String>, rest: &str| {
+        if let Some(r) = root {
+            let p = format!("{r}\\{rest}");
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                out.push(p);
+            }
+        }
+    };
+    for root in [&pf, &pf6432, &pf86, &local] {
+        add(root, "Google\\Chrome\\Application\\chrome.exe");
+    }
+    add(&local, "Chromium\\Application\\chrome.exe");
+    for root in [&pf86, &pf, &pf6432] {
+        add(root, "Microsoft\\Edge\\Application\\msedge.exe");
+    }
+    out
+}
+
+/// Linux: the usual install places first, then absolute folders of PATH, and the Snap launchers last (a Snap
+/// browser cannot see hidden folders in the home folder, where BHAI keeps its temporary profiles).
+pub fn linux_candidates(path: Option<&str>) -> Vec<String> {
+    const NAMES: &[&str] = &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"];
+    let mut dirs: Vec<String> = vec!["/usr/bin".into(), "/usr/local/bin".into()];
+    for d in path.unwrap_or("").split(':') {
+        let d = d.trim_end_matches('/');
+        if d.starts_with('/') && !d.starts_with("/snap/") && d != "/snap" && !dirs.iter().any(|x| x == d) {
+            dirs.push(d.to_string());
+        }
+    }
+    let mut out: Vec<String> = vec!["/opt/google/chrome/chrome".into()];
+    for d in &dirs {
+        for n in NAMES {
+            out.push(format!("{d}/{n}"));
+        }
+    }
+    out.push("/opt/microsoft/msedge/msedge".into());
+    for n in NAMES {
+        out.push(format!("/snap/bin/{n}"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -290,7 +355,7 @@ impl Framer {
 /// folder (not a link).
 pub fn may_remove_profile(base: &Path, dir: &Path) -> bool {
     let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return false };
-    if !name.starts_with(PROFILE_PREFIX) || name.len() <= PROFILE_PREFIX.len() || name.contains('/') {
+    if !name.starts_with(PROFILE_PREFIX) || name.len() <= PROFILE_PREFIX.len() || name.contains(['/', '\\']) {
         return false;
     }
     if dir.parent() != Some(base) {
@@ -314,24 +379,91 @@ fn remove_profile(base: &Path, dir: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Rendering (macOS / Unix)
+// Rendering (macOS, Linux, Windows)
 
-#[cfg(unix)]
-pub use imp::render;
+/// Bytes of HTML a PDF may be made from.
+pub const MAX_PDF_HTML: usize = 20 << 20;
 
-#[cfg(not(unix))]
+#[cfg(any(unix, windows))]
+pub use imp::{print_pdf, render};
+
+#[cfg(not(any(unix, windows)))]
 pub async fn render(_chrome: &Path, _url: &str, _opts: Opts, _cancel: &tokio_util::sync::CancellationToken) -> Result<Rendered> {
     Err(Error::msg("page rendering is not available on this system yet"))
 }
 
-#[cfg(unix)]
+#[cfg(not(any(unix, windows)))]
+pub async fn print_pdf(_chrome: &Path, _html: &str, _tmp_base: &Path, _timeout: Duration, _cancel: &tokio_util::sync::CancellationToken) -> Result<Vec<u8>> {
+    Err(Error::msg("PDF files cannot be made on this system"))
+}
+
+/// The footer of a printed PDF: "page / pages", centred, small and grey (like the macOS PDF maker).
+const PDF_FOOTER: &str = "<div style=\"width:100%;text-align:center;font-family:Helvetica,Arial,sans-serif;font-size:9pt;color:#808080;\"><span class=\"pageNumber\"></span> / <span class=\"totalPages\"></span></div>";
+
+/// `Page.printToPDF` settings: A4, 20 mm margins, backgrounds printed, the page-number footer only when asked.
+pub fn pdf_print_params(footer: bool) -> Value {
+    let mm20 = 20.0 / 25.4;
+    json!({
+        "landscape": false,
+        "printBackground": true,
+        "paperWidth": 210.0 / 25.4,
+        "paperHeight": 297.0 / 25.4,
+        "marginTop": mm20, "marginBottom": mm20, "marginLeft": mm20, "marginRight": mm20,
+        "preferCSSPageSize": false,
+        "displayHeaderFooter": footer,
+        "headerTemplate": "<span></span>",
+        "footerTemplate": if footer { PDF_FOOTER } else { "<span></span>" },
+        "transferMode": "ReturnAsBase64",
+    })
+}
+
+/// Windows command-line quoting of one argument (the rules the C runtime uses to split it again).
+pub fn win_quote(arg: &str, out: &mut String) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut slashes = 0usize;
+    for c in arg.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        if c == '"' {
+            out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+        } else {
+            out.extend(std::iter::repeat_n('\\', slashes));
+        }
+        out.push(c);
+        slashes = 0;
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+}
+
+/// The CRT "inherited file descriptors" block (STARTUPINFO lpReserved2) that hands the two pipe ends to a
+/// Windows child as descriptors 3 and 4, the way `--remote-debugging-pipe` expects: a 32-bit count, one flag
+/// byte per descriptor, then one handle-sized value per descriptor (descriptors 0–2 left closed).
+pub fn crt_fd_block(read_end: usize, write_end: usize) -> Vec<u8> {
+    const FOPEN: u8 = 0x01;
+    const FPIPE: u8 = 0x08;
+    let none = usize::MAX; // INVALID_HANDLE_VALUE
+    let mut b = Vec::with_capacity(4 + 5 + 5 * std::mem::size_of::<usize>());
+    b.extend_from_slice(&5i32.to_ne_bytes());
+    b.extend_from_slice(&[0, 0, 0, FOPEN | FPIPE, FOPEN | FPIPE]);
+    for h in [none, none, none, read_end, write_end] {
+        b.extend_from_slice(&h.to_ne_bytes());
+    }
+    b
+}
+
+#[cfg(any(unix, windows))]
 mod imp {
     use super::*;
     use std::collections::HashMap;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{mpsc, oneshot, watch};
     use tokio_util::sync::CancellationToken;
 
@@ -347,6 +479,10 @@ mod imp {
 
     impl Cdp {
         async fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+            self.call_within(method, params, session, Duration::from_secs(20)).await
+        }
+
+        async fn call_within(&self, method: &str, params: Value, session: Option<&str>, wait: Duration) -> Result<Value> {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Error::msg("the browser closed"));
             }
@@ -361,7 +497,7 @@ mod imp {
                 self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 return Err(Error::msg("the browser closed"));
             }
-            match tokio::time::timeout(Duration::from_secs(20), rx).await {
+            match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(Ok(v))) => Ok(v),
                 Ok(Ok(Err(e))) => Err(Error::msg(format!("{method}: {e}"))),
                 Ok(Err(_)) => Err(Error::msg("the browser closed")),
@@ -395,10 +531,10 @@ mod imp {
         }
     }
 
-    /// Everything one render started; dropping it kills the browser group and removes the profile.
+    /// Everything one render started; dropping it kills the browser (its whole process group, or on Windows its
+    /// job) and removes the profile.
     struct Launch {
-        child: Option<tokio::process::Child>,
-        pgid: i32,
+        proc: Option<sys::Proc>,
         base: PathBuf,
         profile: PathBuf,
         tasks: Vec<tokio::task::AbortHandle>,
@@ -406,36 +542,26 @@ mod imp {
     }
 
     impl Launch {
+        fn new(base: &Path, profile: &Path) -> Launch {
+            Launch { proc: None, base: base.to_path_buf(), profile: profile.to_path_buf(), tasks: Vec::new(), done: false }
+        }
+
         fn kill_now(&mut self) {
             for t in &self.tasks {
                 t.abort();
             }
-            if self.pgid > 1 {
-                // SAFETY: plain syscall on the process group this call created (Chrome is its leader).
-                unsafe {
-                    libc::killpg(self.pgid, libc::SIGKILL);
-                }
+            if let Some(p) = self.proc.as_mut() {
+                p.kill_now();
             }
-            if let Some(c) = self.child.as_mut() {
-                let _ = c.start_kill();
-            }
-            sweep(&self.profile);
+            sys::sweep(&self.profile);
         }
 
         async fn finish(mut self) {
             self.kill_now();
-            if let Some(mut c) = self.child.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
+            if let Some(p) = self.proc.as_mut() {
+                p.wait_gone().await;
             }
-            // Helpers are reaped by launchd once the browser is gone; wait until the group is empty.
-            for _ in 0..30 {
-                // SAFETY: signal 0 only checks whether the group still exists.
-                if unsafe { libc::killpg(self.pgid, 0) } != 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            sweep(&self.profile);
+            sys::sweep(&self.profile);
             for _ in 0..30 {
                 if remove_profile(&self.base, &self.profile) {
                     break;
@@ -452,7 +578,7 @@ mod imp {
                 return;
             }
             self.kill_now();
-            drop(self.child.take()); // kill_on_drop; tokio reaps it
+            drop(self.proc.take()); // the child is killed on drop and reaped
             let (base, profile) = (self.base.clone(), self.profile.clone());
             // Cannot wait here (maybe inside the runtime): retry the removal on a short-lived thread.
             let _ = std::thread::Builder::new().name("bhai-render-cleanup".into()).spawn(move || {
@@ -466,62 +592,518 @@ mod imp {
         }
     }
 
-    /// Kills any process still running with this exact (random, unique) profile path in its command line —
-    /// helpers that left the process group. Never matches by program name.
-    fn sweep(profile: &Path) {
-        let needle = profile.to_string_lossy().to_string();
-        if needle.len() < 20 || !needle.contains(PROFILE_PREFIX) {
-            return;
+    /// The browser's command line (without the program).
+    fn chrome_args(profile: &Path, dead_port: u16, width: u32, height: u32) -> Vec<String> {
+        let mut a: Vec<String> = [
+            "--headless=new",
+            "--remote-debugging-pipe",
+            &format!("--user-data-dir={}", profile.display()),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-sync",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-client-side-phishing-detection",
+            "--disable-domain-reliability",
+            "--disable-breakpad",
+            "--no-pings",
+            "--dns-prefetch-disable",
+            "--disable-quic",
+            "--mute-audio",
+            "--hide-scrollbars",
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--metrics-recording-only",
+            "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,InterestFeedContentSuggestions",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            &format!("--proxy-server=http://127.0.0.1:{dead_port}"),
+            "--proxy-bypass-list=<-loopback>",
+            &format!("--window-size={width},{height}"),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        a.push("about:blank".into());
+        a
+    }
+
+    /// Starts the browser with its dead proxy and the DevTools link. Everything started is recorded in `launch`.
+    async fn start(chrome: &Path, launch: &mut Launch, width: u32, height: u32) -> Result<(Arc<Cdp>, mpsc::UnboundedReceiver<Event>)> {
+        // The dead proxy: owned by us, so no other program can listen there; every connection is closed at once.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_port = dead.local_addr()?.port();
+        launch.tasks.push(
+            tokio::spawn(async move {
+                while let Ok((s, _)) = dead.accept().await {
+                    drop(s);
+                }
+            })
+            .abort_handle(),
+        );
+        let (proc, link) = sys::spawn(chrome, &chrome_args(&launch.profile, dead_port, width, height))?;
+        launch.proc = Some(proc);
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Event>();
+        let cdp = Arc::new(Cdp { next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), out: out_tx, closed: AtomicBool::new(false) });
+        sys::start_io(link, out_rx, cdp.clone(), ev_tx, &mut launch.tasks);
+        Ok((cdp, ev_rx))
+    }
+
+    /// An isolated browser context and one page in it: (target id, session id).
+    async fn open_page(cdp: &Cdp) -> Result<(String, String)> {
+        let ctx = cdp.call("Target.createBrowserContext", json!({"disposeOnDetach": true}), None).await?;
+        let ctx_id = ctx["browserContextId"].as_str().unwrap_or_default().to_string();
+        let _ = cdp.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx_id}), None).await;
+        let t = cdp.call("Target.createTarget", json!({"url": "about:blank", "browserContextId": ctx_id}), None).await?;
+        let target_id = t["targetId"].as_str().ok_or_else(|| Error::msg("the browser did not open a page"))?.to_string();
+        let a = cdp.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}), None).await?;
+        let session = a["sessionId"].as_str().ok_or_else(|| Error::msg("could not attach to the page"))?.to_string();
+        Ok((target_id, session))
+    }
+
+    // ----- per-OS process and pipe handling -----
+
+    #[cfg(unix)]
+    mod sys {
+        use super::*;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// The browser: leader of its own process group.
+        pub struct Proc {
+            child: Option<tokio::process::Child>,
+            pgid: i32,
         }
-        let Ok(out) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "pid=", "-o", "command="]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else {
-            return;
-        };
-        let me = std::process::id() as i32;
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if !line.contains(&needle) {
-                continue;
+
+        impl Proc {
+            pub fn kill_now(&mut self) {
+                if self.pgid > 1 {
+                    // SAFETY: plain syscall on the process group this call created (Chrome is its leader).
+                    unsafe {
+                        libc::killpg(self.pgid, libc::SIGKILL);
+                    }
+                }
+                if let Some(c) = self.child.as_mut() {
+                    let _ = c.start_kill();
+                }
             }
-            let pid: i32 = line.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(0);
-            if pid > 1 && pid != me {
-                // SAFETY: plain syscall; the pid's command line holds our unique profile path.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
+
+            pub async fn wait_gone(&mut self) {
+                if let Some(mut c) = self.child.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
+                }
+                // Helpers are reaped by launchd/init once the browser is gone; wait until the group is empty.
+                for _ in 0..30 {
+                    // SAFETY: signal 0 only checks whether the group still exists.
+                    if self.pgid <= 1 || unsafe { libc::killpg(self.pgid, 0) } != 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
-    }
 
-    /// A pipe whose two ends are close-on-exec and numbered 10 or above (so dup2 onto 3/4 cannot clash).
-    fn pipe_high() -> std::io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [0i32; 2];
-        // SAFETY: fds is a valid 2-element buffer.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        pub struct Link {
+            writer: tokio::net::unix::pipe::Sender,
+            reader: tokio::net::unix::pipe::Receiver,
         }
-        // SAFETY: both fds were just returned by pipe() and are owned here.
-        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let high = |fd: &OwnedFd| -> std::io::Result<OwnedFd> {
-            // SAFETY: F_DUPFD_CLOEXEC on a valid fd returns a new fd we own.
-            let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-            if n < 0 {
+
+        /// A pipe whose two ends are close-on-exec and numbered 10 or above (so dup2 onto 3/4 cannot clash).
+        fn pipe_high() -> std::io::Result<(OwnedFd, OwnedFd)> {
+            let mut fds = [0i32; 2];
+            // SAFETY: fds is a valid 2-element buffer.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // SAFETY: n is a fresh fd from fcntl.
-            Ok(unsafe { OwnedFd::from_raw_fd(n) })
-        };
-        Ok((high(&r)?, high(&w)?))
+            // SAFETY: both fds were just returned by pipe() and are owned here.
+            let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let high = |fd: &OwnedFd| -> std::io::Result<OwnedFd> {
+                // SAFETY: F_DUPFD_CLOEXEC on a valid fd returns a new fd we own.
+                let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+                if n < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: n is a fresh fd from fcntl.
+                Ok(unsafe { OwnedFd::from_raw_fd(n) })
+            };
+            Ok((high(&r)?, high(&w)?))
+        }
+
+        /// Starts the browser in its own process group with the DevTools pipe on descriptors 3 (in) and 4 (out).
+        pub fn spawn(chrome: &Path, args: &[String]) -> Result<(Proc, Link)> {
+            let (to_chrome_r, to_chrome_w) = pipe_high()?;
+            let (from_chrome_r, from_chrome_w) = pipe_high()?;
+            let (cr, cw) = (to_chrome_r.as_raw_fd(), from_chrome_w.as_raw_fd());
+            let mut cmd = tokio::process::Command::new(chrome);
+            cmd.args(args);
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            cmd.env_remove("CHROME_DEVEL_SANDBOX");
+            cmd.kill_on_drop(true).process_group(0);
+            // SAFETY: only dup2 (async-signal-safe) runs between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(cr, 3) < 0 || libc::dup2(cw, 4) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().map_err(|e| Error::msg(format!("could not start Chrome ({e})")))?;
+            let pgid = child.id().map(|p| p as i32).unwrap_or(0);
+            drop(to_chrome_r);
+            drop(from_chrome_w);
+            let mut proc = Proc { child: Some(child), pgid };
+            let link = (|| -> std::io::Result<Link> {
+                Ok(Link {
+                    writer: tokio::net::unix::pipe::Sender::from_owned_fd(to_chrome_w)?,
+                    reader: tokio::net::unix::pipe::Receiver::from_owned_fd(from_chrome_r)?,
+                })
+            })();
+            match link {
+                Ok(l) => Ok((proc, l)),
+                Err(e) => {
+                    proc.kill_now();
+                    Err(e.into())
+                }
+            }
+        }
+
+        pub fn start_io(link: Link, mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>, cdp: Arc<Cdp>, ev_tx: mpsc::UnboundedSender<Event>, tasks: &mut Vec<tokio::task::AbortHandle>) {
+            let Link { mut writer, mut reader } = link;
+            tasks.push(
+                tokio::spawn(async move {
+                    while let Some(m) = out_rx.recv().await {
+                        if writer.write_all(&m).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .abort_handle(),
+            );
+            tasks.push(
+                tokio::spawn(async move {
+                    let mut framer = Framer::default();
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => match framer.push(&buf[..n]) {
+                                Ok(msgs) => msgs.iter().for_each(|m| cdp.dispatch(m, &ev_tx)),
+                                Err(_) => break,
+                            },
+                        }
+                    }
+                    cdp.close();
+                })
+                .abort_handle(),
+            );
+        }
+
+        /// The pids of processes whose command line holds `needle` (macOS and other Unix: `ps`).
+        #[cfg(not(target_os = "linux"))]
+        fn pids_with(needle: &str) -> Vec<i32> {
+            let Ok(out) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "pid=", "-o", "command="]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else {
+                return Vec::new();
+            };
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.contains(needle))
+                .filter_map(|l| l.split_whitespace().next().and_then(|p| p.parse().ok()))
+                .collect()
+        }
+
+        /// The pids of processes whose command line holds `needle` (Linux: /proc/<pid>/cmdline).
+        #[cfg(target_os = "linux")]
+        fn pids_with(needle: &str) -> Vec<i32> {
+            let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+            let needle = needle.as_bytes();
+            let mut out = Vec::new();
+            for e in dir.flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+                let Ok(mut cmd) = std::fs::read(e.path().join("cmdline")) else { continue };
+                for b in cmd.iter_mut() {
+                    if *b == 0 {
+                        *b = b' ';
+                    }
+                }
+                if cmd.windows(needle.len()).any(|w| w == needle) {
+                    out.push(pid);
+                }
+            }
+            out
+        }
+
+        /// Kills any process still running with this exact (random, unique) profile path in its command line —
+        /// helpers that left the process group. Never matches by program name.
+        pub fn sweep(profile: &Path) {
+            let needle = profile.to_string_lossy().to_string();
+            if needle.len() < 20 || !needle.contains(PROFILE_PREFIX) {
+                return;
+            }
+            let me = std::process::id() as i32;
+            for pid in pids_with(&needle) {
+                if pid > 1 && pid != me {
+                    // SAFETY: plain syscall; the pid's command line holds our unique profile path.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        pub fn mk_profile(base: &Path) -> Result<PathBuf> {
+            crate::store::make_private_dir(base)?;
+            let dir = base.join(format!("{PROFILE_PREFIX}{}", crate::new_id()));
+            let mut b = std::fs::DirBuilder::new();
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(&dir)?; // fails if anything already sits there
+            Ok(dir)
+        }
     }
 
-    fn mk_profile(base: &Path) -> Result<PathBuf> {
-        crate::store::make_private_dir(base)?;
-        let dir = base.join(format!("{PROFILE_PREFIX}{}", crate::new_id()));
-        let mut b = std::fs::DirBuilder::new();
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
+    #[cfg(windows)]
+    mod sys {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
+            CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW,
+        };
+
+        /// The browser and the job holding it and every process it starts (a job of its own, inside BHAI's job).
+        /// The job is set to kill everything in it when its last handle closes, so a crash of BHAI ends it too.
+        pub struct Proc {
+            process: OwnedHandle,
+            job: OwnedHandle,
         }
-        b.create(&dir)?; // fails if anything already sits there
-        Ok(dir)
+
+        impl Proc {
+            pub fn kill_now(&mut self) {
+                // SAFETY: both handles are owned and open.
+                unsafe {
+                    TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1);
+                    TerminateProcess(self.process.as_raw_handle() as HANDLE, 1);
+                }
+            }
+
+            pub async fn wait_gone(&mut self) {
+                for _ in 0..50 {
+                    if self.active() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+
+            fn active(&self) -> u32 {
+                // SAFETY: a plain query into a correctly sized, zeroed struct.
+                unsafe {
+                    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                    let ok = QueryInformationJobObject(
+                        self.job.as_raw_handle() as HANDLE,
+                        JobObjectBasicAccountingInformation,
+                        &mut info as *mut _ as *mut _,
+                        std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        std::ptr::null_mut(),
+                    );
+                    if ok == 0 {
+                        0
+                    } else {
+                        info.ActiveProcesses
+                    }
+                }
+            }
+        }
+
+        impl Drop for Proc {
+            fn drop(&mut self) {
+                self.kill_now();
+            }
+        }
+
+        pub struct Link {
+            writer: std::fs::File,
+            reader: std::fs::File,
+        }
+
+        fn pipe() -> std::io::Result<(OwnedHandle, OwnedHandle)> {
+            let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: out-pointers to locals; the handles are not inheritable (no security attributes).
+            if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 1 << 16) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: fresh handles owned here.
+            Ok(unsafe { (OwnedHandle::from_raw_handle(r as _), OwnedHandle::from_raw_handle(w as _)) })
+        }
+
+        fn job() -> std::io::Result<OwnedHandle> {
+            // SAFETY: plain calls; the handle is owned at once.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let job = OwnedHandle::from_raw_handle(h as _);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        /// Starts the browser suspended and without a console window, hands it ONLY the two pipe ends (as
+        /// descriptors 3 and 4, through the C runtime's inherited-descriptor block), puts it in BHAI's job and in a
+        /// job of its own, then lets it run.
+        pub fn spawn(chrome: &Path, args: &[String]) -> Result<(Proc, Link)> {
+            let (to_chrome_r, to_chrome_w) = pipe()?;
+            let (from_chrome_r, from_chrome_w) = pipe()?;
+            let (cr, cw) = (to_chrome_r.as_raw_handle() as HANDLE, from_chrome_w.as_raw_handle() as HANDLE);
+            let mut line = String::new();
+            let prog = chrome.to_string_lossy();
+            if prog.contains('"') {
+                return Err(Error::msg("the browser's path is not usable"));
+            }
+            line.push('"');
+            line.push_str(&prog);
+            line.push('"');
+            for a in args {
+                line.push(' ');
+                win_quote(a, &mut line);
+            }
+            let mut wline: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
+            let app: Vec<u16> = chrome.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let mut fds = crt_fd_block(cr as usize, cw as usize);
+            let job = job()?;
+            // SAFETY: every pointer passed below points at a live local of the right size; the attribute list
+            // buffer is u64-aligned and as large as Windows asked for; it is deleted before it goes away.
+            let (process, thread, pid) = unsafe {
+                for h in [cr, cw] {
+                    if SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+                let mut size = 0usize;
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+                let mut buf = vec![0u64; size.div_ceil(8).max(1)];
+                let attrs = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+                if InitializeProcThreadAttributeList(attrs, 1, 0, &mut size) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let handles = [cr, cw];
+                let ok = UpdateProcThreadAttribute(
+                    attrs,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr() as *const _,
+                    std::mem::size_of_val(&handles),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if ok == 0 {
+                    let e = std::io::Error::last_os_error();
+                    DeleteProcThreadAttributeList(attrs);
+                    return Err(e.into());
+                }
+                let mut si: STARTUPINFOEXW = std::mem::zeroed();
+                si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+                si.StartupInfo.cbReserved2 = fds.len() as u16;
+                si.StartupInfo.lpReserved2 = fds.as_mut_ptr();
+                si.lpAttributeList = attrs;
+                let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+                let ok = CreateProcessW(
+                    app.as_ptr(),
+                    wline.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                );
+                let err = std::io::Error::last_os_error();
+                DeleteProcThreadAttributeList(attrs);
+                drop(buf);
+                if ok == 0 {
+                    return Err(Error::msg(format!("could not start the browser ({err})")));
+                }
+                (OwnedHandle::from_raw_handle(pi.hProcess as _), OwnedHandle::from_raw_handle(pi.hThread as _), pi.dwProcessId)
+            };
+            // The child's ends are the child's now.
+            drop(to_chrome_r);
+            drop(from_chrome_w);
+            // Inside BHAI's job first (so it dies with BHAI), then in its own job, nested inside that one.
+            crate::engine::win::adopt_pid(pid);
+            // SAFETY: owned, open handles.
+            unsafe {
+                if AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process.as_raw_handle() as HANDLE) == 0 {
+                    let e = std::io::Error::last_os_error();
+                    TerminateProcess(process.as_raw_handle() as HANDLE, 1);
+                    return Err(Error::msg(format!("could not start the browser safely ({e})")));
+                }
+                if ResumeThread(thread.as_raw_handle() as HANDLE) == u32::MAX {
+                    let e = std::io::Error::last_os_error();
+                    TerminateJobObject(job.as_raw_handle() as HANDLE, 1);
+                    return Err(Error::msg(format!("could not start the browser ({e})")));
+                }
+            }
+            drop(thread);
+            Ok((Proc { process, job }, Link { writer: std::fs::File::from(to_chrome_w), reader: std::fs::File::from(from_chrome_r) }))
+        }
+
+        /// Anonymous pipes have no async mode on Windows: one thread writes, one reads. Both end when the
+        /// browser's job is ended (the pipe breaks) or the connection is dropped.
+        pub fn start_io(link: Link, mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>, cdp: Arc<Cdp>, ev_tx: mpsc::UnboundedSender<Event>, _tasks: &mut Vec<tokio::task::AbortHandle>) {
+            let Link { mut writer, mut reader } = link;
+            let _ = std::thread::Builder::new().name("bhai-render-out".into()).spawn(move || {
+                while let Some(m) = out_rx.blocking_recv() {
+                    if writer.write_all(&m).is_err() {
+                        break;
+                    }
+                }
+            });
+            let _ = std::thread::Builder::new().name("bhai-render-in".into()).spawn(move || {
+                let mut framer = Framer::default();
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => match framer.push(&buf[..n]) {
+                            Ok(msgs) => msgs.iter().for_each(|m| cdp.dispatch(m, &ev_tx)),
+                            Err(_) => break,
+                        },
+                    }
+                }
+                cdp.close();
+            });
+        }
+
+        /// Every process the browser starts stays in its job, which is ended as a whole: nothing to sweep.
+        pub fn sweep(_profile: &Path) {}
+
+        pub fn mk_profile(base: &Path) -> Result<PathBuf> {
+            crate::store::make_private_dir(base)?;
+            let dir = base.join(format!("{PROFILE_PREFIX}{}", crate::new_id()));
+            std::fs::create_dir(&dir)?; // fails if anything already sits there
+            crate::store::make_private_dir(&dir)?;
+            Ok(dir)
+        }
     }
 
     /// Shared state of one render.
@@ -542,6 +1124,109 @@ mod imp {
         clients: tokio::sync::Mutex<HashMap<String, std::result::Result<reqwest::Client, String>>>,
         #[cfg(test)]
         allow_local_origin: Vec<String>,
+    }
+
+    /// Prints `html` (a self-contained document, e.g. from `docs_write::html_from_markdown`) to an A4 PDF in a
+    /// headless browser: same fresh profile, dead proxy and clean-up as `render`, JavaScript off, and every
+    /// request the document would make is refused (nothing is loaded from anywhere). Page numbers only when the
+    /// document has more than one page.
+    pub async fn print_pdf(chrome: &Path, html: &str, tmp_base: &Path, timeout: Duration, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        if html.len() > MAX_PDF_HTML {
+            return Err(Error::msg("the document is too large for a PDF"));
+        }
+        if !chrome.is_file() {
+            return Err(Error::msg("the browser was not found"));
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::msg("stopped"));
+        }
+        let profile = sys::mk_profile(tmp_base)?;
+        let mut launch = Launch::new(tmp_base, &profile);
+        let result = async {
+            let (cdp, mut ev_rx) = start(chrome, &mut launch, 1280, 800).await?;
+            let (_target_id, session) = open_page(&cdp).await?;
+            let s = Some(session.as_str());
+            let (load_tx, mut load_rx) = watch::channel(false);
+            let c = cdp.clone();
+            let main = session.clone();
+            launch.tasks.push(
+                tokio::spawn(async move {
+                    let mut jobs = tokio::task::JoinSet::new();
+                    while let Some((method, params, sess)) = ev_rx.recv().await {
+                        match method.as_str() {
+                            // Nothing is loaded for a document being printed.
+                            "Fetch.requestPaused" => {
+                                let c = c.clone();
+                                jobs.spawn(async move {
+                                    if let Some(id) = params["requestId"].as_str() {
+                                        let _ = c.call("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}), sess.as_deref()).await;
+                                    }
+                                });
+                            }
+                            "Page.javascriptDialogOpening" => {
+                                let c = c.clone();
+                                jobs.spawn(async move {
+                                    let _ = c.call("Page.handleJavaScriptDialog", json!({"accept": false}), sess.as_deref()).await;
+                                });
+                            }
+                            "Target.attachedToTarget" => {
+                                let c = c.clone();
+                                jobs.spawn(async move { on_attached(c, params).await });
+                            }
+                            "Page.loadEventFired" if sess.as_deref() == Some(main.as_str()) => {
+                                let _ = load_tx.send(true);
+                            }
+                            _ => {}
+                        }
+                        while jobs.try_join_next().is_some() {}
+                    }
+                })
+                .abort_handle(),
+            );
+            cdp.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}), s).await?;
+            cdp.call("Page.enable", json!({}), s).await?;
+            cdp.call("Emulation.setScriptExecutionDisabled", json!({"value": true}), s).await?;
+            let _ = cdp.call("Page.setDownloadBehavior", json!({"behavior": "deny"}), s).await;
+            cdp.call("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), s).await?;
+            let tree = cdp.call("Page.getFrameTree", json!({}), s).await?;
+            let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or_else(|| Error::msg("the browser did not open a page"))?.to_string();
+            let _ = load_rx.borrow_and_update();
+            cdp.call_within("Page.setDocumentContent", json!({"frameId": frame, "html": html}), s, Duration::from_secs(60)).await?;
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while !*load_rx.borrow() {
+                    if load_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            let print = |footer: bool| {
+                let cdp = cdp.clone();
+                let session = session.clone();
+                async move {
+                    let r = cdp.call_within("Page.printToPDF", pdf_print_params(footer), Some(&session), Duration::from_secs(120)).await?;
+                    use base64::Engine;
+                    let data = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or_default()).map_err(|_| Error::msg("the PDF could not be read"))?;
+                    if !data.starts_with(b"%PDF") {
+                        return Err(Error::msg("the PDF could not be made"));
+                    }
+                    Ok::<Vec<u8>, Error>(data)
+                }
+            };
+            let first = print(false).await?;
+            // Page numbers like the macOS maker: only when there is more than one page.
+            let pages = pdf_extract::Document::load_mem(&first).map(|d| d.get_pages().len()).unwrap_or(2);
+            if pages > 1 {
+                return print(true).await;
+            }
+            Ok(first)
+        };
+        let out = tokio::select! {
+            r = tokio::time::timeout(timeout, result) => r.unwrap_or_else(|_| Err(Error::msg(format!("making the PDF took too long ({} s)", timeout.as_secs())))),
+            _ = cancel.cancelled() => Err(Error::msg("stopped")),
+        };
+        launch.finish().await;
+        out
     }
 
     pub async fn render(chrome: &Path, url: &str, opts: Opts, cancel: &CancellationToken) -> Result<Rendered> {
@@ -569,115 +1254,14 @@ mod imp {
         }
         let width = opts.width.clamp(200, 4000);
         let height = opts.height.clamp(200, 4000);
-        let profile = mk_profile(&opts.tmp_base)?;
-        let mut launch = Launch { child: None, pgid: 0, base: opts.tmp_base.clone(), profile: profile.clone(), tasks: Vec::new(), done: false };
+        let profile = sys::mk_profile(&opts.tmp_base)?;
+        let mut launch = Launch::new(&opts.tmp_base, &profile);
 
         let result = async {
-            // The dead proxy: owned by us, so no other program can listen there; every connection is closed at once.
-            let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let dead_port = dead.local_addr()?.port();
-            launch.tasks.push(
-                tokio::spawn(async move {
-                    while let Ok((s, _)) = dead.accept().await {
-                        drop(s);
-                    }
-                })
-                .abort_handle(),
-            );
-
-            let (to_chrome_r, to_chrome_w) = pipe_high()?;
-            let (from_chrome_r, from_chrome_w) = pipe_high()?;
-            let (cr, cw) = (to_chrome_r.as_raw_fd(), from_chrome_w.as_raw_fd());
-            let mut cmd = tokio::process::Command::new(chrome);
-            cmd.args([
-                "--headless=new",
-                "--remote-debugging-pipe",
-                &format!("--user-data-dir={}", profile.display()),
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-sync",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--disable-client-side-phishing-detection",
-                "--disable-domain-reliability",
-                "--disable-breakpad",
-                "--no-pings",
-                "--dns-prefetch-disable",
-                "--disable-quic",
-                "--mute-audio",
-                "--hide-scrollbars",
-                "--use-mock-keychain",
-                "--password-store=basic",
-                "--metrics-recording-only",
-                "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,InterestFeedContentSuggestions",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                &format!("--proxy-server=http://127.0.0.1:{dead_port}"),
-                "--proxy-bypass-list=<-loopback>",
-                &format!("--window-size={width},{height}"),
-                "about:blank",
-            ]);
-            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-            cmd.env_remove("CHROME_DEVEL_SANDBOX");
-            cmd.kill_on_drop(true).process_group(0);
-            // SAFETY: only dup2 (async-signal-safe) runs between fork and exec.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if libc::dup2(cr, 3) < 0 || libc::dup2(cw, 4) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let child = cmd.spawn().map_err(|e| Error::msg(format!("could not start Chrome ({e})")))?;
-            launch.pgid = child.id().map(|p| p as i32).unwrap_or(0);
-            launch.child = Some(child);
-            drop(to_chrome_r);
-            drop(from_chrome_w);
-
-            let mut writer = tokio::net::unix::pipe::Sender::from_owned_fd(to_chrome_w)?;
-            let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(from_chrome_r)?;
-            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
-            let cdp = Arc::new(Cdp { next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), out: out_tx, closed: AtomicBool::new(false) });
-            launch.tasks.push(
-                tokio::spawn(async move {
-                    while let Some(m) = out_rx.recv().await {
-                        if writer.write_all(&m).await.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .abort_handle(),
-            );
-            let c2 = cdp.clone();
-            launch.tasks.push(
-                tokio::spawn(async move {
-                    let mut framer = Framer::default();
-                    let mut buf = vec![0u8; 256 * 1024];
-                    loop {
-                        match reader.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => match framer.push(&buf[..n]) {
-                                Ok(msgs) => msgs.iter().for_each(|m| c2.dispatch(m, &ev_tx)),
-                                Err(_) => break,
-                            },
-                        }
-                    }
-                    c2.close();
-                })
-                .abort_handle(),
-            );
+            let (cdp, mut ev_rx) = start(chrome, &mut launch, width, height).await?;
 
             // An isolated browser context and one page in it.
-            let ctx = cdp.call("Target.createBrowserContext", json!({"disposeOnDetach": true}), None).await?;
-            let ctx_id = ctx["browserContextId"].as_str().unwrap_or_default().to_string();
-            let _ = cdp.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx_id}), None).await;
-            let t = cdp.call("Target.createTarget", json!({"url": "about:blank", "browserContextId": ctx_id}), None).await?;
-            let target_id = t["targetId"].as_str().ok_or_else(|| Error::msg("the browser did not open a page"))?.to_string();
-            let a = cdp.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}), None).await?;
-            let session = a["sessionId"].as_str().ok_or_else(|| Error::msg("could not attach to the page"))?.to_string();
+            let (target_id, session) = open_page(&cdp).await?;
             let s = Some(session.as_str());
 
             let state = Arc::new(State {
@@ -1143,6 +1727,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn profile_guard_refuses_outside_paths() {
         let t = tempfile::tempdir().unwrap();
         let base = t.path().join("base");
@@ -1178,6 +1763,97 @@ mod tests {
         std::fs::write(ok.join("Cookies"), b"x").unwrap();
         assert!(remove_profile(&base, &ok));
         assert!(!ok.exists());
+    }
+
+    #[test]
+    fn browser_places_per_os() {
+        // macOS: the same order as before (bundles in /Applications, then ~/Applications).
+        let m = mac_candidates(Some("/Users/x"));
+        assert_eq!(m[0], "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        assert_eq!(m[1], "/Users/x/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        assert!(m.iter().any(|p| p.ends_with("Microsoft Edge.app/Contents/MacOS/Microsoft Edge")));
+        assert_eq!(mac_candidates(Some("relative")).len(), 4);
+
+        // Windows: Chrome machine-wide, per user, then Edge; relative or empty values are ignored.
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ProgramFiles" => Some("C:\\Program Files".into()),
+                "ProgramW6432" => Some("C:\\Program Files".into()),
+                "ProgramFiles(x86)" => Some("C:\\Program Files (x86)\\".into()),
+                "LOCALAPPDATA" => Some("C:\\Users\\x\\AppData\\Local".into()),
+                _ => None,
+            }
+        };
+        let w = windows_candidates(&env);
+        assert_eq!(w[0], "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+        assert_eq!(w[1], "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe");
+        assert_eq!(w[2], "C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe");
+        assert!(w.contains(&"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe".to_string()));
+        assert!(w.iter().position(|p| p.ends_with("msedge.exe")) > w.iter().position(|p| p.ends_with("chrome.exe")));
+        let bad = |k: &str| -> Option<String> { (k == "ProgramFiles").then(|| "Program Files".into()).or_else(|| (k == "LOCALAPPDATA").then(String::new)) };
+        assert!(windows_candidates(&bad).is_empty());
+        assert!(windows_candidates(&|_: &str| None).is_empty());
+
+        // Linux: fixed places, then absolute PATH folders (no duplicates, no relative ones), Snap last.
+        let l = linux_candidates(Some("/home/x/bin:.:relative:/usr/bin:/snap/bin"));
+        assert_eq!(l[0], "/opt/google/chrome/chrome");
+        assert_eq!(l[1], "/usr/bin/google-chrome");
+        assert!(l.contains(&"/home/x/bin/chromium".to_string()));
+        assert!(!l.iter().any(|p| !p.starts_with('/')));
+        assert_eq!(l.iter().filter(|p| *p == "/usr/bin/chromium").count(), 1);
+        let snap = l.iter().position(|p| p.starts_with("/snap/")).unwrap();
+        assert!(l[snap..].iter().all(|p| p.starts_with("/snap/")));
+        assert!(linux_candidates(None).contains(&"/usr/bin/microsoft-edge".to_string()));
+    }
+
+    #[test]
+    fn windows_command_line_quoting() {
+        let q = |a: &str| {
+            let mut s = String::new();
+            win_quote(a, &mut s);
+            s
+        };
+        assert_eq!(q("--headless=new"), "--headless=new");
+        assert_eq!(q(""), "\"\"");
+        assert_eq!(q("--user-data-dir=C:\\Users\\A B\\x"), "\"--user-data-dir=C:\\Users\\A B\\x\"");
+        assert_eq!(q("a b\\"), "\"a b\\\\\"");
+        assert_eq!(q("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(q("--proxy-bypass-list=<-loopback>"), "--proxy-bypass-list=<-loopback>");
+    }
+
+    #[test]
+    fn crt_block_hands_over_descriptors_3_and_4() {
+        let b = crt_fd_block(0x1234, 0x5678);
+        let w = std::mem::size_of::<usize>();
+        assert_eq!(b.len(), 4 + 5 + 5 * w);
+        assert_eq!(i32::from_ne_bytes(b[0..4].try_into().unwrap()), 5);
+        assert_eq!(&b[4..9], &[0, 0, 0, 0x09, 0x09]);
+        let h = |i: usize| usize::from_ne_bytes(b[9 + i * w..9 + (i + 1) * w].try_into().unwrap());
+        assert_eq!((h(0), h(2), h(3), h(4)), (usize::MAX, usize::MAX, 0x1234, 0x5678));
+    }
+
+    #[test]
+    fn pdf_print_settings_are_a4_with_20mm_margins() {
+        let p = pdf_print_params(true);
+        assert!((p["paperWidth"].as_f64().unwrap() - 8.2677).abs() < 0.001);
+        assert!((p["paperHeight"].as_f64().unwrap() - 11.6929).abs() < 0.001);
+        assert!((p["marginLeft"].as_f64().unwrap() - 0.7874).abs() < 0.001);
+        assert_eq!(p["printBackground"], true);
+        assert!(p["footerTemplate"].as_str().unwrap().contains("pageNumber"));
+        assert_eq!(pdf_print_params(false)["displayHeaderFooter"], false);
+    }
+
+    /// Needs a Chromium browser: `cargo test -p bhai-core web_render::tests::live_pdf -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_pdf_loads_nothing_and_cleans_up() {
+        let Some(chrome) = find_chrome() else { return };
+        let html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>T</title></head><body><h1>Hello আমার</h1><img src=\"https://example.com/x.png\"><p>ok</p></body></html>";
+        let pdf = print_pdf(&chrome, html, &scratch(), Duration::from_secs(60), &tokio_util::sync::CancellationToken::new()).await.unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+        let text = crate::docs::extract("t.pdf", &pdf).unwrap().text;
+        assert!(text.contains("Hello"), "{text}");
+        assert_no_leftovers();
     }
 
     #[test]

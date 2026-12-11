@@ -193,7 +193,14 @@ pub fn read_file_text(path: &std::path::Path) -> Result<std::sync::Arc<String>> 
 /// Runs a reader with a time limit; its output, or None.
 fn run_limited(cmd: &mut std::process::Command, secs: u64) -> Option<String> {
     use std::io::Read as _;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    #[cfg(windows)]
+    crate::engine::win::adopt_pid(child.id());
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut s = Vec::new();
@@ -216,14 +223,14 @@ fn run_limited(cmd: &mut std::process::Command, secs: u64) -> Option<String> {
     ok.then(|| String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
-fn has_bangla(s: &str) -> bool {
-    s.chars().filter(|c| matches!(c, '\u{0985}'..='\u{09B9}' | '\u{09CE}' | '\u{09DC}'..='\u{09DF}')).count() >= 3
-}
-
-/// The text of scanned PDF pages: macOS text recognition, and Tesseract when the page has Bangla.
+/// The text of scanned PDF pages: macOS text recognition, and Tesseract when the page has Bangla. On Windows and
+/// Linux (or when forced): the page's picture decoded in Rust, then Tesseract in English and Bangla + English.
 fn ocr_pages(o: &crate::ocr::Ocr, pdf: &std::path::Path, pages: &[u32]) -> Vec<(u32, String)> {
-    if !o.helper.is_file() || crate::store::make_private_dir(&o.tmp).is_err() {
+    if !o.available() || crate::store::make_private_dir(&o.tmp).is_err() {
         return Vec::new();
+    }
+    if crate::ocr::portable() {
+        return ocr_pages_portable(o, pdf, pages);
     }
     let started = std::time::Instant::now();
     let mut out = Vec::new();
@@ -234,14 +241,11 @@ fn ocr_pages(o: &crate::ocr::Ocr, pdf: &std::path::Path, pages: &[u32]) -> Vec<(
         }
         let src = format!("{}#{n}", pdf.display());
         let mut text = run_limited(std::process::Command::new(&o.helper).arg(&src), 90).unwrap_or_default();
-        if let Some((tess, data)) = o.tesseract.as_ref().filter(|(b, d)| b.is_file() && d.join("ben.traineddata").is_file()) {
+        if let Some((tess, data)) = o.tess() {
             let pgm = o.tmp.join(format!("ocr-{}.pgm", crate::new_id()));
             if run_limited(std::process::Command::new(&o.helper).arg("--pgm").arg(&src).arg(&pgm), 20).is_some() {
-                let t = run_limited(
-                    std::process::Command::new(tess).env_clear().env("OMP_THREAD_LIMIT", "2").arg(&pgm).arg("-").args(["-l", "ben+eng", "--psm", "3", "--tessdata-dir"]).arg(data),
-                    20,
-                );
-                if let Some(t) = t.filter(|t| has_bangla(t)) {
+                let t = run_limited(&mut crate::ocr::tess_args(tess, data, &pgm, "ben+eng"), 20);
+                if let Some(t) = t.filter(|t| crate::ocr::has_bangla(t)) {
                     text = t;
                 }
             }
@@ -250,6 +254,40 @@ fn ocr_pages(o: &crate::ocr::Ocr, pdf: &std::path::Path, pages: &[u32]) -> Vec<(
         if !text.trim().is_empty() {
             out.push((n, text));
         }
+    }
+    out
+}
+
+/// Windows/Linux: each page's embedded picture, read by Tesseract twice at once (English; Bangla + English).
+fn ocr_pages_portable(o: &crate::ocr::Ocr, pdf: &std::path::Path, pages: &[u32]) -> Vec<(u32, String)> {
+    let Some((tess, data)) = o.tess() else { return Vec::new() };
+    let Ok(doc) = std::fs::read(pdf).map_err(|_| ()).and_then(|b| crate::picture::ScannedPdf::open(&b).map_err(|_| ())) else { return Vec::new() };
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    for &n in pages.iter().take(MAX_SCANNED) {
+        if started.elapsed().as_secs() > 120 {
+            break;
+        }
+        let gray = match doc.page(n) {
+            Ok(g) => g,
+            Err(e) => {
+                out.push((n, format!("(could not read this page: {e})")));
+                continue;
+            }
+        };
+        let pgm = o.tmp.join(format!("ocr-{}.pgm", crate::new_id()));
+        if crate::picture::write_pgm(&gray, &pgm).is_ok() {
+            drop(gray);
+            let (p1, p2) = (pgm.clone(), pgm.clone());
+            let (t, d) = (tess.to_path_buf(), data.to_path_buf());
+            let ben = std::thread::spawn(move || run_limited(&mut crate::ocr::tess_args(&t, &d, &p1, "ben+eng"), 60));
+            let eng = run_limited(&mut crate::ocr::tess_args(tess, data, &p2, "eng"), 60);
+            let text = crate::ocr::pick(eng, ben.join().ok().flatten()).unwrap_or_default();
+            if !text.trim().is_empty() {
+                out.push((n, text));
+            }
+        }
+        let _ = std::fs::remove_file(&pgm);
     }
     out
 }

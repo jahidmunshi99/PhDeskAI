@@ -75,6 +75,9 @@ pub struct BrowserHost {
     user_origins: Mutex<std::collections::HashSet<String>>,
     /// Things the AI should hear about after its next step (a link opened a new tab).
     notes: Arc<Mutex<Vec<String>>>,
+    /// Windows: the page views stay hidden while the screenshot overlay covers BHAI's window (a native page
+    /// view would sit on top of it).
+    held_back: AtomicBool,
 }
 
 fn allowed_scheme(u: &Url) -> bool {
@@ -115,6 +118,7 @@ impl BrowserHost {
             rect: Mutex::new(None),
             user_origins: Mutex::new(Default::default()),
             notes: Arc::new(Mutex::new(Vec::new())),
+            held_back: AtomicBool::new(false),
         })
     }
 
@@ -275,6 +279,10 @@ impl BrowserHost {
     }
 
     fn place(&self, v: &Webview, rect: Option<Rect>) {
+        if self.held_back.load(Ordering::SeqCst) {
+            let _ = v.hide();
+            return;
+        }
         match rect {
             Some(r) if r.w >= 1.0 && r.h >= 1.0 => {
                 let (ox, oy) = self.origin(r.vh);
@@ -303,6 +311,16 @@ impl BrowserHost {
     /// The React pane reports where the page area is (window coordinates) or that it is hidden.
     pub fn layout(&self, rect: Option<Rect>) {
         *self.rect.lock().unwrap() = rect;
+        if let Some(t) = self.active_tab() {
+            self.place(&t.view, rect);
+        }
+    }
+
+    /// Hides the page views while BHAI's window shows the screenshot overlay, and puts them back after.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn hold_back(&self, on: bool) {
+        self.held_back.store(on, Ordering::SeqCst);
+        let rect = *self.rect.lock().unwrap();
         if let Some(t) = self.active_tab() {
             self.place(&t.view, rect);
         }
@@ -542,7 +560,101 @@ async fn snapshot_png(view: &Webview) -> Result<Vec<u8>> {
     tokio::time::timeout(std::time::Duration::from_secs(15), rx).await.map_err(|_| Error::msg("the page did not answer"))?.map_err(|_| Error::msg("the page could not be captured"))?
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows: WebView2's own picture of the page (`ICoreWebView2::CapturePreview`, PNG), the counterpart of
+/// WKWebView's snapshot: what the view shows, no screen permission involved.
+#[cfg(windows)]
+async fn snapshot_png(view: &Webview) -> Result<Vec<u8>> {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+
+    /// Everything written into the in-memory stream, from its start.
+    fn read_all(stream: &IStream) -> windows::core::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        unsafe { stream.Seek(0, STREAM_SEEK_SET, None)? };
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let mut got = 0u32;
+            unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got)).ok()? };
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got as usize]);
+            if out.len() > 200 * 1024 * 1024 {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
+            }
+        }
+        Ok(out)
+    }
+
+    type Tx = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<Vec<u8>>>>>>;
+    fn send(tx: &Tx, r: Result<Vec<u8>>) {
+        if let Some(t) = tx.lock().unwrap().take() {
+            let _ = t.send(r);
+        }
+    }
+    let (t, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>>>();
+    let tx: Tx = Arc::new(Mutex::new(Some(t)));
+    let tx_outer = tx.clone();
+    view.with_webview(move |pw| {
+        // Runs on the main thread; WebView2 calls the handler there too.
+        let started = (|| -> windows::core::Result<()> {
+            let core = unsafe { pw.controller().CoreWebView2()? };
+            let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true)? };
+            let (s2, tx2) = (stream.clone(), tx.clone());
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
+                let out = res.and_then(|_| read_all(&s2)).map_err(|e| Error::msg(format!("the page could not be captured ({e})")));
+                send(&tx2, out.and_then(|b| if b.is_empty() { Err(Error::msg("the page could not be captured")) } else { Ok(b) }));
+                Ok(())
+            }));
+            unsafe { core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler) }
+        })();
+        if let Err(e) = started {
+            send(&tx, Err(Error::msg(format!("the page could not be captured ({e})"))));
+        }
+    })
+    .map_err(|e| Error::msg(e.to_string()))?;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(15), rx).await;
+    drop(tx_outer);
+    r.map_err(|_| Error::msg("the page did not answer"))?.map_err(|_| Error::msg("the page could not be captured"))?
+}
+
+/// Linux: WebKitGTK's own snapshot of the visible part of the page, as PNG.
+#[cfg(target_os = "linux")]
+async fn snapshot_png(view: &Webview) -> Result<Vec<u8>> {
+    use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+    type Tx = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<Vec<u8>>>>>>;
+    fn send(tx: &Tx, r: Result<Vec<u8>>) {
+        if let Some(t) = tx.lock().unwrap().take() {
+            let _ = t.send(r);
+        }
+    }
+    let (t, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>>>();
+    let tx: Tx = Arc::new(Mutex::new(Some(t)));
+    let tx_outer = tx.clone();
+    view.with_webview(move |pw| {
+        // Runs on the GTK main thread; the callback comes from the same main loop.
+        let wv = pw.inner();
+        let tx2 = tx.clone();
+        wv.snapshot(SnapshotRegion::Visible, SnapshotOptions::NONE, None::<&webkit2gtk::gio::Cancellable>, move |res| {
+            let out = (|| -> Result<Vec<u8>> {
+                let surface = res.map_err(|e| Error::msg(format!("the page could not be captured ({e})")))?;
+                let img = cairo::ImageSurface::try_from(surface).map_err(|_| Error::msg("the page could not be captured"))?;
+                let mut png = Vec::new();
+                img.write_to_png(&mut png).map_err(|e| Error::msg(format!("the page could not be captured ({e})")))?;
+                Ok(png)
+            })();
+            send(&tx2, out);
+        });
+    })
+    .map_err(|e| Error::msg(e.to_string()))?;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(15), rx).await;
+    drop(tx_outer);
+    r.map_err(|_| Error::msg("the page did not answer"))?.map_err(|_| Error::msg("the page could not be captured"))?
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 async fn snapshot_png(_view: &Webview) -> Result<Vec<u8>> {
-    Err(Error::msg("Saving a screenshot is not available on this system yet."))
+    Err(Error::msg("Saving a screenshot is not available on this system."))
 }

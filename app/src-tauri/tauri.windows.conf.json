@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": [
+      "binaries/llama-server",
+      "binaries/whisper-cli",
+      "binaries/whisper-quantize",
+      "binaries/sd-cli",
+      "binaries/bhai-chrome-bridge",
+      "binaries/bhai-control",
+      "binaries/tesseract"
+    ],
+    "resources": {
+      "binaries/llama-libs/*": ""
+    }
+  }
+}

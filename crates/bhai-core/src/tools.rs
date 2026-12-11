@@ -480,7 +480,23 @@ pub fn needs_own_approval(rel: &str, abs: &Path) -> bool {
             return true;
         }
     }
+    // Windows has no "executable" bit: a file runs by its ending. Replacing an existing one asks.
+    #[cfg(windows)]
+    if windows_runs_by_ending(rel) && fs::metadata(abs).is_ok_and(|m| m.is_file()) {
+        return true;
+    }
     false
+}
+
+/// File endings Windows runs (or opens as settings/shortcuts) on a double click. `.js` is left out on purpose:
+/// it is ordinary source code in nearly every project.
+pub fn windows_runs_by_ending(rel: &str) -> bool {
+    const RUNS: &[&str] = &[
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "lnk", "reg", "hta",
+        "cpl", "msc", "appref-ms", "settingcontent-ms",
+    ];
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(_, e)| RUNS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn plan_write(root: &ProjectRoot, path: &str, content: &str) -> Planned {
@@ -496,6 +512,16 @@ fn plan_write(root: &ProjectRoot, path: &str, content: &str) -> Planned {
         }
     } else {
         None
+    };
+    // Rewriting a file that uses Windows line endings keeps them (the model writes \n only), so the diff
+    // shows the real change instead of every line.
+    let fixed;
+    let content = match &old {
+        Some(o) if mostly_crlf(o) && !content.contains('\r') => {
+            fixed = content.replace('\n', "\r\n");
+            fixed.as_str()
+        }
+        _ => content,
     };
     let diff = unified_diff(&rel, old.as_deref().unwrap_or(""), content);
     if let Some(p) = too_big_to_review("write_file", &rel, &diff) {
@@ -519,9 +545,13 @@ fn plan_edit(root: &ProjectRoot, path: &str, old_text: &str, new_text: &str, rep
     if old_text.is_empty() {
         return Planned::Done(ToolOutcome::err("edit_file", summary, "old_text is empty".into()));
     }
-    // Windows line endings: let a \n-only old_text match a CRLF file.
-    let (old_t, new_t) = if !current.contains(old_text) && current.contains("\r\n") && !old_text.contains('\r') {
+    // Windows line endings: let a \n-only old_text match a CRLF file, and keep the file's own endings in the
+    // lines it adds (read_file shows lines without their \r, so the model never writes one).
+    let plain = !old_text.contains('\r') && !new_text.contains('\r');
+    let (old_t, new_t) = if plain && !current.contains(old_text) && current.contains("\r\n") {
         (old_text.replace('\n', "\r\n"), new_text.replace('\n', "\r\n"))
+    } else if plain && !old_text.contains('\n') && mostly_crlf(&current) {
+        (old_text.to_string(), new_text.replace('\n', "\r\n"))
     } else {
         (old_text.to_string(), new_text.to_string())
     };
@@ -541,6 +571,12 @@ fn plan_edit(root: &ProjectRoot, path: &str, old_text: &str, new_text: &str, rep
         return p;
     }
     Planned::Edit(PlannedEdit { rel, abs, old: Some(current), new, diff, summary })
+}
+
+/// Most of the text's line breaks are Windows ones (\r\n).
+fn mostly_crlf(t: &str) -> bool {
+    let crlf = t.matches("\r\n").count();
+    crlf > 0 && crlf * 2 >= t.matches('\n').count()
 }
 
 /// Apply an approved edit — only if the file is still exactly what was shown in the diff.
@@ -783,6 +819,41 @@ mod tests {
     }
 
     #[test]
+    fn crlf_files_keep_their_line_endings() {
+        let (_d, r) = proj();
+        fs::write(r.path().join("w.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        let edit = |args: &str| match plan(&r, &Mode::Work, "edit_file", args, 60, &tok()) {
+            Planned::Edit(e) => e,
+            _ => panic!("expected an edit plan for {args}"),
+        };
+        // A multi-line old_text written with \n only.
+        let e = edit(r#"{"path":"w.txt","old_text":"one\ntwo","new_text":"one\nuno\ntwo"}"#);
+        assert_eq!(e.new, "one\r\nuno\r\ntwo\r\nthree\r\n");
+        // A one-line old_text whose replacement adds a line.
+        let e = edit(r#"{"path":"w.txt","old_text":"three","new_text":"three\nfour"}"#);
+        assert_eq!(e.new, "one\r\ntwo\r\nthree\r\nfour\r\n");
+        assert_eq!(apply_edit(&r, &e).record.status, ToolStatus::Ok);
+        assert_eq!(fs::read(r.path().join("w.txt")).unwrap(), b"one\r\ntwo\r\nthree\r\nfour\r\n");
+        // Rewriting the whole file keeps its endings, and the diff shows only the real change.
+        let Planned::Edit(w) = plan(&r, &Mode::Work, "write_file", r#"{"path":"w.txt","content":"one\ntwo\nTHREE\nfour\n"}"#, 60, &tok()) else { panic!() };
+        assert_eq!(w.new, "one\r\ntwo\r\nTHREE\r\nfour\r\n");
+        assert_eq!(w.diff.matches("\n-").count(), 1, "{}", w.diff);
+        // A \n file stays \n.
+        let e = edit(r#"{"path":"src/a.txt","old_text":"one","new_text":"one\nhalf"}"#);
+        assert_eq!(e.new, "one\nhalf\ntwo\nthree\ntwo\n");
+    }
+
+    #[test]
+    fn windows_endings_that_run() {
+        for p in ["build.bat", "x/Setup.EXE", "a\\b.ps1", "run.cmd", "x.lnk", "fix.reg"] {
+            assert!(windows_runs_by_ending(p), "{p}");
+        }
+        for p in ["app.js", "main.rs", "bat", "README.md", "x.exe.txt"] {
+            assert!(!windows_runs_by_ending(p), "{p}");
+        }
+    }
+
+    #[test]
     fn stopped_search_ends() {
         let (_d, r) = proj();
         let t = tok();
@@ -1013,6 +1084,10 @@ pub fn step_picture(path: &str, roots: &[&Path]) -> Result<(Vec<u8>, &'static st
         return Err(Error::msg("not a picture"));
     }
     let p = Path::new(path);
+    // Windows: a network or device path would be contacted/opened by the checks below themselves.
+    if crate::paths::remote_or_device_path(p) {
+        return Err(Error::msg("not a picture of this chat"));
+    }
     let full = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -1031,22 +1106,15 @@ pub fn step_picture(path: &str, roots: &[&Path]) -> Result<(Vec<u8>, &'static st
     // (a folder above it swapped for a link after the check above would otherwise lead outside).
     #[cfg(test)]
     picture_and_ask_tests::after_picture_check();
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK: a pipe with a picture name must not hang the open; it is refused below.
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let f = opts.open(&real).map_err(|_| Error::msg("no such picture"))?;
+    // (Unix: O_NOFOLLOW + O_NONBLOCK, so a pipe with a picture name does not hang the open; it is refused
+    // below. Windows: links and junctions at the last step are refused.)
+    let f = crate::paths::open_read_nofollow(&real).map_err(|_| Error::msg("no such picture"))?;
     let md = f.metadata()?;
     if !md.is_file() {
         return Err(Error::msg("not a file"));
     }
-    #[cfg(unix)]
     {
-        let now = open_file_path(&f).ok_or_else(|| Error::msg("no such picture"))?;
+        let now = crate::paths::opened_path(&f).ok_or_else(|| Error::msg("no such picture"))?;
         if !inside(&now) {
             return Err(Error::msg("not a picture of this chat"));
         }
@@ -1061,27 +1129,6 @@ pub fn step_picture(path: &str, roots: &[&Path]) -> Result<(Vec<u8>, &'static st
     }
     let mime = picture_mime(&bytes).ok_or_else(|| Error::msg("this file is not a picture"))?;
     Ok((bytes, mime))
-}
-
-/// The real path of an open file (where the open handle actually is, whatever happened to the path since).
-#[cfg(target_os = "macos")]
-fn open_file_path(f: &fs::File) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
-    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes plus a NUL into the buffer.
-    let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
-    if r == -1 {
-        return None;
-    }
-    let len = buf.iter().position(|&b| b == 0)?;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn open_file_path(f: &fs::File) -> Option<PathBuf> {
-    use std::os::unix::io::AsRawFd;
-    fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()
 }
 
 /// Removes `dir` and everything under it WITHOUT following links: a link is removed as a link, never its
@@ -1227,8 +1274,31 @@ pub fn remove_tree_no_follow(dir: &Path) -> std::io::Result<()> {
     check(unsafe { libc::unlinkat(parent_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) })
 }
 
+/// Windows: the folder and the one holding it must be real folders (not links or junctions); the tree is
+/// then removed by `std::fs::remove_dir_all`, which on Windows works through open handles and removes links
+/// and junctions as links, never what they point to, even when an entry is swapped for one mid-way.
+#[cfg(windows)]
+pub fn remove_tree_no_follow(dir: &Path) -> std::io::Result<()> {
+    let real_dir = |p: &Path| fs::symlink_metadata(p).map(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match real_dir(parent) {
+            Ok(true) => {}
+            Ok(false) => return Err(std::io::Error::other("the folder that holds it is not a real folder")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    match real_dir(dir) {
+        Ok(true) => {}
+        Ok(false) => return Err(std::io::Error::other("not a folder")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    fs::remove_dir_all(dir)
+}
+
 /// Path-based fallback where folder handles are not available.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn remove_tree_no_follow(dir: &Path) -> std::io::Result<()> {
     // The holding folder must be a real folder too (a link there would lead to a same-named folder elsewhere).
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1287,6 +1357,7 @@ mod picture_and_ask_tests {
     }
 
     /// Runs for every sub-folder remove_tree_no_follow found, after it was seen as a folder and before it is opened.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn before_dir_open(name: &std::ffi::OsStr) {
         DIR_HOOK.with(|h| {
             if let Some(f) = h.borrow_mut().as_mut() {
@@ -1520,5 +1591,63 @@ mod picture_and_ask_tests {
         assert!(ask_user_questions(&long).is_err());
         let long = format!(r#"{{"questions":[{{"question":"q","options":["{}","b"]}}]}}"#, "y".repeat(121));
         assert!(ask_user_questions(&long).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn junction(link: &Path, target: &Path) {
+        let o = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn scratch_removal_never_follows_junctions() {
+        let base = tempfile::tempdir().unwrap();
+        let keep = base.path().join("keep");
+        let scratch = base.path().join("scratch/chat1");
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(scratch.join("sub")).unwrap();
+        fs::write(keep.join("precious.txt"), "x").unwrap();
+        fs::write(scratch.join("sub/a.txt"), "a").unwrap();
+        junction(&scratch.join("sub/jn"), &keep);
+        remove_tree_no_follow(&scratch).unwrap();
+        assert!(!scratch.exists());
+        assert!(keep.join("precious.txt").exists());
+        // The folder itself, or the one holding it, being a junction is refused.
+        let other = base.path().join("other/chat2");
+        fs::create_dir_all(&other).unwrap();
+        junction(&base.path().join("scratch2"), &base.path().join("other"));
+        assert!(remove_tree_no_follow(&base.path().join("scratch2/chat2")).is_err());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn step_picture_refuses_network_paths_and_junctions() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj");
+        let out = base.path().join("out");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("p.png"), PNG).unwrap();
+        fs::write(proj.join("p.png"), PNG).unwrap();
+        junction(&proj.join("jn"), &out);
+        let roots = [proj.as_path()];
+        assert!(step_picture("p.png", &roots).is_ok());
+        assert!(step_picture("jn/p.png", &roots).is_err());
+        assert!(step_picture(r"\\server\share\p.png", &roots).is_err());
+        assert!(step_picture(r"\\?\UNC\server\share\p.png", &roots).is_err());
+    }
+
+    #[test]
+    fn existing_windows_programs_need_their_own_approval() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("setup.bat");
+        fs::write(&f, "@echo off\r\n").unwrap();
+        assert!(needs_own_approval("setup.bat", &f));
+        assert!(!needs_own_approval("new.bat", &d.path().join("new.bat")));
     }
 }

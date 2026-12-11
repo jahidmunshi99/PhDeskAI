@@ -223,6 +223,12 @@ fn sanitise(name: &str, raw: &[u8]) -> std::result::Result<Option<PathBuf>, &'st
                 if p.len() > MAX_COMPONENT {
                     return Err("a part of the name is longer than 240 bytes");
                 }
+                // Windows: "a.txt:x" writes a hidden stream, "NUL"/"COM1" open devices, and a trailing dot or
+                // space is dropped (so the file would land under another name).
+                #[cfg(windows)]
+                if let Some(why) = crate::paths::windows_name_problem(p) {
+                    return Err(why);
+                }
                 parts.push(p);
             }
         }
@@ -384,6 +390,10 @@ fn folder_stem(zip: &Path) -> String {
         s.pop();
     }
     let s = s.trim().to_string();
+    #[cfg(windows)]
+    if crate::paths::windows_name_problem(&s).is_some() {
+        return "zip".into();
+    }
     if s.is_empty() || s == "." || s == ".." || s.starts_with('.') {
         "zip".into()
     } else {
@@ -472,9 +482,10 @@ mod tree {
         Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
     }
 
+    /// Linux: /proc/self/fd (a file deleted since it was opened gives None).
     #[cfg(not(target_os = "macos"))]
     fn fd_path(fd: RawFd) -> Option<PathBuf> {
-        fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+        crate::paths::fd_link_path(fd)
     }
 
     /// Opens the destination folder `real` (its canonical path) and checks that the folder actually opened
@@ -622,8 +633,148 @@ mod tree {
     }
 }
 
+/// Windows: every folder on the way is held open WITHOUT sharing delete access, so it cannot be renamed,
+/// removed or replaced by a link/junction while this run works in it (Windows refuses to move a folder that
+/// has such a handle open under it). Each folder and file is checked, through its own handle, to be exactly
+/// where it was meant to be (GetFinalPathNameByHandleW), and a failed run deletes only the files and folders
+/// whose identity (volume + file number) is still the one this run made.
+#[cfg(windows)]
+mod tree {
+    use crate::paths::win::{self, Id};
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+
+    /// Opens the folder `p` itself (never through a link at its last step), held so it can't be moved or
+    /// deleted, and checks it is a real folder whose real path is exactly `want`.
+    fn hold_dir(p: &Path, want: &Path) -> io::Result<fs::File> {
+        let f = fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)?;
+        if win::reparse_tag(&f)?.is_some() {
+            return Err(io::Error::other("the folder is a link"));
+        }
+        if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::Error::other("not a folder"));
+        }
+        if win::final_path(&f).as_deref() != Some(want) {
+            return Err(io::Error::other("the folder changed"));
+        }
+        Ok(f)
+    }
+
+    fn id(f: &fs::File) -> io::Result<Id> {
+        win::file_id(f).ok_or_else(|| io::Error::other("no file identity"))
+    }
+
+    pub fn open_dest(real: &Path) -> io::Result<fs::File> {
+        hold_dir(real, real)
+    }
+
+    pub struct Tree {
+        path: PathBuf,
+        /// The destination folder, held for the whole run.
+        _dest: fs::File,
+        root: Option<fs::File>,
+        root_id: Id,
+        /// Folders this run made (relative to the new folder), in order, with their identity and held handle.
+        dirs: Vec<(PathBuf, Id)>,
+        held: HashMap<PathBuf, fs::File>,
+        /// Files this run made: (full path, identity).
+        files: Vec<(PathBuf, Id)>,
+        cur: PathBuf,
+    }
+
+    impl Tree {
+        pub fn create(dest_fd: &fs::File, dest: &Path, name: &str) -> io::Result<Tree> {
+            let path = dest.join(name);
+            fs::create_dir(&path)?;
+            let root = match hold_dir(&path, &path) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Only removes it if it is still an empty folder.
+                    let _ = fs::remove_dir(&path);
+                    return Err(e);
+                }
+            };
+            let root_id = id(&root)?;
+            Ok(Tree {
+                cur: path.clone(),
+                path,
+                _dest: dest_fd.try_clone()?,
+                root: Some(root),
+                root_id,
+                dirs: Vec::new(),
+                held: HashMap::new(),
+                files: Vec::new(),
+            })
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn enter(&mut self, parent: &Path, create: bool) -> io::Result<()> {
+            let mut rel = PathBuf::new();
+            for c in parent.components() {
+                rel.push(c);
+                if self.held.contains_key(&rel) {
+                    continue;
+                }
+                if !create {
+                    return Err(io::Error::other("folder not made by this run"));
+                }
+                // The folder holding it is held open, so this path still leads where it did.
+                let full = self.path.join(&rel);
+                fs::create_dir(&full)?;
+                let h = hold_dir(&full, &full)?;
+                self.dirs.push((rel.clone(), id(&h)?));
+                self.held.insert(rel.clone(), h);
+            }
+            self.cur = self.path.join(parent);
+            Ok(())
+        }
+
+        pub fn create_file(&mut self, _parent: &Path, name: &OsStr) -> io::Result<fs::File> {
+            let target = self.cur.join(name);
+            // create_new never opens an existing file or link (std adds FILE_FLAG_OPEN_REPARSE_POINT for it).
+            let f = fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+            let fid = id(&f)?;
+            self.files.push((target.clone(), fid));
+            if win::final_path(&f).as_deref() != Some(target.as_path()) {
+                return Err(io::Error::other("the file landed somewhere else"));
+            }
+            Ok(f)
+        }
+
+        /// Removes what this run made, newest first; anything that is no longer the thing this run made is left.
+        pub fn undo(&mut self) {
+            for (p, fid) in std::mem::take(&mut self.files).iter().rev() {
+                win::delete_if_same(p, *fid, false);
+            }
+            for (rel, did) in std::mem::take(&mut self.dirs).iter().rev() {
+                // Our own handle shares no delete access: close it first (its parent stays held).
+                self.held.remove(rel);
+                win::delete_if_same(&self.path.join(rel), *did, true);
+            }
+            self.held.clear();
+            self.root = None;
+            win::delete_if_same(&self.path, self.root_id, true);
+        }
+    }
+}
+
 /// Path-based fallback where folder handles are not available.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod tree {
     use std::collections::HashSet;
     use std::ffi::OsStr;

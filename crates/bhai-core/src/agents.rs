@@ -46,6 +46,10 @@ pub struct AgentInfo {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    /// Windows npm shims (`claude.cmd`): the program and script behind the shim, run directly (node + cli.js), so
+    /// nothing goes through cmd.exe. None = `path` is the program itself.
+    #[serde(skip)]
+    pub(crate) via: Option<(PathBuf, PathBuf)>,
 }
 
 pub fn name_of(id: &str) -> Option<&'static str> {
@@ -59,8 +63,7 @@ fn login_path() -> String {
         let base = std::env::var("PATH").unwrap_or_default();
         #[cfg(unix)]
         {
-            let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
-            let mut c = Command::new(sh);
+            let mut c = Command::new(crate::shell::user_shell());
             c.args(["-l", "-c", "printf %s \"$PATH\""]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
             if let Ok(mut child) = c.spawn() {
                 let start = Instant::now();
@@ -92,17 +95,147 @@ fn login_path() -> String {
 
 fn search_dirs() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::env::split_paths(&login_path()).filter(|p| p.is_absolute()).collect();
-    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
-        for d in [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".bhserve/bin"] {
-            v.push(h.join(d));
+    #[cfg(windows)]
+    {
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+        if let Some(a) = env("APPDATA") {
+            v.push(a.join("npm"));
         }
+        if let Some(h) = env("USERPROFILE") {
+            for d in [".local\\bin", ".claude\\local", ".bun\\bin", "scoop\\shims"] {
+                v.push(h.join(d));
+            }
+        }
+        if let Some(l) = env("LOCALAPPDATA") {
+            for d in ["Microsoft\\WinGet\\Links", "pnpm", "Volta\\bin"] {
+                v.push(l.join(d));
+            }
+        }
+        if let Some(pf) = env("ProgramFiles") {
+            v.push(pf.join("nodejs"));
+        }
+        return v;
     }
-    for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        v.push(PathBuf::from(d));
+    #[allow(unreachable_code)]
+    {
+        if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+            for d in [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".bhserve/bin"] {
+                v.push(h.join(d));
+            }
+            #[cfg(target_os = "linux")]
+            v.extend(linux_home_dirs(&h));
+        }
+        for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            v.push(PathBuf::from(d));
+        }
+        #[cfg(target_os = "linux")]
+        for d in ["/usr/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"] {
+            v.push(PathBuf::from(d));
+        }
+        v
+    }
+}
+
+/// Linux: where npm/node version managers put global programs. A login shell started by BHAI does not read
+/// ~/.bashrc, where nvm is usually set up, so its folders are looked at directly (newest Node first).
+#[cfg(any(target_os = "linux", test))]
+fn linux_home_dirs(h: &Path) -> Vec<PathBuf> {
+    let mut v = vec![];
+    let mut nvm: Vec<PathBuf> = std::fs::read_dir(h.join(".nvm/versions/node")).into_iter().flatten().flatten().map(|e| e.path().join("bin")).collect();
+    nvm.sort_by_key(|p| std::cmp::Reverse(node_version(p)));
+    v.extend(nvm);
+    for d in [".local/share/fnm/aliases/default/bin", ".fnm/aliases/default/bin", ".local/share/pnpm", ".yarn/bin", ".linuxbrew/bin"] {
+        v.push(h.join(d));
     }
     v
 }
 
+/// "…/v22.11.0/bin" → (22, 11, 0), for sorting nvm's folders.
+#[cfg(any(target_os = "linux", test))]
+fn node_version(bin: &Path) -> (u32, u32, u32) {
+    let name = bin.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+    let mut it = name.trim_start_matches('v').split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// The script an npm/pnpm Windows shim (`claude.cmd`) starts with node: the quoted `%dp0%\…\cli.js` (or
+/// `%~dp0\…`) in its last line, made absolute from the shim's folder. None = not a shim BHAI understands (it is
+/// then not used: running a .cmd goes through cmd.exe, which can't be given untrusted text safely).
+pub(crate) fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
+    let parts: Vec<&str> = text.split('"').collect();
+    // Quoted spans are the odd parts.
+    for q in parts.iter().skip(1).step_by(2).rev() {
+        let low = q.to_ascii_lowercase();
+        let Some(rest) = low.strip_prefix("%dp0%").or_else(|| low.strip_prefix("%~dp0")).map(|r| &q[q.len() - r.len()..]) else { continue };
+        if ![".js", ".cjs", ".mjs"].iter().any(|e| low.ends_with(e)) {
+            continue;
+        }
+        let rel = rest.trim_start_matches(['\\', '/']);
+        if rel.is_empty() || rel.contains('%') || rel.contains('!') {
+            return None;
+        }
+        let mut p = dir.to_path_buf();
+        for c in rel.split(['\\', '/']).filter(|c| !c.is_empty() && *c != ".") {
+            if c == ".." {
+                p.pop();
+            } else {
+                p.push(c);
+            }
+        }
+        return Some(p);
+    }
+    None
+}
+
+/// What runs for `exe` in folder `d` on Windows: `exe.exe` itself, or the node script behind `exe.cmd`.
+#[cfg(windows)]
+fn windows_candidate(d: &Path, exe: &str, dirs: &[PathBuf]) -> Option<(PathBuf, Option<(PathBuf, PathBuf)>)> {
+    let direct = d.join(format!("{exe}.exe"));
+    if direct.is_file() {
+        return Some((direct, None));
+    }
+    let shim = d.join(format!("{exe}.cmd"));
+    if !shim.is_file() {
+        return None;
+    }
+    let text = std::fs::read(&shim).ok().filter(|t| t.len() < 64 * 1024)?;
+    let script = shim_script(&String::from_utf8_lossy(&text), d).filter(|p| p.is_file())?;
+    let node = Some(d.join("node.exe")).filter(|p| p.is_file()).or_else(|| dirs.iter().map(|x| x.join("node.exe")).find(|p| p.is_file()))?;
+    Some((shim, Some((node, script))))
+}
+
+/// The PATH an agent's process gets: the login PATH, plus (Linux, Windows) the agent's own folder and node's,
+/// so an npm program that starts `node` finds the same one it was installed with.
+fn child_path(agent: &AgentInfo) -> std::ffi::OsString {
+    let base = login_path();
+    if cfg!(target_os = "macos") {
+        return base.into();
+    }
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&base).collect();
+    for p in [Some(&agent.path), agent.via.as_ref().map(|v| &v.0)].into_iter().flatten() {
+        if let Some(d) = p.parent().filter(|d| d.is_absolute() && !dirs.iter().any(|x| x == d)) {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| base.into())
+}
+
+/// A Command for the agent's program (node + script for a Windows npm shim), with no console window on Windows.
+fn base_command(agent: &AgentInfo) -> Command {
+    let mut c = match &agent.via {
+        Some((node, script)) => {
+            let mut c = Command::new(node);
+            c.arg(script);
+            c
+        }
+        None => Command::new(&agent.path),
+    };
+    crate::shell::no_window(&mut c);
+    c
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn is_exec(p: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -117,11 +250,6 @@ fn is_exec(p: &Path) -> bool {
 
 /// The installed agents (looked up again at most once a minute).
 pub fn detect() -> Vec<AgentInfo> {
-    #[cfg(not(unix))]
-    {
-        return vec![]; // Windows/Linux builds: phase C.
-    }
-    #[allow(unreachable_code)]
     {
         static CACHE: Mutex<Option<(Instant, Vec<AgentInfo>)>> = Mutex::new(None);
         let mut c = CACHE.lock().unwrap();
@@ -131,10 +259,18 @@ pub fn detect() -> Vec<AgentInfo> {
             }
         }
         let dirs = search_dirs();
+        #[cfg(windows)]
         let found: Vec<AgentInfo> = KNOWN
             .iter()
             .filter_map(|(id, name, exe)| {
-                dirs.iter().map(|d| d.join(exe)).find(|p| is_exec(p)).map(|path| AgentInfo { id: id.to_string(), name: name.to_string(), path })
+                dirs.iter().find_map(|d| windows_candidate(d, exe, &dirs)).map(|(path, via)| AgentInfo { id: id.to_string(), name: name.to_string(), path, via })
+            })
+            .collect();
+        #[cfg(not(windows))]
+        let found: Vec<AgentInfo> = KNOWN
+            .iter()
+            .filter_map(|(id, name, exe)| {
+                dirs.iter().map(|d| d.join(exe)).find(|p| is_exec(p)).map(|path| AgentInfo { id: id.to_string(), name: name.to_string(), path, via: None })
             })
             .collect();
         *c = Some((Instant::now(), found.clone()));
@@ -145,12 +281,58 @@ pub fn detect() -> Vec<AgentInfo> {
 /// "Install": that AI's official installer, then its own sign-in, as one line for BHAI's terminal. Fixed text per
 /// known AI (never built from anything the window sends).
 pub fn install_line(id: &str) -> Option<&'static str> {
+    if cfg!(windows) {
+        // BHAI's terminal on Windows is PowerShell.
+        return Some(match id {
+            "claude" => "irm https://claude.ai/install.ps1 | iex; & \"$env:USERPROFILE\\.local\\bin\\claude.exe\"",
+            "codex" => "npm install -g @openai/codex; codex login",
+            _ => return None,
+        });
+    }
+    if cfg!(target_os = "linux") {
+        return Some(match id {
+            "claude" => "curl -fsSL https://claude.ai/install.sh | bash && \"$HOME/.local/bin/claude\"",
+            "codex" => "npm install -g @openai/codex && codex login",
+            _ => return None,
+        });
+    }
     Some(match id {
         "claude" => "curl -fsSL https://claude.ai/install.sh | bash && \"$HOME/.local/bin/claude\"",
         "codex" => "brew install codex && codex login",
         "gemini" => "brew install --cask antigravity-cli && agy",
         _ => return None,
     })
+}
+
+/// The install command Settings shows (without the sign-in part). Empty = no known installer for this OS.
+fn install_hint(id: &str) -> &'static str {
+    match (id, cfg!(windows), cfg!(target_os = "linux")) {
+        ("claude", true, _) => "irm https://claude.ai/install.ps1 | iex",
+        ("claude", _, _) => "curl -fsSL https://claude.ai/install.sh | bash",
+        ("gemini", false, false) => "brew install --cask antigravity-cli",
+        ("gemini", _, _) => "",
+        (_, false, false) => "brew install codex",
+        _ => "npm install -g @openai/codex",
+    }
+}
+
+/// A program path as BHAI's terminal needs it: single-quoted for a Unix shell, `& '…'` for PowerShell.
+fn terminal_program(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        // PowerShell single quotes: only quote characters are special (the typographic ones count too).
+        let mut q = String::from("& '");
+        for ch in s.chars() {
+            if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                q.push(ch);
+            }
+            q.push(ch);
+        }
+        q.push('\'');
+        q
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 pub fn find(id: &str) -> Option<AgentInfo> {
@@ -209,9 +391,9 @@ pub fn read_limits(now_ms: i64) -> Vec<crate::limits::Limit> {
 /// `account/rateLimits/read` over a short-lived `codex app-server`: no model call, no thread.
 fn codex_limits(agent: &AgentInfo) -> Option<serde_json::Value> {
     use std::io::{BufRead, Write};
-    let mut c = Command::new(&agent.path);
-    c.arg("app-server").env_clear().env("PATH", login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    if let Some(home) = std::env::var_os("HOME") {
+    let mut c = base_command(agent);
+    c.arg("app-server").env_clear().env("PATH", child_path(agent)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(home) = Some(home()).filter(|h| h.is_absolute()) {
         c.current_dir(home);
     }
     for (k, v) in std::env::vars_os() {
@@ -225,6 +407,7 @@ fn codex_limits(agent: &AgentInfo) -> Option<serde_json::Value> {
         c.process_group(0);
     }
     let mut child = c.spawn().ok()?;
+    crate::shell::adopt(child.id());
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
@@ -262,6 +445,8 @@ fn codex_limits(agent: &AgentInfo) -> Option<serde_json::Value> {
         }
     }
     drop(stdin);
+    #[cfg(windows)]
+    crate::shell::kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
     answer
@@ -269,9 +454,9 @@ fn codex_limits(agent: &AgentInfo) -> Option<serde_json::Value> {
 
 /// A short command with a time limit and the same trimmed environment as a run. (stdout, success)
 fn quiet(agent: &AgentInfo, args: &[&str], limit: Duration) -> Option<(String, bool)> {
-    let mut c = Command::new(&agent.path);
+    let mut c = base_command(agent);
     // stderr too: `codex login status` prints its answer there.
-    c.args(args).env_clear().env("PATH", login_path()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.args(args).env_clear().env("PATH", child_path(agent)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in std::env::vars_os() {
         if k.to_str().is_some_and(|k| env_allowed(&agent.id, k)) {
             c.env(k, v);
@@ -283,6 +468,7 @@ fn quiet(agent: &AgentInfo, args: &[&str], limit: Duration) -> Option<(String, b
         c.process_group(0);
     }
     let mut child = c.spawn().ok()?;
+    crate::shell::adopt(child.id());
     fn drain(r: Option<impl Read + Send + 'static>) -> Option<std::thread::JoinHandle<String>> {
         r.map(|r| {
             std::thread::spawn(move || {
@@ -316,7 +502,12 @@ fn quiet(agent: &AgentInfo, args: &[&str], limit: Duration) -> Option<(String, b
     Some((text, ok))
 }
 
-fn home() -> PathBuf {
+/// The user's home folder (HOME; on Windows USERPROFILE when HOME is not set).
+pub(crate) fn home() -> PathBuf {
+    #[cfg(windows)]
+    if std::env::var_os("HOME").is_none() {
+        return std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    }
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
@@ -444,11 +635,7 @@ pub fn statuses() -> Vec<AgentStatus> {
             let mut s = AgentStatus {
                 id: id.to_string(),
                 name: name.to_string(),
-                install: match *id {
-                    "claude" => "curl -fsSL https://claude.ai/install.sh | bash".into(),
-                    "gemini" => "brew install --cask antigravity-cli".into(),
-                    _ => "brew install codex".into(),
-                },
+                install: install_hint(id).into(),
                 login: match *id {
                     "claude" => "claude".into(),
                     "gemini" => "agy".into(),
@@ -460,8 +647,7 @@ pub fn statuses() -> Vec<AgentStatus> {
             s.installed = true;
             s.path = Some(a.path.clone());
             // The login command with the exact program, so the terminal runs the same one BHAI will.
-            let q = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
-            s.login = if *id == "codex" { format!("{} login", q(&a.path)) } else { q(&a.path) };
+            s.login = if *id == "codex" { format!("{} login", terminal_program(&a.path)) } else { terminal_program(&a.path) };
             if let Some((v, _)) = quiet(a, &["--version"], Duration::from_secs(10)) {
                 s.version = v.lines().next().unwrap_or("").trim().to_string();
             }
@@ -732,6 +918,19 @@ fn env_allowed(id: &str, k: &str) -> bool {
         "gemini" => &["GEMINI_API_KEY"],
         _ => &[],
     };
+    #[cfg(windows)]
+    {
+        // What any Windows program needs to start and find the user's folders (names are case-insensitive there).
+        const WIN: &[&str] = &[
+            "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",
+            "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PSMODULEPATH",
+        ];
+        let up = k.to_ascii_uppercase();
+        if WIN.contains(&up.as_str()) || EXACT.iter().chain(own).any(|e| e.eq_ignore_ascii_case(k)) {
+            return true;
+        }
+    }
     EXACT.contains(&k) || own.contains(&k) || k.starts_with("LC_") || k.starts_with("XDG_")
 }
 
@@ -800,8 +999,9 @@ fn bounded_lines(r: impl Read, max: usize, mut f: impl FnMut(&str)) {
 /// Blocking: call from `spawn_blocking`. `progress` gets a short line as the agent works.
 /// A command for `agent` with the trimmed environment, in its own process group (for the chat runner).
 pub(crate) fn command(agent: &AgentInfo, dir: &Path) -> Command {
-    let mut c = Command::new(&agent.path);
-    c.current_dir(dir).env_clear().env("PATH", login_path());
+    let mut c = base_command(agent);
+    // Windows: `C:\…`, not the canonical `\\?\C:\…` (the CLIs and their shells mishandle it).
+    c.current_dir(crate::paths::plain(dir)).env_clear().env("PATH", child_path(agent));
     for (k, v) in std::env::vars_os() {
         if k.to_str().is_some_and(|k| env_allowed(&agent.id, k)) {
             c.env(k, v);
@@ -831,14 +1031,19 @@ pub(crate) fn list(pid: u32) -> Option<Listed> {
         return None;
     }
     r.push(pid);
+    crate::shell::adopt(pid);
     Some(Listed(pid))
 }
 
 /// Whether the program (or what it links to) lies inside the project: such a program is the project's own
 /// code, not the installed AI, and is never run.
 pub fn inside_project(agent: &AgentInfo, root: &Path) -> bool {
-    let canon = std::fs::canonicalize(&agent.path).unwrap_or_else(|_| agent.path.clone());
-    agent.path.starts_with(root) || canon.starts_with(root)
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let inside = |p: &Path| {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        p.starts_with(root) || canon.starts_with(root) || canon.starts_with(&root_canon)
+    };
+    inside(&agent.path) || agent.via.as_ref().is_some_and(|(node, script)| inside(node) || inside(script))
 }
 
 /// Told to Claude Code, Codex and Gemini on every run (hand-offs and chat models): their sandbox has no screen,
@@ -847,6 +1052,8 @@ pub const NO_GUI: &str = "Your sandbox cannot reach the screen: do not start Chr
 any app with a window, or screencapture. To check a web page use curl; for anything that needs a browser or the screen, ask the user.";
 
 pub fn run(agent: &AgentInfo, dir: &Path, task: &str, edits: bool, cancel: &CancellationToken, progress: &mut dyn FnMut(&str)) -> Result<RunResult> {
+    // Windows: `C:\…` for the CLI's working folder and arguments (confinement re-checks canonical paths).
+    let dir = &crate::paths::plain(dir);
     if !handoff(&agent.id) {
         return Err(Error::msg(format!("{} can't take a handed-off task yet: pick it as the chat's model instead.", agent.name)));
     }
@@ -854,8 +1061,8 @@ pub fn run(agent: &AgentInfo, dir: &Path, task: &str, edits: bool, cancel: &Canc
         return run_gemini(agent, dir, task, edits, cancel, progress);
     }
     let start = Instant::now();
-    let mut c = Command::new(&agent.path);
-    c.args(args(&agent.id, dir, edits)).current_dir(dir).env_clear().env("PATH", login_path());
+    let mut c = base_command(agent);
+    c.args(args(&agent.id, dir, edits)).current_dir(dir).env_clear().env("PATH", child_path(agent));
     // Only what a CLI needs. (CLAUDECODE / CLAUDE_CODE_* are not kept: from inside a Claude Code session,
     // Claude Code would refuse to start as a "nested session".)
     for (k, v) in std::env::vars_os() {
@@ -881,6 +1088,7 @@ pub fn run(agent: &AgentInfo, dir: &Path, task: &str, edits: bool, cancel: &Canc
             return Err(Error::msg("BHAI is quitting"));
         }
         r.push(pid);
+        crate::shell::adopt(pid);
     }
     struct Unlist(u32);
     impl Drop for Unlist {
@@ -1253,6 +1461,43 @@ pub fn slash(text: &str) -> Option<(&'static str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_npm_shims_are_resolved() {
+        // npm's cmd-shim (npm 10/11), as it is written into %APPDATA%\npm\claude.cmd.
+        let npm = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+        let dir = Path::new("/users/x/appdata/roaming/npm");
+        assert_eq!(shim_script(npm, dir), Some(dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js")));
+        // pnpm style: %~dp0 and a parent folder.
+        let pnpm = "@SETLOCAL\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\..\\pnpm-global\\5\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n) ELSE (\r\n  node  \"%~dp0\\..\\pnpm-global\\5\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n)\r\n";
+        let d2 = Path::new("/l/pnpm");
+        assert_eq!(shim_script(pnpm, d2), Some(Path::new("/l").join("pnpm-global").join("5").join("node_modules").join("@openai").join("codex").join("bin").join("codex.js")));
+        // Anything else (a batch file that runs a program by name, variables in the path) is not used.
+        assert_eq!(shim_script("@echo off\r\nclaude-real.exe %*\r\n", dir), None);
+        assert_eq!(shim_script("\"%dp0%\\%X%\\cli.js\"", dir), None);
+    }
+
+    #[test]
+    fn nvm_folders_newest_first() {
+        assert_eq!(node_version(Path::new("/h/.nvm/versions/node/v22.11.0/bin")), (22, 11, 0));
+        assert!(node_version(Path::new("/h/.nvm/versions/node/v20.9.1/bin")) < node_version(Path::new("/h/.nvm/versions/node/v20.10.0/bin")));
+        let h = tempfile::tempdir().unwrap();
+        for v in ["v18.1.0", "v22.3.0", "v20.0.0"] {
+            std::fs::create_dir_all(h.path().join(".nvm/versions/node").join(v).join("bin")).unwrap();
+        }
+        let d = linux_home_dirs(h.path());
+        assert!(d[0].ends_with("v22.3.0/bin") && d[2].ends_with("v18.1.0/bin"));
+    }
+
+    #[test]
+    fn terminal_lines_are_quoted() {
+        let p = Path::new("/Users/x/it's/claude");
+        if cfg!(windows) {
+            assert!(terminal_program(p).starts_with("& '"));
+        } else {
+            assert_eq!(terminal_program(p), "'/Users/x/it'\\''s/claude'");
+        }
+    }
 
     #[test]
     fn slash_commands() {

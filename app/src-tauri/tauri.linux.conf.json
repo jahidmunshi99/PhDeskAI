@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": [
+      "binaries/llama-server",
+      "binaries/whisper-cli",
+      "binaries/whisper-quantize",
+      "binaries/sd-cli",
+      "binaries/bhai-chrome-bridge",
+      "binaries/bhai-control",
+      "binaries/tesseract"
+    ],
+    "resources": {
+      "binaries/llama-libs/": "engines/llama/"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "libvulkan1"
+        ]
+      }
+    }
+  }
+}

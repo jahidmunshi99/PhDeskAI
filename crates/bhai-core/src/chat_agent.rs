@@ -135,7 +135,7 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
     // shown in the chat, when the file was made in this run and is in the project, this chat's scratch
     // folder or that AI's own folder for made pictures.
     {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = agents::home();
         let mut folders = vec![PathBuf::from(&p.path), home.join(".codex").join("generated_images"), home.join(".gemini").join("antigravity-cli").join("brain")];
         folders.extend(rc.scratch.clone());
         if attach_named_pictures(&mut chat.messages, last, &folders, started) {
@@ -198,7 +198,7 @@ fn open_scratch(host: &dyn Host, rc: &RunCtx, name: &str) -> Option<ProjectRoot>
 
 /// The one line each AI is told about the scratch folder.
 fn scratch_line(dir: &Path) -> String {
-    format!("Working files (screenshots, notes, temp files) go in {}, not /tmp.", dir.display())
+    format!("Working files (screenshots, notes, temp files) go in {}, not /tmp.", crate::paths::plain(dir).display())
 }
 
 /// Claude's and Codex's usage reports, as one shape.
@@ -561,7 +561,10 @@ fn say(host: &dyn Host, chat: &mut Chat, text: &str) {
 /// A command the other AI wants to run, judged like BHAI's own `run_command`.
 /// `command`: what the card shows; `check`: what the risk check reads (may hold more forms of it).
 async fn decide_command(host: &dyn Host, rc: &RunCtx, level: Level, who: &str, command: &str, check: &str, summary: &str) -> Decision {
-    let risky = crate::shell::risky(check) || crate::shell::risky(command);
+    let risky = match windows_wrapped_risky(command) {
+        Some(r) => r,
+        None => crate::shell::risky(check) || crate::shell::risky(command),
+    };
     if level != Level::Work {
         // Read-only chats: Codex runs inside its read-only sandbox (no writes, no network); a command that
         // leaves the project or is flagged still asks.
@@ -670,7 +673,7 @@ fn claude_args(level: Level, model: Option<&str>, effort: Option<&str>, session:
     // The chat's scratch folder as a second working folder (its tools still ask BHAI for every use). One `=` form:
     // the option takes several values and must not swallow what follows.
     if let Some(s) = scratch {
-        a.push(format!("--add-dir={}", s.display()));
+        a.push(format!("--add-dir={}", crate::paths::plain(s).display()));
     }
     a
 }
@@ -959,6 +962,10 @@ fn codex_compact_at(window: u64) -> u64 {
 }
 
 fn codex_inner_command(c: &str) -> String {
+    // Windows: Codex runs commands as `"C:\\…\\powershell.exe" -Command "…"` (or pwsh / cmd /c).
+    if let Some((_, inner)) = windows_inner_command(c) {
+        return inner;
+    }
     for sh in ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c ", "bash -lc ", "zsh -lc ", "sh -c "] {
         if let Some(rest) = c.strip_prefix(sh) {
             let r = rest.trim();
@@ -969,6 +976,61 @@ fn codex_inner_command(c: &str) -> String {
         }
     }
     c.to_string()
+}
+
+/// The command inside a Windows shell call: `[path\\]powershell[.exe] [-NoProfile|-NoLogo|-NonInteractive]… -Command <x>`,
+/// same for pwsh, and `cmd[.exe] /c <x>`. None = not one of those. The bool: it is cmd.exe (other quoting rules).
+fn windows_inner_command(c: &str) -> Option<(bool, String)> {
+    let t = c.trim_start();
+    // The program: quoted or not.
+    let (prog, rest) = if let Some(q) = t.strip_prefix('"') {
+        let end = q.find('"')?;
+        (&q[..end], &q[end + 1..])
+    } else {
+        let end = t.find(char::is_whitespace).unwrap_or(t.len());
+        (&t[..end], &t[end..])
+    };
+    let name = prog.rsplit(['\\', '/']).next().unwrap_or(prog).to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let mut rest = rest.trim_start();
+    let is_cmd = name == "cmd";
+    let body = match name {
+        "powershell" | "pwsh" => loop {
+            let (w, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let lw = w.to_ascii_lowercase();
+            if lw == "-command" || lw == "-c" {
+                break after.trim_start();
+            }
+            if matches!(lw.as_str(), "-noprofile" | "-nologo" | "-noninteractive") {
+                rest = after.trim_start();
+                continue;
+            }
+            return None;
+        },
+        "cmd" => {
+            let (w, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if !w.eq_ignore_ascii_case("/c") {
+                return None;
+            }
+            after.trim_start()
+        }
+        _ => return None,
+    };
+    let b = body.trim();
+    if b.len() >= 2 && b.starts_with('"') && b.ends_with('"') {
+        return Some((is_cmd, b[1..b.len() - 1].replace("\\\"", "\"")));
+    }
+    Some((is_cmd, b.to_string()))
+}
+
+/// Windows: whether a command Codex runs through PowerShell/cmd should ask in Auto. The wrapper itself (a known
+/// shell with only harmless options) is not judged, only what it runs; cmd.exe's `%VAR%` and `^` escapes always ask.
+fn windows_wrapped_risky(command: &str) -> Option<bool> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let (is_cmd, inner) = windows_inner_command(command)?;
+    Some(crate::shell::risky(&inner) || (is_cmd && (inner.contains('%') || inner.contains('^'))))
 }
 
 fn codex_command_of(v: &Value) -> String {
@@ -985,7 +1047,7 @@ fn codex_command_of(v: &Value) -> String {
 /// is on (local database, .test sites, the internet). Read only / Plan: nothing writable, no network.
 fn codex_sandbox_policy(level: Level, scratch: Option<&Path>) -> Value {
     if level == Level::Work {
-        let roots: Vec<String> = scratch.map(|s| s.to_string_lossy().to_string()).into_iter().collect();
+        let roots: Vec<String> = scratch.map(|s| crate::paths::plain(s).to_string_lossy().to_string()).into_iter().collect();
         json!({ "type": "workspaceWrite", "writableRoots": roots, "networkAccess": true })
     } else {
         json!({ "type": "readOnly", "networkAccess": false })
@@ -1030,7 +1092,7 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
     args.insert(0, "app-server".to_string());
     let mut p = spawn(ag, root, &args)?;
     let sandbox = if level == Level::Work { "workspace-write" } else { "read-only" };
-    let cwd = root.path().to_string_lossy().to_string();
+    let cwd = root.plain().to_string_lossy().to_string();
     let mut thread_params = json!({ "cwd": cwd, "approvalPolicy": "untrusted", "sandbox": sandbox });
     if let Some(m) = model {
         thread_params["model"] = json!(m);
@@ -1249,7 +1311,7 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
                     // the chat, so the user sees it and can save it. Only a file written in this run: the
                     // path comes from Codex, and an older picture in that folder is not this chat's to show.
                     "imageGeneration" if done => {
-                        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                        let home = agents::home();
                         match item.get("savedPath").and_then(Value::as_str).map(|p| generated_picture(Path::new(p), &home.join(".codex").join("generated_images"), started)) {
                             Some(Ok(data)) => {
                                 let mut a = Message::new(Role::Assistant);
@@ -1451,7 +1513,7 @@ fn gemini_changes(root: &Roots, tc: &Value) -> std::result::Result<Vec<GeminiCha
 #[allow(clippy::too_many_arguments)]
 async fn gemini(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, root: &Roots, level: Level, prompt: &str, pics: &[Pic], model: Option<&str>, effort: Option<&str>, session: Option<&str>) -> Result<Outcome> {
     let mut p = spawn(ag, root, &["acp".to_string(), "--disable-telemetry".to_string()])?;
-    let cwd = root.path().to_string_lossy().to_string();
+    let cwd = root.plain().to_string_lossy().to_string();
     let text = if level == Level::Plan {
         format!("Plan only: look around the project and write a step-by-step plan. Do not change any files or run commands.\n\n{prompt}")
     } else {
@@ -1814,6 +1876,7 @@ mod tests {
         assert!(picture_paths("no pictures here").is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn generated_pictures_come_only_from_the_ai_folder() {
         let d = std::env::temp_dir().join(format!("bhai-genpic-{}", std::process::id()));
@@ -1836,6 +1899,7 @@ mod tests {
     }
 
     /// Sets a file's modification time (as an old picture, or one with a wrong clock, would have).
+    #[cfg(unix)]
     fn set_mtime(p: &Path, t: SystemTime) {
         std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
     }
@@ -1856,6 +1920,7 @@ mod tests {
         assert!(!made_since(at(900_000, 0), since, now));
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_pictures_made_in_this_run_are_copied_into_the_chat() {
         let d = tempfile::tempdir().unwrap();
@@ -1900,6 +1965,7 @@ mod tests {
         assert!(msgs[1].images.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_pipe_named_like_a_picture_is_refused_without_waiting() {
         let d = tempfile::tempdir().unwrap();
@@ -1921,6 +1987,10 @@ mod tests {
     #[test]
     fn codex_shell_wrapper_is_unwrapped() {
         assert_eq!(codex_inner_command("/bin/zsh -lc ls"), "ls");
+        assert_eq!(codex_inner_command("\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Command \"Get-ChildItem\""), "Get-ChildItem");
+        assert_eq!(codex_inner_command("pwsh.exe -NoProfile -Command npm test"), "npm test");
+        assert_eq!(codex_inner_command("cmd.exe /c dir"), "dir");
+        assert_eq!(codex_inner_command("powershell.exe -File x.ps1"), "powershell.exe -File x.ps1");
         assert_eq!(codex_inner_command("/bin/zsh -lc 'touch c.txt'"), "touch c.txt");
         assert_eq!(codex_inner_command("/bin/zsh -lc \"printf 'done' > b.txt\""), "printf 'done' > b.txt");
         assert_eq!(codex_inner_command("git status"), "git status");

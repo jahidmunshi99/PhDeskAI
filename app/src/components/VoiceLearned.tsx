@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { api, errText } from "../lib/api";
+import { onThisComputer } from "../lib/platform";
 
 type Fix = { from: string; to: string; count: number };
 
@@ -36,7 +37,7 @@ export function VoiceLearned({ onError }: { onError: (m: string) => void }) {
         {bnReady === null ? "…" : bnReady ? "ready (used for Bangla speech)" : "not downloaded yet; it is offered the first time you speak Bangla or pick বাংলা"}
       </p>
       <h4 className="small">Learned words</h4>
-      <p className="muted small">When you correct voice text before sending, BHAI remembers the fix and applies it next time. Stays on this Mac.</p>
+      <p className="muted small">When you correct voice text before sending, BHAI remembers the fix and applies it next time. Stays {onThisComputer}.</p>
       {fixes === null ? null : fixes.length === 0 ? (
         <p className="muted small">Nothing learned yet.</p>
       ) : (

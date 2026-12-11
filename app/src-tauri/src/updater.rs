@@ -2,7 +2,11 @@
 //! a check a little after launch and every few hours, a Settings section and a tray item, a banner
 //! when a new version appears. Only GitHub release assets of wpexpertinbd/BHAI are downloaded, into
 //! a private folder; only the file this process downloaded is ever started; nothing installs without
-//! the user's click (macOS: Installer opens the .pkg, which quits BHAI and reopens it).
+//! the user's click. macOS: Installer opens the .pkg, which quits BHAI and reopens it. Windows: the per-user
+//! NSIS `BHAI-X.Y.Z-setup.exe` runs in passive mode (progress only) after BHAI has stopped its engine and
+//! helpers, replaces the app in place and starts it again (`/R`). Linux: BHAI never installs anything; it
+//! says a new version is out and opens the release page (AppImage/.deb are the user's or the package
+//! manager's business).
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -120,6 +124,7 @@ pub(crate) async fn check(app: &tauri::AppHandle, manual: bool) {
     }
     match update::fetch_latest(&running_version()).await {
         Ok(Some(a)) => {
+            let a = for_this_system(a);
             let version = a.version.clone();
             let announce = !manual && prefs().notified != version;
             if announce {
@@ -151,6 +156,26 @@ pub(crate) async fn check(app: &tauri::AppHandle, manual: bool) {
             }
         }
     }
+}
+
+/// What this system may do with a new version. Linux: never an installer, only the release page (the newest
+/// release, where the AppImage and .deb for every CPU are). Windows: only the NSIS `-setup.exe`.
+fn for_this_system(mut a: Available) -> Available {
+    let keep = match std::env::consts::OS {
+        "linux" => false,
+        "windows" => a.asset_name.as_deref().is_some_and(|n| n.to_ascii_lowercase().ends_with("-setup.exe")),
+        _ => true,
+    };
+    if !keep {
+        a.asset_name = None;
+        a.asset_url = None;
+        a.sig_url = None;
+        a.asset_size = 0;
+    }
+    if cfg!(target_os = "linux") {
+        a.page_url = update::RELEASES_PAGE.to_string();
+    }
+    a
 }
 
 fn set_tray_label(app: &tauri::AppHandle, version: Option<&str>) {
@@ -205,6 +230,7 @@ fn private_dir() -> Result<PathBuf, String> {
     bhai_core::store::make_private_dir(&base).map_err(|e| e.to_string())?;
     for _ in 0..8 {
         let dir = base.join(format!("update-{}", bhai_core::new_id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -255,18 +281,34 @@ async fn install(app: &tauri::AppHandle) -> Result<(), String> {
     };
     *DOWNLOADED.lock().unwrap() = Some(path.clone());
     set_view(app, |v| v.status = "ready".into());
-    start(&path)?;
-    // BHAI keeps running while Installer is open; if it is cancelled, the update stays on offer.
-    let a = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        set_view(&a, |v| {
-            if v.status == "ready" {
-                v.status = "available".into();
-            }
+    // Windows: the installer replaces files BHAI and its helpers have open. Everything BHAI started is
+    // stopped first (the model is unloaded the normal way), then the installer starts and BHAI quits.
+    #[cfg(windows)]
+    {
+        crate::stop_helpers(app).await;
+        start(&path)?;
+        let a = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            a.exit(0);
         });
-    });
-    Ok(())
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        start(&path)?;
+        // BHAI keeps running while Installer is open; if it is cancelled, the update stays on offer.
+        let a = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            set_view(&a, |v| {
+                if v.status == "ready" {
+                    v.status = "available".into();
+                }
+            });
+        });
+        Ok(())
+    }
 }
 
 /// Hands the downloaded installer to the system. Only ever the exact file `install` just saved.
@@ -275,8 +317,10 @@ fn start(path: &std::path::Path) -> Result<(), String> {
         return Err("that file was not downloaded by BHAI; refusing to run it".into());
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if !matches!(ext.as_str(), "pkg" | "exe" | "deb" | "rpm") {
-        return Err(format!("{ext} is not an installer"));
+    // Per system: the .pkg on macOS, the NSIS setup .exe on Windows; Linux never installs (see for_this_system).
+    let wanted = if cfg!(target_os = "macos") { "pkg" } else if cfg!(windows) { "exe" } else { "" };
+    if ext.is_empty() || ext != wanted {
+        return Err(format!("{ext} is not an installer for this computer"));
     }
     #[cfg(debug_assertions)]
     if std::env::var_os("BHAI_UPDATE_NO_START").is_some() {
@@ -285,10 +329,13 @@ fn start(path: &std::path::Path) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     std::process::Command::new("/usr/bin/open").arg(path).spawn().map_err(|e| format!("could not open the installer: {e}"))?;
-    #[cfg(target_os = "linux")]
-    std::process::Command::new("/usr/bin/xdg-open").arg(path).spawn().map_err(|e| format!("could not open the installer: {e}"))?;
+    // Tauri's NSIS installer: /P = passive (a progress window, no questions; it closes a BHAI that is still
+    // running), /R = start BHAI again when it is done. Per-user install: no administrator prompt.
     #[cfg(windows)]
-    std::process::Command::new(path).spawn().map_err(|e| format!("could not start the installer: {e}"))?;
+    std::process::Command::new(path).args(["/P", "/R"]).spawn().map_err(|e| format!("could not start the installer: {e}"))?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return Err("BHAI does not install updates on this system; use the download page.".into());
+    #[cfg(any(target_os = "macos", windows))]
     Ok(())
 }
 

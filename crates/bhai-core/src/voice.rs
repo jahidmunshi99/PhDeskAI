@@ -240,16 +240,19 @@ pub async fn prepare_bangla(client: &reqwest::Client, voice_dir: &Path, quantize
     let _ = crate::store::set_private(&f16);
 
     progress(BnStage::Shrink, 0, 1);
-    let child = tokio::process::Command::new(quantize)
-        .arg(&f16)
+    let mut qc = tokio::process::Command::new(quantize);
+    qc.arg(&f16)
         .arg(&small)
         .arg("q5_0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| Error::msg(format!("could not start the Bangla model tool: {e}")))?;
+        .kill_on_drop(true);
+    crate::shell::no_window_tokio(&mut qc);
+    let child = qc.spawn().map_err(|e| Error::msg(format!("could not start the Bangla model tool: {e}")))?;
+    if let Some(pid) = child.id() {
+        crate::shell::adopt(pid);
+    }
     let out = tokio::select! {
         o = tokio::time::timeout(Duration::from_secs(1800), child.wait_with_output()) => match o {
             Ok(o) => o?,
@@ -426,7 +429,11 @@ async fn run_whisper(binary: &Path, model: &Path, file: &Path, lang: &str, promp
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::shell::no_window_tokio(&mut cmd);
     let child = cmd.spawn().map_err(|e| Error::msg(format!("could not start voice input: {e}")))?;
+    if let Some(pid) = child.id() {
+        crate::shell::adopt(pid);
+    }
     let out = tokio::select! {
         o = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()) => match o {
             Ok(o) => o?,

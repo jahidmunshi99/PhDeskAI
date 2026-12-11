@@ -131,6 +131,7 @@ impl Tasks {
         c.env("GIT_PAGER", "cat");
         c.env("PAGER", "cat");
         let mut child = c.spawn().map_err(|e| Error::msg(format!("could not start the shell: {e}")))?;
+        crate::shell::adopt(child.id());
         let task = Arc::new(Task {
             id: crate::new_id().chars().take(8).collect(),
             chat_id: chat_id.to_string(),

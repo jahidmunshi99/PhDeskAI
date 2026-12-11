@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Download, Loader2, Mic, Square, X } from "lucide-react";
 import { api, errText } from "../lib/api";
+import { onThisComputer } from "../lib/platform";
 import { startRecording, type Recorder } from "../lib/voice";
 
 type Phase = "idle" | "recording" | "transcribing";
 type Stage = "download" | "convert" | "shrink" | "check";
 const STAGE: Record<Stage, string> = {
   download: "Downloading the Bangla model from its authors…",
-  convert: "Converting it on this Mac…",
+  convert: `Converting it ${onThisComputer}…`,
   shrink: "Shrinking it…",
   check: "Checking it…",
 };
@@ -155,7 +156,7 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
             <>
               <p className="small muted">
                 {bn.afterText ? "That sounded like Bangla. " : ""}A Bangla-trained speech model understands Bangla far better. BHAI downloads it from its
-                authors (Bengali.AI, {gb(bn.size)}, one time), converts it on this Mac to about 0.5 GB and deletes the original.
+                authors (Bengali.AI, {gb(bn.size)}, one time), converts it {onThisComputer} to about 0.5 GB and deletes the original.
               </p>
               <div className="row">
                 <button className="btn primary sm" onClick={() => void prepareBangla()}>
