@@ -37,6 +37,30 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
 
+/// Older than this, a found memory is listed unticked.
+const FRESH_MS: i64 = 30 * 24 * 3600 * 1000;
+
+/// An IPv4 address, an ssh command or login, or a key/password assignment or private key block.
+fn looks_private(text: &str) -> bool {
+    let low = text.to_lowercase();
+    if ["ssh ", "root@", "-----begin", "password=", "api_key=", "token=", "secret="].iter().any(|w| low.contains(w)) {
+        return true;
+    }
+    // a.b.c.d with every part 0-255 (version numbers like 1.2.3 have three parts).
+    low.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|w| {
+        let p: Vec<&str> = w.trim_matches('.').split('.').collect();
+        p.len() == 4 && p.iter().all(|x| !x.is_empty() && x.len() <= 3 && x.parse::<u16>().is_ok_and(|n| n <= 255))
+    })
+}
+
+fn changed_ms(p: &Path) -> i64 {
+    fs::symlink_metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn fresh(updated: i64) -> bool {
+    updated > 0 && crate::now_ms() - updated < FRESH_MS
+}
+
 fn read_small(p: &Path) -> Option<String> {
     let m = fs::symlink_metadata(p).ok()?;
     if !m.is_file() || m.len() > MAX_FILE {
@@ -97,8 +121,14 @@ pub struct FoundMemory {
     pub description: String,
     pub kind: String,
     pub chars: usize,
-    /// Pre-ticked: one-fact memory files for the scope being imported into. File sections are never pre-ticked.
+    /// Pre-ticked: what fits the scope being imported into and changed in the last 30 days (older notes are often
+    /// outdated: his ~/.claude/memory was last written in June, when it still said ServBay and CWP).
     pub ticked: bool,
+    /// When the file it comes from last changed (ms since 1970; 0 = unknown).
+    pub updated: i64,
+    /// Looks like it holds a server address, an ssh login or a key: never pre-ticked (memory reaches every AI
+    /// that answers in BHAI, outside API providers included).
+    pub private: bool,
     /// What will be saved: one or more (name, text) parts, each within MAX_MEMORY.
     #[serde(skip)]
     pub parts: Vec<(String, String)>,
@@ -129,15 +159,19 @@ fn memory_files(dir: &Path, source: &str, ticked: bool, out: &mut Vec<FoundMemor
         }
         let description = get("description").unwrap_or_default();
         let kind = get("type").unwrap_or_else(|| "note".into());
-        push_found(out, source, &name, &description, &kind, body.trim(), ticked);
+        let updated = changed_ms(&f);
+        push_found(out, source, &name, &description, &kind, body.trim(), ticked && fresh(updated), updated);
     }
 }
 
-fn push_found(out: &mut Vec<FoundMemory>, source: &str, name: &str, description: &str, kind: &str, body: &str, ticked: bool) {
+#[allow(clippy::too_many_arguments)]
+fn push_found(out: &mut Vec<FoundMemory>, source: &str, name: &str, description: &str, kind: &str, body: &str, ticked: bool, updated: i64) {
     let parts = split_parts(name, body);
     if parts.is_empty() || out.len() >= MAX_FOUND {
         return;
     }
+    let private = looks_private(body);
+    let ticked = ticked && !private;
     out.push(FoundMemory {
         id: out.len(),
         source: source.into(),
@@ -146,6 +180,8 @@ fn push_found(out: &mut Vec<FoundMemory>, source: &str, name: &str, description:
         kind: kind.into(),
         chars: body.chars().count(),
         ticked,
+        updated,
+        private,
         part_count: parts.len(),
         parts,
     });
@@ -241,14 +277,34 @@ pub fn sections(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn file_sections(path: &Path, source: &str, prefix: &str, out: &mut Vec<FoundMemory>) {
+fn file_sections(path: &Path, source: &str, prefix: &str, ticked: bool, out: &mut Vec<FoundMemory>) {
     let Some(text) = read_small(path) else { return };
+    let updated = changed_ms(path);
+    let ticked = ticked && fresh(updated);
     for (title, body) in sections(&text) {
         let clean: String = title.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace() || "-—/.,()&'`".contains(*c)).collect();
         let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         let Some(name) = slug(&format!("{prefix} {clean}")) else { continue };
         let body = format!("## {title}\n{body}");
-        push_found(out, source, &name, &clean, "user", &body, false);
+        push_found(out, source, &name, &clean, "user", &body, ticked, updated);
+    }
+}
+
+/// Claude Code's knowledge notes (~/.claude/knowledge/*.md): one item per file, never pre-ticked (they are long
+/// reference files; the user picks the ones they need).
+fn knowledge_files(dir: &Path, source: &str, out: &mut Vec<FoundMemory>) {
+    if !is_real_dir(dir) {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut files: Vec<PathBuf> = rd.flatten().take(MAX_FOUND).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")).collect();
+    files.sort();
+    for f in files {
+        let Some(text) = read_small(&f) else { continue };
+        let Some(stem) = f.file_stem().and_then(|n| n.to_str()) else { continue };
+        let Some(name) = slug(&format!("knowledge {stem}")) else { continue };
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").trim_start_matches('#').trim().to_string();
+        push_found(out, source, &name, &first, "reference", text.trim(), false, changed_ms(&f));
     }
 }
 
@@ -259,9 +315,11 @@ pub fn scan_memory(home: &Path, project_path: Option<&str>) -> Vec<FoundMemory> 
     if let Some(p) = project_path {
         memory_files(&claude.join("projects").join(claude_project_dir(p)).join("memory"), "Claude Code · this project", true, &mut out);
     }
+    // CLAUDE.md first: it holds the user's current standing rules (ticked when importing into global memory).
+    file_sections(&claude.join("CLAUDE.md"), "Claude Code · CLAUDE.md", "claude", project_path.is_none(), &mut out);
     memory_files(&claude.join("memory"), "Claude Code · global memory", project_path.is_none(), &mut out);
-    file_sections(&claude.join("CLAUDE.md"), "Claude Code · CLAUDE.md", "claude", &mut out);
-    file_sections(&home.join(".codex").join("AGENTS.md"), "Codex · AGENTS.md", "codex", &mut out);
+    knowledge_files(&claude.join("knowledge"), "Claude Code · knowledge notes", &mut out);
+    file_sections(&home.join(".codex").join("AGENTS.md"), "Codex · AGENTS.md", "codex", false, &mut out);
     out
 }
 
@@ -301,6 +359,31 @@ mod tests {
         let one = "x".repeat(MAX_MEMORY * 2 + 5);
         let p = split_parts("one", &one);
         assert_eq!(p.iter().map(|(_, t)| t.matches('x').count()).sum::<usize>(), MAX_MEMORY * 2 + 5);
+    }
+
+    #[test]
+    fn old_notes_unticked_claude_md_and_knowledge_listed() {
+        let h = std::env::temp_dir().join(format!("bhai-imp-{}", crate::new_id()));
+        let c = h.join(".claude");
+        fs::create_dir_all(c.join("memory")).unwrap();
+        fs::create_dir_all(c.join("knowledge")).unwrap();
+        fs::write(c.join("CLAUDE.md"), "## Rules\nuse BHServe\n").unwrap();
+        fs::write(c.join("memory/old.md"), "---\nname: old\ndescription: d\n---\nServBay\n").unwrap();
+        fs::write(c.join("memory/new.md"), "---\nname: new\ndescription: d\n---\nBHPanel\n").unwrap();
+        fs::write(c.join("knowledge/whmcs.md"), "# WHMCS traps\nbody\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+        fs::File::options().write(true).open(c.join("memory/old.md")).unwrap().set_modified(old).unwrap();
+        let f = scan_memory(&h, None);
+        let t = |n: &str| f.iter().find(|x| x.name == n).map(|x| x.ticked);
+        assert_eq!(t("claude-rules"), Some(true));
+        assert_eq!(t("new"), Some(true));
+        assert_eq!(t("old"), Some(false));
+        assert_eq!(t("knowledge-whmcs"), Some(false));
+        assert!(f.iter().all(|x| x.updated > 0));
+        assert!(looks_private("server 203.0.113.45 nl") && looks_private("ssh -p 22 x") && !looks_private("llama.cpp v1.1.1 and 2026-12-11"));
+        // Into a project: CLAUDE.md is global rules, so not pre-ticked there.
+        assert!(scan_memory(&h, Some("/p")).iter().all(|x| !x.ticked));
+        fs::remove_dir_all(&h).unwrap();
     }
 
     #[test]

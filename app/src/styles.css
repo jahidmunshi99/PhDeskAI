@@ -851,3 +851,8 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mem-row .mem-on { width: 16px; height: 16px; margin: 0; cursor: pointer; }
 .mem-row.off .mem-text { opacity: 0.5; }
 .mem-count { margin: 4px 0 2px; }
+.mem-count-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 4px 0 2px; }
+.mem-count-row .mem-count { margin: 0; min-width: 0; }
+.mem-bulk { display: flex; gap: 6px; flex-wrap: wrap; }
+.mem-kind.mem-old { color: var(--warn, #b26b00); }
+.btn.danger-text { color: var(--bad); }

@@ -1021,6 +1021,13 @@ fn memory_set_off(state: State<'_, AppState>, scope: String, project_id: Option<
     state.memory.set_off(&what, &scope_of(&scope), p.as_deref(), &name, off).map_err(e2s)
 }
 
+/// "Untick all" / "Tick all" for one list (global or one project's memories or skills).
+#[tauri::command]
+fn memory_set_all_off(state: State<'_, AppState>, scope: String, project_id: Option<String>, what: String, off: bool) -> CmdResult<()> {
+    let p = scope_project(&state, &scope, project_id)?;
+    state.memory.set_all_off(&what, &scope_of(&scope), p.as_deref(), off).map_err(e2s)
+}
+
 #[tauri::command]
 fn memory_save(state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String, description: String, kind: String, body: String) -> CmdResult<String> {
     let p = scope_project(&state, &scope, project_id)?;
@@ -3025,6 +3032,7 @@ pub fn run() {
             memory_list,
             memory_save,
             memory_set_off,
+            memory_set_all_off,
             skill_undo,
             memory_delete,
             memory_undo,

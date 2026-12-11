@@ -301,5 +301,7 @@ export interface FoundMemory {
   kind: string;
   chars: number;
   ticked: boolean;
+  updated: number;
+  private: boolean;
   part_count: number;
 }

@@ -265,6 +265,29 @@ impl MemoryStore {
         write_private(&self.off_path(), serde_json::to_string_pretty(&v)?.as_bytes())
     }
 
+    /// Ticks or unticks every memory (or skill) of one scope in one write.
+    pub fn set_all_off(&self, what: &str, scope: &Scope, project: Option<&str>, off: bool) -> Result<()> {
+        let names: Vec<String> = match what {
+            "memory" => self.memories(scope, project).into_iter().map(|m| m.name).collect(),
+            "skill" => self.skills(scope, project).into_iter().map(|k| k.name).collect(),
+            _ => return Err(Error::msg("bad kind")),
+        };
+        let _g = OFF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self.off_set();
+        for n in names {
+            let key = Self::off_key(what, scope, project, &n);
+            if off {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        }
+        let mut v: Vec<String> = set.into_iter().collect();
+        v.sort();
+        make_private_dir(&self.root.join("memory"))?;
+        write_private(&self.off_path(), serde_json::to_string_pretty(&v)?.as_bytes())
+    }
+
     pub fn memories(&self, scope: &Scope, project: Option<&str>) -> Vec<Memory> {
         let Ok(dir) = self.dir("memory", scope, project) else { return vec![] };
         let offs = self.off_set();
@@ -900,8 +923,9 @@ mod tests {
         fs::write(home.join(".claude/CLAUDE.md"), format!("# Top\n## Rules\nrule one\n## Big\n{}\n", "para text here.\n\n".repeat(400))).unwrap();
         let found = crate::import::scan_memory(&home, None);
         let names: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.ticked, f.part_count)).collect();
-        assert_eq!(names[0], ("feedback-x", true, 1));
-        assert!(found.iter().any(|f| f.name == "claude-rules" && !f.ticked));
+        assert!(names.contains(&("feedback-x", true, 1)));
+        // CLAUDE.md holds the current standing rules: ticked for global memory (his 1/a, 2026-12-11).
+        assert!(found.iter().any(|f| f.name == "claude-rules" && f.ticked));
         let big = found.iter().find(|f| f.name == "claude-big").unwrap();
         assert!(big.part_count > 1);
         let m = MemoryStore::new(&d);

@@ -2,7 +2,17 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Brain, Download, Pencil, Plus, Trash2, Upload, BookOpen } from "lucide-react";
 import { api, errText } from "../lib/api";
 import type { FoundMemory, FoundSkill, MemoryItem, MemScope, Project, SkillItem } from "../lib/types";
-import { Modal } from "./Dialogs";
+import { Confirm, Modal } from "./Dialogs";
+
+/** "3 days ago" / "5 months ago" for an import's last-changed date. */
+function age(ms: number): string {
+  if (!ms) return "";
+  const d = Math.floor((Date.now() - ms) / 86_400_000);
+  if (d < 1) return "today";
+  if (d < 30) return `${d} day${d === 1 ? "" : "s"} ago`;
+  const m = Math.floor(d / 30);
+  return m < 12 ? `${m} month${m === 1 ? "" : "s"} ago` : `${Math.floor(m / 12)} year${m >= 24 ? "s" : ""} ago`;
+}
 
 type Tab = "memory" | "skills";
 type Picker = { what: "skills"; token: string; items: FoundSkill[]; on: Set<number> } | { what: "memory"; token: string; items: FoundMemory[]; on: Set<number> };
@@ -27,6 +37,7 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
   const [edit, setEdit] = useState<Edit | null>(null);
   const [picker, setPicker] = useState<Picker | null>(null);
   const [busy, setBusy] = useState(false);
+  const [askDeleteAll, setAskDeleteAll] = useState(false);
   const scope: MemScope = where ? "project" : "global";
   const pid = where || null;
 
@@ -62,6 +73,34 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
     } catch (e) {
       onError(errText(e));
     }
+    load();
+  }
+
+  /** Tick or untick every memory (or skill) in this list. */
+  async function setAll(on: boolean) {
+    const what = tab === "memory" ? "memory" : "skill";
+    try {
+      await api.memorySetAllOff(scope, pid, what, !on);
+    } catch (e) {
+      onError(errText(e));
+    }
+    load();
+  }
+
+  async function deleteAll() {
+    const names = (tab === "memory" ? mems : skills).map((x) => x.name);
+    let done = 0;
+    for (const n of names) {
+      try {
+        if (tab === "memory") await api.memoryDelete(scope, pid, n);
+        else await api.skillDelete(scope, pid, n);
+        done++;
+      } catch (e) {
+        onError(errText(e));
+        break;
+      }
+    }
+    onToast(`Deleted ${done} ${tab === "memory" ? (done === 1 ? "memory" : "memories") : done === 1 ? "skill" : "skills"}`);
     load();
   }
 
@@ -160,6 +199,16 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
                         {"claude_only" in it && it.claude_only && <span className="mem-kind">Claude only</span>}
                         {"part_count" in it && it.part_count > 1 && <span className="mem-kind">{it.part_count} parts</span>}
                         {"chars" in it && <span className="mem-kind">{it.chars.toLocaleString()} chars</span>}
+                        {"private" in it && it.private && (
+                          <span className="mem-kind mem-old" title="Looks like it holds a server address, an ssh login or a key. Memory reaches every AI that answers in BHAI.">
+                            private?
+                          </span>
+                        )}
+                        {"updated" in it && it.updated > 0 && (
+                          <span className={`mem-kind ${Date.now() - it.updated > 30 * 86_400_000 ? "mem-old" : ""}`} title={new Date(it.updated).toLocaleString()}>
+                            changed {age(it.updated)}
+                          </span>
+                        )}
                       </span>
                       <span className="small muted mem-desc">{it.description || ("place" in it ? it.place : "")}</span>
                     </span>
@@ -262,9 +311,35 @@ export function MemoryDialog({ projects, initialProject, onClose, onError, onToa
             )}
           </div>
           {(tab === "memory" ? mems : skills).length > 0 && (
-            <p className="small muted mem-count">
-              {(tab === "memory" ? mems : skills).filter((x) => !x.off).length} of {(tab === "memory" ? mems : skills).length} in use · untick one to keep it without BHAI using it
-            </p>
+            <div className="mem-count-row">
+              <p className="small muted mem-count">
+                {(tab === "memory" ? mems : skills).filter((x) => !x.off).length} of {(tab === "memory" ? mems : skills).length} in use · untick one to keep it without BHAI using it
+              </p>
+              <span className="mem-bulk">
+                {(tab === "memory" ? mems : skills).some((x) => !x.off) ? (
+                  <button className="btn sm" onClick={() => void setAll(false)}>
+                    Untick all
+                  </button>
+                ) : (
+                  <button className="btn sm" onClick={() => void setAll(true)}>
+                    Tick all
+                  </button>
+                )}
+                <button className="btn sm danger-text" onClick={() => setAskDeleteAll(true)}>
+                  <Trash2 size={13} /> Delete all
+                </button>
+              </span>
+            </div>
+          )}
+          {askDeleteAll && (
+            <Confirm
+              title={tab === "memory" ? "Delete all memories here?" : "Delete all skills here?"}
+              text={`This deletes all ${(tab === "memory" ? mems : skills).length} ${tab === "memory" ? "memories" : "skills"} in ${whereName === "All chats" ? "global memory" : whereName}. It cannot be undone. To only stop using them, Untick all instead.`}
+              action="Delete all"
+              danger
+              onYes={() => void deleteAll()}
+              onClose={() => setAskDeleteAll(false)}
+            />
           )}
           <ul className="mem-list">
             {tab === "memory" && mems.length === 0 && <li className="small muted pad">No memories here yet.</li>}
