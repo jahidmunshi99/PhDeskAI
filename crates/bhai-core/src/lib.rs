@@ -42,6 +42,7 @@ pub mod mac;
 pub mod mail;
 pub mod oauth;
 pub mod mcp;
+pub mod plugins;
 
 pub use reqwest;
 

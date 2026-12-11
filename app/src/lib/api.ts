@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, PluginFound, PluginInstalled, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -68,6 +68,10 @@ export const api = {
   sshKeyDelete: (path: string) => invoke<void>("ssh_key_delete", { path }),
   sshKeyPick: () => invoke<string | null>("ssh_key_pick"),
   serverTest: (name: string) => invoke<string>("server_test", { name }),
+  pluginsList: () => invoke<PluginInstalled[]>("plugins_list"),
+  pluginsScan: (from: "claude" | "folder" | "zip") => invoke<{ token: string; found: PluginFound[] } | null>("plugins_scan", { from }),
+  pluginsInstall: (token: string, plugin: number, ids: number[], scope: MemScope, projectId: string | null) => invoke<PluginInstalled>("plugins_install", { token, plugin, ids, scope, projectId }),
+  pluginsRemove: (name: string) => invoke<void>("plugins_remove", { name }),
   mcpList: () => invoke<McpServer[]>("mcp_list"),
   mcpSave: (form: McpForm) => invoke<string>("mcp_save", { form }),
   mcpDelete: (id: string) => invoke<void>("mcp_delete", { id }),

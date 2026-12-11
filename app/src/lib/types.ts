@@ -221,6 +221,10 @@ export interface McpServer { id: string; name: string; kind: "stdio" | "http"; c
 /** Saving one: a value left empty keeps the stored one for that name (same command / address only). */
 export interface McpForm { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env: [string, string][]; headers: [string, string][]; enabled: boolean; source: string }
 export interface McpFound { name: string; kind: string; detail: string; scope: string }
+/** Plugins: a found plugin (parts unticked until picked) and an installed one. */
+export interface PluginPart { id: number; kind: "skill" | "command" | "connector"; name: string; description: string; claude_only: boolean }
+export interface PluginFound { name: string; version: string; description: string; author: string; skipped: string[]; parts: PluginPart[] }
+export interface PluginInstalled { name: string; version: string; source: string; skills: string[]; connectors: string[]; added: number; scope: MemScope; project: string | null }
 
 /** Claude Code / Codex on this computer (Settings › Other AIs; the model picker lists the signed-in ones). */
 export interface AgentModel { id: string; efforts: string[]; default_effort: string }

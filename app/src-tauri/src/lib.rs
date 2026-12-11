@@ -1649,6 +1649,88 @@ async fn mcp_import_pick(state: State<'_, AppState>, token: String, ids: Vec<usi
     Ok(added)
 }
 
+// ------------------------------------------------------------ plugins
+
+/// The last plugin scan: the window answers with numbers into it.
+static PLUGIN_SCAN: Mutex<Option<(String, Vec<bhai_core::plugins::Found>)>> = Mutex::new(None);
+
+#[derive(Serialize)]
+struct PluginScanView {
+    token: String,
+    found: Vec<bhai_core::plugins::Found>,
+}
+
+fn plugin_scan_view(found: Vec<bhai_core::plugins::Found>) -> PluginScanView {
+    let token = new_id();
+    *PLUGIN_SCAN.lock().unwrap() = Some((token.clone(), found.clone()));
+    PluginScanView { token, found }
+}
+
+#[tauri::command]
+fn plugins_list() -> Vec<bhai_core::plugins::Installed> {
+    bhai_core::plugins::Plugins::new(&data_root()).list()
+}
+
+/// Lists plugins: `from` = "claude" (Claude Code's plugin folder), "folder" (the user picks one) or "zip" (the user
+/// picks a .zip: unpacked zip-slip safe, with size caps, into BHAI's plugin folder). Nothing is imported yet.
+/// None = the picker was cancelled. The window never sends a path.
+#[tauri::command]
+async fn plugins_scan(app: tauri::AppHandle, from: String) -> CmdResult<Option<PluginScanView>> {
+    use tauri_plugin_dialog::DialogExt;
+    let home = dirs::home_dir().ok_or("No home folder.")?;
+    let found = match from.as_str() {
+        "claude" => {
+            // Installed ones only (`cache/` and `synced/`), not every plugin of the marketplace catalogues.
+            let dir = home.join(".claude").join("plugins");
+            tokio::task::spawn_blocking(move || bhai_core::plugins::scan_installed_claude(&dir)).await.map_err(e2s)?
+        }
+        "folder" => {
+            let Some(fp) = app.dialog().file().set_title("Install a plugin: pick its folder").set_directory(&home).blocking_pick_folder() else { return Ok(None) };
+            let dir = fp.into_path().map_err(e2s)?;
+            tokio::task::spawn_blocking(move || bhai_core::plugins::scan(&dir)).await.map_err(e2s)?
+        }
+        "zip" => {
+            let Some(fp) = app.dialog().file().set_title("Install a plugin: pick its .zip").add_filter("Plugin", &["zip"]).set_directory(&home).blocking_pick_file() else { return Ok(None) };
+            let zip = fp.into_path().map_err(e2s)?;
+            tokio::task::spawn_blocking(move || bhai_core::plugins::Plugins::new(&data_root()).unpack(&zip)).await.map_err(e2s)?.map_err(e2s)?
+        }
+        _ => return Err("Unknown place.".into()),
+    };
+    if found.is_empty() {
+        return Err("No plugin found there (a plugin has .claude-plugin/plugin.json).".into());
+    }
+    Ok(Some(plugin_scan_view(found)))
+}
+
+/// Adds the ticked parts of one scanned plugin: skills (and commands as skills) into `scope`, connectors off.
+#[tauri::command]
+async fn plugins_install(state: State<'_, AppState>, token: String, plugin: usize, ids: Vec<usize>, scope: String, project_id: Option<String>) -> CmdResult<bhai_core::plugins::Installed> {
+    let p = scope_project(&state, &scope, project_id)?;
+    let f = {
+        let g = PLUGIN_SCAN.lock().unwrap();
+        let Some((t, found)) = g.as_ref().filter(|(t, _)| *t == token) else { return Err("Scan again: this list is out of date.".into()) };
+        let _ = t;
+        found.get(plugin).cloned().ok_or("That plugin is not in the list.")?
+    };
+    let (mem, hub, sc) = (state.memory.clone(), state.mcp.clone(), scope_of(&scope));
+    tokio::task::spawn_blocking(move || bhai_core::plugins::Plugins::new(&data_root()).install(&f, &ids, &mem, &sc, p.as_deref(), &hub.store, &data_root().join("tmp")))
+        .await
+        .map_err(e2s)?
+        .map_err(e2s)
+}
+
+/// Removes a plugin with everything it added (its skills and connectors).
+#[tauri::command]
+async fn plugins_remove(state: State<'_, AppState>, name: String) -> CmdResult<()> {
+    let (mem, hub) = (state.memory.clone(), state.mcp.clone());
+    let store_hub = hub.clone();
+    let stopped = tokio::task::spawn_blocking(move || bhai_core::plugins::Plugins::new(&data_root()).remove(&name, &mem, &store_hub.store)).await.map_err(e2s)?.map_err(e2s)?;
+    for id in stopped {
+        hub.stop(&id).await;
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------ mail accounts
 
 /// Accounts for Settings › Mail: never the passwords.
@@ -3425,6 +3507,10 @@ pub fn run() {
             servers_list,
             mail_accounts,
             mcp_list,
+            plugins_list,
+            plugins_scan,
+            plugins_install,
+            plugins_remove,
             mcp_save,
             mcp_delete,
             mcp_set_enabled,
