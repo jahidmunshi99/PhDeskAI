@@ -338,9 +338,21 @@ pub async fn run(host: Arc<dyn Host>, client: reqwest::Client, settings: Setting
             }
         }
     }
+    reset_views(&rc).await;
     finish_suggestion(host.as_ref(), &mut chat, from, &rc);
     host.emit(Event::Done);
     chat
+}
+
+/// The view browser_resize set (size, light/dark) ends with the answer, in both browsers (bounded).
+async fn reset_views(rc: &RunCtx) {
+    let pairs = [(rc.browser.clone(), &rc.sites), (rc.chrome.clone(), &rc.chrome_sites)];
+    for (b, sites) in pairs {
+        let set = std::mem::take(&mut sites.lock().unwrap().view_set);
+        if let (true, Some(b)) = (set, b) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), b.set_view(&crate::browser::View::default())).await;
+        }
+    }
 }
 
 /// End of a run: the AI's "what you would send next" line leaves the answer and becomes the chat's suggestion
@@ -1167,6 +1179,7 @@ async fn run_browser(host: &dyn Host, name: &str, args: &str, rc: &RunCtx, root:
     let label = match name {
         "browser_read" => "Read the page",
         "browser_back" => "Back",
+        "browser_resize" => "View",
         "browser_click" | "browser_click_at" => "Click",
         "browser_type" => "Type",
         "browser_fill" => "Fill in",
@@ -1302,6 +1315,22 @@ async fn run_browser(host: &dyn Host, name: &str, args: &str, rc: &RunCtx, root:
                 return ToolOutcome::err(name, summary, e.to_string());
             }
             stoppable!(after(summary.clone(), turn), summary.clone()).unwrap_or_else(|e| ToolOutcome::err(name, summary, e.to_string()))
+        }
+        "browser_resize" => {
+            // Only the view changes (size, light/dark): no card. Undone when the answer ends.
+            let v = match br::View::from_args(&args) {
+                Ok(v) => v,
+                Err(e) => return ToolOutcome::err(name, format!("View {wh}"), e.to_string()),
+            };
+            let summary = format!("View {wh}: {}", v.describe());
+            match stoppable!(b.set_view(&v), summary.clone()) {
+                Ok(now) => {
+                    sites.lock().unwrap().view_set = !v.is_default();
+                    let text = format!("The page is now shown at {now}. Take a browser_screenshot to look at it.");
+                    ToolOutcome::ok(name, format!("View {wh}: {now}"), text.clone(), text)
+                }
+                Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+            }
         }
         "browser_read" => {
             let url = b.current_url();

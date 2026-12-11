@@ -5,7 +5,7 @@ import { Download, Folder, FolderOpen, MessageSquare, PanelLeft, PanelLeftOpen, 
 import { ModelsDialog } from "./components/Models";
 import { UpdateBanner } from "./components/Updates";
 import { UsageDialog, UsageStrip } from "./components/Usage";
-import { BrowserPane } from "./components/BrowserPane";
+import { BrowserPane, type PanelPos } from "./components/BrowserPane";
 import { ChangesPanel, FilesPanel, PanelHead, PanelLauncher, TasksPanel, chatChanges, panelForKey } from "./components/Panels";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { SideChat } from "./components/SideChat";
@@ -81,13 +81,28 @@ export default function App() {
   const [browserW, setBrowserW] = useState(() => savedW("bhai.browserW", 560));
   const [resizing, setResizing] = useState(false);
   const [winW, setWinW] = useState(() => window.innerWidth);
+  const [winH, setWinH] = useState(() => window.innerHeight);
   useEffect(() => {
-    const on = () => setWinW(window.innerWidth);
+    const on = () => {
+      setWinW(window.innerWidth);
+      setWinH(window.innerHeight);
+    };
     window.addEventListener("resize", on);
     return () => window.removeEventListener("resize", on);
   }, []);
   useEffect(() => localStorage.setItem("bhai.sideW", String(sideW)), [sideW]);
   useEffect(() => localStorage.setItem("bhai.browserW", String(browserW)), [browserW]);
+  // Where the side panel sits (browser menu › Move to…), its height at the bottom, and Expand (fills the window).
+  const [panelPos, setPanelPos] = useState<PanelPos>(() => {
+    const p = localStorage.getItem("bhai.panelPos");
+    return p === "left" || p === "bottom" ? p : "right";
+  });
+  const [browserH, setBrowserH] = useState(() => savedW("bhai.browserH", 360));
+  const [expanded, setExpanded] = useState(false);
+  const expandedRef = useRef(false);
+  expandedRef.current = expanded;
+  useEffect(() => localStorage.setItem("bhai.panelPos", panelPos), [panelPos]);
+  useEffect(() => localStorage.setItem("bhai.browserH", String(browserH)), [browserH]);
   const toggleSide = () =>
     setSideCollapsed((c) => {
       localStorage.setItem("bhai.sidebar", c ? "expanded" : "collapsed");
@@ -322,6 +337,17 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key === "." && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setPanelRaw((o) => (o ? null : lastPanel()));
+      }
+      // ⇧⌘\ makes the side panel fill the window (and back); Esc also brings it back.
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === "\\" || e.key === "|" || e.code === "Backslash")) {
+        e.preventDefault();
+        setExpanded((x) => !x);
+        return;
+      }
+      if (e.key === "Escape" && expandedRef.current && !document.querySelector(".modal-backdrop")) {
+        e.preventDefault();
+        setExpanded(false);
+        return;
       }
       const pk = panelForKey(e);
       if (pk) {
@@ -962,12 +988,13 @@ export default function App() {
 
   return (
     <div
-      className={`app ${narrow ? "narrow" : ""}`}
+      className={`app ${narrow ? "narrow" : ""}${!narrow && browserOpen ? ` panel-${panelPos}` : ""}${browserOpen && expanded ? " panel-expanded" : ""}`}
       style={
         {
           // The chat keeps at least 380 px: the panels shrink to fit a smaller window.
-          "--side-w": `${Math.min(sideW, Math.max(200, winW - 380 - (browserOpen ? 320 : 0)))}px`,
+          "--side-w": `${Math.min(sideW, Math.max(200, winW - 380 - (browserOpen && panelPos !== "bottom" ? 320 : 0)))}px`,
           "--browser-w": `${Math.min(browserW, Math.max(320, winW - 380 - (sideCollapsed ? 0 : Math.min(sideW, 480))))}px`,
+          "--browser-h": `${Math.min(browserH, Math.max(200, winH - 260))}px`,
         } as React.CSSProperties
       }
     >
@@ -1342,12 +1369,23 @@ export default function App() {
           </>
         )}
       </main>
-      {browserOpen && !narrow && (
-        <Splitter side="right" label="Resize browser" width={browserW} min={320} max={Math.max(320, winW - 380 - (sideCollapsed ? 0 : Math.min(sideW, 480)))} reset={560} onChange={setBrowserW} onDrag={setResizing} />
+      {browserOpen && !narrow && !expanded && panelPos !== "bottom" && (
+        <Splitter side={panelPos === "left" ? "left" : "right"} label="Resize side panel" width={browserW} min={320} max={Math.max(320, winW - 380 - (sideCollapsed ? 0 : Math.min(sideW, 480)))} reset={560} onChange={setBrowserW} onDrag={setResizing} />
+      )}
+      {browserOpen && !narrow && !expanded && panelPos === "bottom" && (
+        <Splitter side="bottom" label="Resize side panel" width={browserH} min={200} max={Math.max(200, winH - 260)} reset={360} onChange={setBrowserH} onDrag={setResizing} />
       )}
       {panel === "browser" && (
         <BrowserPane
           suspended={!!dialog || drawer || resizing}
+          pos={panelPos}
+          onPos={(p) => {
+            setPanelPos(p);
+            setExpanded(false);
+          }}
+          expanded={expanded}
+          onExpand={setExpanded}
+          canPlace={!narrow}
           onHide={() => setPanel(null)}
           onMenu={() => setPanel("menu")}
           onError={showError}

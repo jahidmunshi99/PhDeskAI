@@ -2956,6 +2956,15 @@ fn browser_open_external(app: tauri::AppHandle) -> CmdResult<()> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// The user's pick in the browser menu: page size and light/dark (sizes are checked like the AI's).
+#[tauri::command]
+fn browser_set_view(app: tauri::AppHandle, view: bhai_core::browser::View) -> CmdResult<()> {
+    let args = serde_json::json!({ "width": view.width, "height": view.height, "color_scheme": view.scheme });
+    let v = bhai_core::browser::View::from_args(&args).map_err(e2s)?;
+    app.state::<Arc<browser_host::BrowserHost>>().set_user_view(v);
+    Ok(())
+}
+
 #[tauri::command]
 fn browser_close_others(app: tauri::AppHandle) {
     app.state::<Arc<browser_host::BrowserHost>>().close_others();
@@ -3654,6 +3663,7 @@ pub fn run() {
             browser_close_tab,
             browser_open_external,
             browser_close_others,
+            browser_set_view,
             browser_clear_data,
             browser_state
         ]))

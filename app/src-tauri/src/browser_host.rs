@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhai_core::browser::{BoxFut, Browser};
+use bhai_core::browser::{BoxFut, Browser, View};
 use bhai_core::{Error, Result};
 use serde::Serialize;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
@@ -44,6 +44,10 @@ pub struct BrowserState {
     pub loading: bool,
     pub tabs: Vec<TabInfo>,
     pub active: Option<u32>,
+    /// How the page is shown now (the AI's browser_resize wins over the user's size menu while it lasts).
+    pub view: View,
+    /// The user's own pick in the panel's size menu.
+    pub user_view: View,
 }
 
 /// One tab: its web view and its load counters.
@@ -78,6 +82,10 @@ pub struct BrowserHost {
     /// Windows: the page views stay hidden while the screenshot overlay covers BHAI's window (a native page
     /// view would sit on top of it).
     held_back: AtomicBool,
+    /// Set by the AI (browser_resize), cleared when its answer ends.
+    ai_view: Mutex<View>,
+    /// Set by the user in the panel's size menu.
+    user_view: Mutex<View>,
 }
 
 fn allowed_scheme(u: &Url) -> bool {
@@ -119,7 +127,35 @@ impl BrowserHost {
             user_origins: Mutex::new(Default::default()),
             notes: Arc::new(Mutex::new(Vec::new())),
             held_back: AtomicBool::new(false),
+            ai_view: Mutex::new(View::default()),
+            user_view: Mutex::new(View::default()),
         })
+    }
+
+    /// The view in effect: the AI's while it set one, else the user's.
+    fn effective_view(&self) -> View {
+        let ai = self.ai_view.lock().unwrap().clone();
+        if ai.is_default() { self.user_view.lock().unwrap().clone() } else { ai }
+    }
+
+    /// The user's pick in the panel's size menu (Mobile / Tablet / Desktop / Custom, light / dark).
+    pub fn set_user_view(&self, v: View) {
+        *self.user_view.lock().unwrap() = v;
+        self.apply_view();
+    }
+
+    /// Re-places the active tab and sets light/dark on every tab.
+    fn apply_view(&self) {
+        let v = self.effective_view();
+        let rect = *self.rect.lock().unwrap();
+        let active = *self.active.lock().unwrap();
+        for t in self.tabs.lock().unwrap().iter() {
+            set_scheme(&t.view, v.scheme.as_deref());
+            if Some(t.id) == active {
+                self.place(&t.view, rect);
+            }
+        }
+        BrowserHost::emit_state(&self.app);
     }
 
     fn active_tab(&self) -> Option<Tab> {
@@ -138,6 +174,8 @@ impl BrowserHost {
             loading: cur.map(|t| t.loading.load(Ordering::SeqCst)).unwrap_or(false),
             tabs: tabs.iter().map(|t| TabInfo { id: t.id, title: t.title.lock().unwrap().clone(), url: t.url() }).collect(),
             active,
+            view: self.effective_view(),
+            user_view: self.user_view.lock().unwrap().clone(),
         }
     }
 
@@ -219,6 +257,13 @@ impl BrowserHost {
                     PageLoadEvent::Finished => {
                         g2.store(false, Ordering::SeqCst);
                         l2.fetch_add(1, Ordering::SeqCst);
+                        // Linux sets light/dark with a page script: every new page needs it again.
+                        #[cfg(target_os = "linux")]
+                        if let Some(h) = app.try_state::<Arc<BrowserHost>>() {
+                            if let Some(s) = h.effective_view().scheme {
+                                set_scheme(&wv, Some(&s));
+                            }
+                        }
                         let (title, app) = (t2.clone(), app.clone());
                         let _ = wv.eval_with_callback("document.title", move |t| {
                             *title.lock().unwrap() = serde_json::from_str::<String>(&t).unwrap_or_default();
@@ -232,6 +277,9 @@ impl BrowserHost {
         let r = self.rect.lock().unwrap().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, vh: 0.0 });
         let (ox, oy) = self.origin(r.vh);
         let v = win.add_child(b, LogicalPosition::new(r.x + ox, r.y + oy), LogicalSize::new(r.w.max(1.0), r.h.max(1.0))).map_err(|e| Error::msg(format!("could not open the browser: {e}")))?;
+        if let Some(s) = self.effective_view().scheme {
+            set_scheme(&v, Some(&s));
+        }
         let tab = Tab { id, view: v, loads, loading, title };
         self.tabs.lock().unwrap().push(tab.clone());
         Ok(tab)
@@ -286,8 +334,20 @@ impl BrowserHost {
         match rect {
             Some(r) if r.w >= 1.0 && r.h >= 1.0 => {
                 let (ox, oy) = self.origin(r.vh);
-                let _ = v.set_position(LogicalPosition::new(r.x + ox, r.y + oy));
-                let _ = v.set_size(LogicalSize::new(r.w, r.h));
+                // A chosen size is drawn scaled to fit the panel (centred, top-aligned): the view gets the fitted
+                // box and the page zoom makes its CSS viewport exactly width × height.
+                let (x, w, h, zoom) = match self.effective_view() {
+                    View { width: Some(cw), height: Some(ch), .. } => {
+                        let (cw, ch) = (cw as f64, ch as f64);
+                        let s = (r.w / cw).min(r.h / ch).min(1.0);
+                        let (w, h) = ((cw * s).max(1.0), (ch * s).max(1.0));
+                        (r.x + (r.w - w) / 2.0, w, h, s)
+                    }
+                    _ => (r.x, r.w, r.h, 1.0),
+                };
+                let _ = v.set_position(LogicalPosition::new(x + ox, r.y + oy));
+                let _ = v.set_size(LogicalSize::new(w, h));
+                let _ = v.set_zoom(zoom);
                 let _ = v.show();
             }
             _ => {
@@ -425,7 +485,97 @@ impl BrowserHost {
     }
 }
 
+/// Light or dark (`prefers-color-scheme`) for one page view; None = the system's.
+#[cfg(target_os = "macos")]
+fn set_scheme(view: &Webview, scheme: Option<&str>) {
+    let scheme = scheme.map(str::to_string);
+    let _ = view.with_webview(move |pw| {
+        use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+        use objc2_web_kit::WKWebView;
+        let wk = pw.inner() as *const WKWebView;
+        let Some(wk) = (unsafe { wk.as_ref() }) else { return };
+        // A view's own appearance is what WebKit reports as prefers-color-scheme.
+        let look = match scheme.as_deref() {
+            Some("dark") => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+            Some("light") => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+            _ => None,
+        };
+        wk.setAppearance(look.as_deref());
+    });
+}
+
+/// Windows: WebView2's preferred colour scheme of the browser's profile (BHAI's browser has its own data folder).
+#[cfg(windows)]
+fn set_scheme(view: &Webview, scheme: Option<&str>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_13, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    };
+    use windows::core::Interface;
+    let value = match scheme {
+        Some("dark") => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        Some("light") => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    };
+    let _ = view.with_webview(move |pw| {
+        let _ = (|| -> windows::core::Result<()> {
+            let core = unsafe { pw.controller().CoreWebView2()? };
+            let c13: ICoreWebView2_13 = core.cast()?;
+            let profile = unsafe { c13.Profile()? };
+            unsafe { profile.SetPreferredColorScheme(value) }
+        })();
+    });
+}
+
+/// Linux: WebKitGTK has no per-view setting, so a page script switches the page's colour-scheme media rules and
+/// `matchMedia`, and puts the originals back for "system". Stylesheets of other sites cannot be read by a page
+/// script: those keep the system's choice.
+#[cfg(target_os = "linux")]
+fn set_scheme(view: &Webview, scheme: Option<&str>) {
+    let want = match scheme {
+        Some("dark") => "\"dark\"",
+        Some("light") => "\"light\"",
+        _ => "null",
+    };
+    let _ = view.eval(SCHEME_JS.replace("__WANT__", want));
+}
+
+#[cfg(target_os = "linux")]
+const SCHEME_JS: &str = r#"(() => {
+  const want = __WANT__;
+  const st = window.__bhaiScheme || (window.__bhaiScheme = { orig: new WeakMap(), mm: window.matchMedia.bind(window) });
+  const swap = (text) => text.replace(/\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)/gi, (_, s) => (s.toLowerCase() === want ? "(min-width: 0px)" : "(max-width: 0px)"));
+  const walk = (rules) => {
+    for (const r of rules) {
+      if (r.media && r.cssRules) {
+        if (!st.orig.has(r)) st.orig.set(r, r.media.mediaText);
+        const o = st.orig.get(r);
+        if (/prefers-color-scheme/i.test(o)) r.media.mediaText = want ? swap(o) : o;
+      }
+      if (r.cssRules) walk(r.cssRules);
+    }
+  };
+  for (const s of document.styleSheets) { try { walk(s.cssRules); } catch (e) {} }
+  window.matchMedia = want ? (q) => st.mm(swap(String(q))) : st.mm;
+  document.documentElement.style.colorScheme = want || "";
+})()"#;
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+fn set_scheme(_view: &Webview, _scheme: Option<&str>) {}
+
 impl Browser for BrowserHost {
+    fn set_view<'a>(&'a self, v: &'a View) -> BoxFut<'a, String> {
+        Box::pin(async move {
+            *self.ai_view.lock().unwrap() = v.clone();
+            if !v.is_default() {
+                self.reveal();
+            }
+            self.apply_view();
+            // Give the page a moment to lay itself out at the new size.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(self.effective_view().describe())
+        })
+    }
+
     fn navigate<'a>(&'a self, url: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
             let (url, _) = bhai_core::browser::check_url(url)?;

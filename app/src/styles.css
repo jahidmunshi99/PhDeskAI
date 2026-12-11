@@ -491,6 +491,23 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .browser-addr { flex: 1; min-width: 0; height: 32px; margin: 0 4px; padding: 0 10px; border: 1px solid transparent; border-radius: 8px; background: var(--bg-3); color: var(--fg); font: inherit; font-size: 13px; outline: none; text-overflow: ellipsis; }
 .browser-addr:focus { border-color: color-mix(in srgb, var(--fg) 28%, transparent); background: var(--bg); }
 .browser-page { flex: 1; min-height: 0; position: relative; }
+/* Side panel placement (browser menu › Move panel to / Expand). Only in a wide window: narrow = drawer. */
+.app.panel-left > .main { order: 3; }
+.app.panel-left > .splitter { order: 2; }
+.app.panel-left > .browser-pane { border-left: 0; border-right: 1px solid var(--line); }
+.app.panel-bottom { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto var(--browser-h, 360px); }
+.app.panel-bottom > .side-wrap { grid-column: 1; grid-row: 1 / -1; }
+.app.panel-bottom > .main { grid-column: 2; grid-row: 1; min-height: 0; }
+.app.panel-bottom > .splitter { grid-column: 2; grid-row: 2; }
+.app.panel-bottom > .browser-pane { grid-column: 2; grid-row: 3; width: auto; border-left: 0; border-top: 1px solid var(--line); min-height: 0; }
+.splitter-bottom { width: auto; height: 9px; margin: -4px 0; cursor: row-resize; }
+.splitter-bottom::after { top: 4px; bottom: auto; left: 0; right: 0; width: auto; height: 1px; }
+.splitter-bottom:hover::after, .splitter-bottom:focus-visible::after, body.resizing .splitter-bottom::after { top: 3.5px; left: 0; width: auto; height: 2px; }
+.app.panel-expanded > .browser-pane { position: fixed; inset: 0; width: auto; z-index: 30; border: 0; }
+.browser-custom { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.browser-custom .input { width: 84px; min-height: 36px; }
+.browser-viewnote { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 10px; border-bottom: 1px solid var(--line); min-width: 0; }
+.browser-viewnote > span { min-width: 0; overflow-wrap: anywhere; }
 .browser-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--fg-2); }
 .browser-empty p { margin: 0; max-width: 340px; }
 .topbar-end { margin-left: auto; flex-shrink: 0; }
@@ -908,3 +925,4 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mcp-log { max-height: 200px; overflow: auto; position: relative; }
 .mcp-add { justify-content: flex-start; }
 .plugin-found { display: grid; gap: 2px; padding: 6px 0; border-bottom: 1px solid var(--line, rgba(127,127,127,.15)); min-width: 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

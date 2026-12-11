@@ -160,7 +160,9 @@ export interface UsageSummary {
   daily: [string, UsageTotals][]; monthly: [string, UsageTotals][]; yearly: [string, UsageTotals][]; first_day: string | null;
 }
 export interface BrowserTab { id: number; title: string; url: string }
-export interface BrowserState { open: boolean; url: string; title: string; loading: boolean; tabs: BrowserTab[]; active: number | null }
+/** How the browser shows the page: a size (CSS px) and light/dark; empty = normal. */
+export interface PageView { width?: number; height?: number; scheme?: "light" | "dark" }
+export interface BrowserState { open: boolean; url: string; title: string; loading: boolean; tabs: BrowserTab[]; active: number | null; view: PageView; user_view: PageView }
 
 /** Live state of a chat that is answering (kept per chat, so switching chats loses nothing). */
 export interface LiveRun {

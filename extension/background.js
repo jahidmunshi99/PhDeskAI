@@ -183,6 +183,7 @@ async function run(m) {
     else if (m.op === "back") p = back();
     else if (m.op === "eval") p = evaluate(String(m.js || ""), !!m.quick, m.page === true);
     else if (m.op === "screenshot") p = screenshot();
+    else if (m.op === "view") p = setView(m);
     else if (m.op === "input") p = input(m, ctx);
     else if (m.op === "upload") p = upload(m);
     else if (m.op === "dialog") p = answerDialog(m);
@@ -446,6 +447,25 @@ async function evaluate(js, quick = false, page = false) {
   if (quick) return r.result?.value ?? null;
   await settle();
   return r.result?.value ?? null;
+}
+
+// browser_resize: a phone / tablet / custom size and light or dark colours, in the BHAI tab only (DevTools
+// emulation; nothing else in Chrome changes). No width = Chrome's own size; no scheme = the system's.
+async function setView(m) {
+  await ensureTab(false);
+  const w = Number(m.width) || 0;
+  const h = Number(m.height) || 0;
+  if (w >= 200 && w <= 3840 && h >= 200 && h <= 4000) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 0, mobile: w < 768 });
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: w < 768 });
+  } else {
+    await cdp("Emulation.clearDeviceMetricsOverride", {});
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+  }
+  const scheme = m.scheme === "dark" || m.scheme === "light" ? m.scheme : "";
+  await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+  await sleep(300);
+  return null;
 }
 
 // A picture of the visible part of the BHAI tab (JPEG, base64). A tab Chrome is not drawing (another tab in

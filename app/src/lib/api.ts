@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, PluginFound, PluginInstalled, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, PluginFound, PluginInstalled, PageView, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -172,6 +172,7 @@ export const api = {
   browserSaveScreenshot: () => invoke<boolean>("browser_save_screenshot"),
   browserOpenExternal: () => invoke<void>("browser_open_external"),
   browserCloseOthers: () => invoke<void>("browser_close_others"),
+  browserSetView: (view: PageView) => invoke<void>("browser_set_view", { view }),
   browserClearData: () => invoke<void>("browser_clear_data"),
   browserNewTab: () => invoke<void>("browser_new_tab"),
   browserSelectTab: (id: number) => invoke<void>("browser_select_tab", { id }),

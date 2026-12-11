@@ -400,6 +400,20 @@ impl Browser for ChromeLink {
         self.state.lock().unwrap().connected
     }
 
+    /// Chrome's own device and colour-scheme emulation (DevTools Emulation), in BHAI's tab only.
+    fn set_view<'a>(&'a self, v: &'a bhai_core::browser::View) -> BoxFut<'a, String> {
+        Box::pin(async move {
+            let r = self.request(json!({ "op": "view", "width": v.width, "height": v.height, "scheme": v.scheme })).await;
+            match r {
+                Ok(_) => Ok(v.describe()),
+                Err(e) if e.to_string().contains("unknown request") => {
+                    Err(Error::msg("the Chrome extension is too old for this: Settings › AI browser › Set up Chrome…, then Reload it in chrome://extensions"))
+                }
+                Err(e) => Err(e),
+            }
+        })
+    }
+
     fn screenshot(&self) -> BoxFut<'_, (Vec<u8>, Option<(f64, f64)>)> {
         Box::pin(async move {
             use base64::Engine;

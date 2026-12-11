@@ -1,6 +1,6 @@
 import { useRef } from "react";
 
-/** A drag handle on a panel's edge. "left" panels grow when dragged right, "right" panels when dragged left.
+/** A drag handle on a panel's edge. "left" panels grow when dragged right, "right" panels when dragged left, "bottom" panels when dragged up.
  *  Double-click resets; arrow keys move it 16 px for keyboard users. */
 export function Splitter({
   side,
@@ -12,7 +12,7 @@ export function Splitter({
   onDrag,
   label,
 }: {
-  side: "left" | "right";
+  side: "left" | "right" | "bottom";
   width: number;
   min: number;
   max: number;
@@ -27,7 +27,7 @@ export function Splitter({
     <div
       className={`splitter splitter-${side}`}
       role="separator"
-      aria-orientation="vertical"
+      aria-orientation={side === "bottom" ? "horizontal" : "vertical"}
       aria-label={label}
       aria-valuenow={width}
       aria-valuemin={min}
@@ -38,14 +38,14 @@ export function Splitter({
         if (e.button !== 0) return;
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
-        start.current = { x: e.clientX, w: width };
+        start.current = { x: side === "bottom" ? e.clientY : e.clientX, w: width };
         document.body.classList.add("resizing");
         onDrag(true);
       }}
       onPointerMove={(e) => {
         const s = start.current;
         if (!s) return;
-        const dx = e.clientX - s.x;
+        const dx = (side === "bottom" ? e.clientY : e.clientX) - s.x;
         onChange(clamp(side === "left" ? s.w + dx : s.w - dx));
       }}
       onPointerUp={(e) => {
@@ -62,7 +62,7 @@ export function Splitter({
       }}
       onDoubleClick={() => onChange(clamp(reset))}
       onKeyDown={(e) => {
-        const step = e.key === "ArrowLeft" ? -16 : e.key === "ArrowRight" ? 16 : 0;
+        const step = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -16 : e.key === "ArrowRight" || e.key === "ArrowDown" ? 16 : 0;
         if (!step) return;
         e.preventDefault();
         onChange(clamp(side === "left" ? width + step : width - step));

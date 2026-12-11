@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{Error, Result};
@@ -112,6 +112,12 @@ pub trait Browser: Send + Sync {
     fn take_notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Shows the page at a size (CSS pixels) and/or light or dark colours (`prefers-color-scheme`), or back to
+    /// normal (`View::default()`). The built-in panel scales the page to fit; the user's Chrome emulates it in
+    /// BHAI's tab only. Returns a short line of what is now in effect.
+    fn set_view<'a>(&'a self, _v: &'a View) -> BoxFut<'a, String> {
+        Box::pin(async { Err(Error::msg("this browser cannot change its view size")) })
+    }
     /// Puts files into the file field `id` of the last read (fingerprint `fp`). `files` = BHAI's private
     /// copies from `stage_uploads` (`path` and `sha256` are the copy's), never the project's own files.
     fn upload<'a>(&'a self, id: u32, tok: &'a str, fp: &'a str, files: &'a [UploadFile]) -> BoxFut<'a, ()> {
@@ -138,6 +144,74 @@ pub fn input_in_page<'a, B: Browser + ?Sized>(b: &'a B, ev: &'a Input) -> BoxFut
 /// they are refused, not used with fewer checks. Keep it equal to extension/manifest.json's version
 /// whenever the extension's part of a check changes.
 pub const MIN_EXTENSION: &str = "0.3.1";
+
+/// How the page is shown (browser_resize, the panel's size menu). None = the browser's own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// "light" | "dark"
+    pub scheme: Option<String>,
+}
+
+impl View {
+    pub fn is_default(&self) -> bool {
+        *self == View::default()
+    }
+
+    /// "375×812, dark" / "normal size, light" / "normal".
+    pub fn describe(&self) -> String {
+        let size = match (self.width, self.height) {
+            (Some(w), Some(h)) => format!("{w}×{h}"),
+            (Some(w), None) => format!("{w} wide"),
+            _ => "normal size".into(),
+        };
+        match &self.scheme {
+            Some(s) => format!("{size}, {s}"),
+            None if self.width.is_none() => "normal".into(),
+            None => size,
+        }
+    }
+
+    /// From browser_resize's arguments. Sizes are kept to 200–3840 × 200–4000.
+    pub fn from_args(args: &Value) -> Result<View> {
+        let num = |k: &str| args.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).map(|n| n.round() as i64);
+        let (mut w, mut h) = match args.get("preset").and_then(Value::as_str) {
+            Some("mobile") => (Some(375), Some(812)),
+            Some("tablet") => (Some(768), Some(1024)),
+            Some("desktop") | None => (None, None),
+            Some(p) => return Err(Error::msg(format!("unknown preset {p}: mobile, tablet or desktop"))),
+        };
+        if let Some(n) = num("width") {
+            w = Some(n);
+        }
+        if let Some(n) = num("height") {
+            h = Some(n);
+        }
+        if let Some(n) = w {
+            if !(200..=3840).contains(&n) {
+                return Err(Error::msg("width must be 200–3840"));
+            }
+        }
+        if let Some(n) = h {
+            if !(200..=4000).contains(&n) {
+                return Err(Error::msg("height must be 200–4000"));
+            }
+        }
+        if w.is_none() && h.is_some() {
+            return Err(Error::msg("a height needs a width"));
+        }
+        let scheme = match args.get("color_scheme").and_then(Value::as_str) {
+            Some("light") => Some("light".to_string()),
+            Some("dark") => Some("dark".to_string()),
+            None | Some("default") | Some("") => None,
+            Some(s) => return Err(Error::msg(format!("unknown color_scheme {s}: light, dark or default"))),
+        };
+        // A width alone gets a phone-ish or screen-ish height.
+        let h = h.or(w.map(|w| if w < 768 { 812 } else if w < 1200 { 1024 } else { 900 }));
+        Ok(View { width: w.map(|n| n as u32), height: h.map(|n| n as u32), scheme })
+    }
+}
 /// What the user is told when their extension is older.
 pub const OLD_EXTENSION: &str = "The BHAI for Chrome extension in your Chrome is older than this BHAI, so BHAI will not use it. \
 In BHAI open Settings \u{203a} AI browser and click \u{201c}Set up again\u{201d}, then open chrome://extensions in Chrome and press Reload on \u{201c}BHAI for Chrome\u{201d}.";
@@ -362,6 +436,8 @@ pub struct SiteState {
     pub mail: HashSet<String>,
     /// Connectors whose reading tools the user allowed in this chat (id|transport).
     pub mcp: HashSet<String>,
+    /// browser_resize changed the view in this answer: put back when it ends.
+    pub view_set: bool,
     /// Sites (origins) where the user allowed scripts in this chat ("Allow scripts on this site in this chat"):
     /// browser_eval runs there without a card; each run still shows as a step with its code.
     pub scripts: HashSet<String>,
@@ -438,6 +514,12 @@ Rules for all browser tools: never solve a CAPTCHA (ask the user to do it, then 
             json!({"for":{"type":"string","enum":["text","gone","selector","url","load"]},"value":{"type":"string"},
                 "timeout":{"type":"number","description":"Seconds, at most 30. Default 10."}}), &["for"]),
         tool("browser_back", "Go back to the previous page.", json!({}), &[]),
+        tool("browser_resize",
+            "Show the page at a phone, tablet or custom size and/or in light or dark colours, to check a responsive layout or dark mode (then browser_screenshot). No approval needed: it only changes the view. preset desktop with no color_scheme = back to normal; the view goes back to normal by itself when your answer ends.",
+            json!({"preset":{"type":"string","enum":["mobile","tablet","desktop"],"description":"mobile = 375×812, tablet = 768×1024, desktop = the browser's own size."},
+                "width":{"type":"integer","description":"Custom width in CSS pixels (200–3840); overrides the preset."},
+                "height":{"type":"integer","description":"Custom height (200–4000)."},
+                "color_scheme":{"type":"string","enum":["light","dark","default"],"description":"The page's prefers-color-scheme. default = the system's."}}), &[]),
         tool("browser_tabs",
             "BHAI's browser tabs: list them, switch to one (the other tools then work in it) or close one. A link that opens a new tab is reported after the click; switch to it to use it. Only tabs BHAI opened.",
             json!({"action":{"type":"string","enum":["list","switch","close"]},"tab":{"type":"integer","description":"Tab id from the list (switch, close)."}}), &["action"]),
@@ -2439,6 +2521,23 @@ pub fn describe_spot(d: &Described) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn views_parse_and_stay_in_range() {
+        let v = View::from_args(&json!({"preset": "mobile", "color_scheme": "dark"})).unwrap();
+        assert_eq!((v.width, v.height, v.scheme.as_deref()), (Some(375), Some(812), Some("dark")));
+        assert_eq!(v.describe(), "375×812, dark");
+        let d = View::from_args(&json!({"preset": "desktop"})).unwrap();
+        assert!(d.is_default() && d.describe() == "normal");
+        let w = View::from_args(&json!({"width": 1024})).unwrap();
+        assert_eq!(w.height, Some(1024), "a width alone gets a matching height");
+        assert!(View::from_args(&json!({"width": 50})).is_err());
+        assert!(View::from_args(&json!({"width": 99999, "height": 500})).is_err());
+        assert!(View::from_args(&json!({"height": 500})).is_err());
+        assert!(View::from_args(&json!({"preset": "watch"})).is_err());
+        assert!(View::from_args(&json!({"color_scheme": "sepia"})).is_err());
+        assert_eq!(View::from_args(&json!({"color_scheme": "light"})).unwrap().describe(), "normal size, light");
+    }
+
     #[test]
     fn eval_js_checks_the_approved_site_first() {
         for awaits in [false, true] {
