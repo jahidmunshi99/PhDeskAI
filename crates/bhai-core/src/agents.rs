@@ -841,6 +841,11 @@ pub fn inside_project(agent: &AgentInfo, root: &Path) -> bool {
     agent.path.starts_with(root) || canon.starts_with(root)
 }
 
+/// Told to Claude Code, Codex and Gemini on every run (hand-offs and chat models): their sandbox has no screen,
+/// so a browser or other window app they start crashes (Codex started headless Chrome 4 times: 4 crash reports).
+pub const NO_GUI: &str = "Your sandbox cannot reach the screen: do not start Chrome or any other browser (headless included), \
+any app with a window, or screencapture. To check a web page use curl; for anything that needs a browser or the screen, ask the user.";
+
 pub fn run(agent: &AgentInfo, dir: &Path, task: &str, edits: bool, cancel: &CancellationToken, progress: &mut dyn FnMut(&str)) -> Result<RunResult> {
     if !handoff(&agent.id) {
         return Err(Error::msg(format!("{} can't take a handed-off task yet: pick it as the chat's model instead.", agent.name)));
@@ -886,7 +891,7 @@ pub fn run(agent: &AgentInfo, dir: &Path, task: &str, edits: bool, cancel: &Canc
     let _unlist = Unlist(pid);
     if let Some(mut si) = child.stdin.take() {
         // Its own thread: a CLI that never reads stdin must not block Stop or the time limit.
-        let t = task.to_string();
+        let t = format!("{NO_GUI}\n\n{task}");
         std::thread::spawn(move || {
             let _ = si.write_all(t.as_bytes());
         });
@@ -1096,7 +1101,7 @@ fn run_gemini(agent: &AgentInfo, dir: &Path, task: &str, edits: bool, cancel: &C
                         } else {
                             "This run is read-only: read files and answer. Do not change any file and do not run any commands."
                         };
-                        let text = format!("{rules}\n\n{task}");
+                        let text = format!("{rules} {NO_GUI}\n\n{task}");
                         put(json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": text }] } }));
                     }
                     3 => {

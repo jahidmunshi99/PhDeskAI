@@ -105,8 +105,8 @@ async fn run_inner(host: &dyn Host, chat: &mut Chat, project: Option<Project>, r
         let before = if session.is_none() { &earlier } else { &meanwhile };
         let prompt = if before.is_empty() { text.clone() } else { format!("{before}\n\nThe user's new message:\n{text}") };
         let prompt = match &root.scratch {
-            Some(s) => format!("{}\n\n{prompt}", scratch_line(s.path())),
-            None => prompt,
+            Some(s) => format!("{} {}\n\n{prompt}", scratch_line(s.path()), crate::agents::NO_GUI),
+            None => format!("{}\n\n{prompt}", crate::agents::NO_GUI),
         };
         let prompt = if rc.suggest { format!("({})\n\n{prompt}", crate::suggest::INSTRUCTION) } else { prompt };
         // The project's handoff note (what the other AIs did and what is next) and how to update it.
