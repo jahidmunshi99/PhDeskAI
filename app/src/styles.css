@@ -828,3 +828,16 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
   .control-bar { left: 8px; right: 8px; transform: none; }
   .mac-perm .btn { flex: 1 1 100%; justify-content: center; }
 }
+
+/* API connections + "show in the model picker" (0.2.8) */
+.danger-text { color: var(--bad); }
+.conn-head { width: 100%; }
+.conn-on { margin-left: auto; }
+.conn-actions { gap: 8px; flex-wrap: wrap; }
+.conn-form { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.conn-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+.picker-choice { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; }
+.seg.seg-sm button { padding: 4px 10px; font-size: 12px; min-height: 36px; }
+.picker-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; position: relative; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.picker-list .check { min-height: 28px; }
+.picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

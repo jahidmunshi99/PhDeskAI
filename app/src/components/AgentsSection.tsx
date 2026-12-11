@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Copy, LogIn, RefreshCw } from "lucide-react";
 import { api, errText } from "../lib/api";
 import type { AgentsView } from "../lib/types";
+import { PickerChoice } from "./PickerChoice";
 
 /** Settings › Other AIs: each AI's install + sign-in state, a sign-in button, and "Show in model list". */
-export function AgentsSection({ onSignIn }: { onSignIn: (id: string) => void }) {
+export function AgentsSection({ onSignIn, pickerOnly, onPickerOnly }: { onSignIn: (id: string) => void; pickerOnly: Record<string, string[]>; onPickerOnly: (id: string, ids: string[] | null) => void }) {
   const [view, setView] = useState<AgentsView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -82,6 +83,9 @@ export function AgentsSection({ onSignIn }: { onSignIn: (id: string) => void }) 
                 />
                 Show in model list
               </label>
+            )}
+            {a.installed && a.signed_in && shown && a.models.length > 0 && (
+              <PickerChoice items={a.models.map((m) => ({ id: m.id, label: m.id }))} only={pickerOnly[a.id] ?? null} onChange={(ids) => onPickerOnly(a.id, ids)} />
             )}
           </div>
         );

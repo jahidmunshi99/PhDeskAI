@@ -13,7 +13,7 @@ import { ProjectsPage, SearchDialog } from "./components/Library";
 import { MemoryDialog } from "./components/MemoryDialog";
 import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
-import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
+import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
 import type { LimitInfo } from "./components/LimitBar";
@@ -98,6 +98,10 @@ export default function App() {
   const [chat, setChat] = useState<Chat | null>(null);
   const [live, setLive] = useState<Record<string, LiveRun>>({});
   const [models, setModels] = useState<ModelInfo[] | null>(null);
+  const [connections, setConnections] = useState<ConnectionView[]>([]);
+  const refreshConnections = useCallback(() => {
+    api.listConnections().then(setConnections).catch(() => {});
+  }, []);
   const [serverErr, setServerErr] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
@@ -157,6 +161,7 @@ export default function App() {
     api.listProjects().then(setProjects).catch((e) => showError(errText(e)));
     refreshChats();
     refreshModels();
+    refreshConnections();
     const t = window.setInterval(refreshModels, 30_000);
     const onResize = () => setNarrow(window.innerWidth < 760);
     window.addEventListener("resize", onResize);
@@ -652,7 +657,17 @@ export default function App() {
     if (!chat) return;
     try {
       const c = await api.setChatAgent(chat.id, a);
-      setChat((old) => (old && old.id === c.id ? { ...old, agent: c.agent ?? null, image_mode: c.image_mode } : old));
+      setChat((old) => (old && old.id === c.id ? { ...old, agent: c.agent ?? null, api: c.api ?? null, image_mode: c.image_mode } : old));
+    } catch (e) {
+      showError(errText(e));
+    }
+  }
+
+  async function setApi(a: ChatApi | null) {
+    if (!chat) return;
+    try {
+      const c = await api.setChatApi(chat.id, a);
+      setChat((old) => (old && old.id === c.id ? { ...old, api: c.api ?? null, agent: c.agent ?? null, image_mode: c.image_mode } : old));
     } catch (e) {
       showError(errText(e));
     }
@@ -1257,8 +1272,8 @@ export default function App() {
                 localModel={settings?.local_model ?? ""}
                 serverModels={models ?? []}
                 onModel={(v) => void switchModel(v)}
-                efforts={activeModel?.efforts ?? []}
-                defaultEffort={activeModel?.default_effort ?? null}
+                efforts={chat.api ? [] : activeModel?.efforts ?? []}
+                defaultEffort={chat.api ? null : activeModel?.default_effort ?? null}
                 effort={chat.effort}
                 onEffort={(e) => {
                   const id = chat.id;
@@ -1286,6 +1301,11 @@ export default function App() {
                 chatAgent={chat.agent ?? null}
                 inProject={!!project}
                 onAgent={(a) => void setAgent(a)}
+                connections={connections}
+                chatApi={chat.api ?? null}
+                onApi={(a) => void setApi(a)}
+                pickerOnly={settings?.picker_only ?? {}}
+                onPickerOpen={refreshConnections}
               />
             </div>
           </>
@@ -1359,6 +1379,7 @@ export default function App() {
           }}
           onClose={() => {
             setDialog(null);
+            refreshConnections();
             // Sign-in or "Show in model list" may have changed there.
             refreshAgents();
           }}

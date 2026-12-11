@@ -55,6 +55,9 @@ pub enum Event {
     Done,
     /// The background-task list changed.
     Tasks,
+    /// The server refused a request as too large and named its limit (tokens): the host remembers it for the
+    /// chat's API connection, so later requests fit from the start. Not sent to the window.
+    LearnedLimit { tokens: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +259,8 @@ pub async fn pick_model(c: &reqwest::Client, s: &Settings) -> Result<ModelInfo> 
         // A server that does not list it may still serve it.
         return Ok(ModelInfo { id: s.model.clone(), ..Default::default() });
     }
-    models.into_iter().next().ok_or_else(|| Error::msg("the server lists no models — load one in Splash first"))
+    // No model named: the first one that can chat (API servers also list speech, embedding and guard models).
+    models.into_iter().find(|m| llm::is_chat_model(&m.id)).ok_or_else(|| Error::msg("the server lists no chat models — load one there first, or name one in the model picker"))
 }
 
 fn ctx_len(s: &Settings, m: &ModelInfo) -> u32 {
@@ -344,7 +348,10 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         rc.tainted.store(true, Ordering::SeqCst);
     }
     let model = pick_model(client, s).await?;
-    let ctx = ctx_len(s, &model);
+    let mut ctx = ctx_len(s, &model);
+    // A server that refused a request as too large (Groq's free plan: one request ≤ its tokens per minute):
+    // the chat is made smaller to its limit and sent again, at most twice per answer.
+    let mut shrinks = 0;
     let vision = s.vision_now.or(model.vision).unwrap_or(true);
     if !vision && chat.messages.last().map(|m| !m.images.is_empty()).unwrap_or(false) {
         read_picture_text(host, chat, rc).await;
@@ -359,9 +366,11 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
     let has_browser = rc.browser.is_some() || rc.chrome.is_some();
     let mut browser_full = root.is_some()
         || chat.messages.iter().any(|m| m.tool_calls.iter().any(|c| crate::browser::is_browser_tool(&c.name) || c.name == USE_BROWSER));
+    // The overview is sized once per chat (it is frozen in the chat), from the context at the start.
+    let ctx_start = ctx;
     let make_system = |chat: &mut Chat, browser_full: bool| {
         let overview = root.as_ref().map(|r| {
-            chat.overview.get_or_insert_with(|| tools::project_overview(r, context::overview_chars(ctx))).clone()
+            chat.overview.get_or_insert_with(|| tools::project_overview(r, context::overview_chars(ctx_start))).clone()
         });
         context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), os_name(), browser_info(rc, !browser_full))
     };
@@ -443,7 +452,9 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
             let done_upto = chat.summary.as_ref().map(|x| x.upto).unwrap_or(0);
             if last_user > done_upto {
                 host.emit(Event::Notice { text: "The chat is near the model's context limit; summarising older messages (auto-compact)…".into() });
-                match compact_upto(client, s, &model, chat, last_user, &rc.cancel).await {
+                // The summary request must fit the same (possibly learned) size as the chat itself.
+                let sized = Settings { context_override: ctx, ..s.clone() };
+                match compact_upto(client, &sized, &model, chat, last_user, &rc.cancel).await {
                     Ok(()) => {
                         system = make_system(chat, browser_full) + &mem_text(&pid) + &next_line;
                         host.save(chat)?;
@@ -457,7 +468,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         }
         host.emit(Event::Usage { estimated: built.estimated_tokens, limit: ctx, model: model.id.clone(), vision: s.vision_now.or(model.vision) });
         if built.estimated_tokens > built.budget {
-            host.emit(Event::Notice { text: format!("This request (~{} tokens) is bigger than the model's context allows (~{}). Attach less, start a new chat, or raise the context length in Splash.", built.estimated_tokens, built.budget) });
+            host.emit(Event::Notice { text: format!("This request (~{} tokens) is bigger than the model's context allows (~{}). Attach less, start a new chat, or pick a model with a bigger context (Settings › context length).", built.estimated_tokens, built.budget) });
         }
         let body = request_body(s, &model, chat, built.messages, tool_defs.clone());
 
@@ -474,6 +485,14 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         let res = match res {
             Ok(r) => r,
             Err(e) => {
+                if let Some(limit) = llm::too_large_limit(&e.to_string()).filter(|l| shrinks < 2 && *l >= 1024 && *l < ctx) {
+                    shrinks += 1;
+                    // 90%: BHAI's own token count is an estimate.
+                    ctx = limit / 10 * 9;
+                    host.emit(Event::LearnedLimit { tokens: ctx });
+                    host.emit(Event::Notice { text: format!("The server takes at most {limit} tokens per request; making this chat fit and sending it again…") });
+                    continue;
+                }
                 // Keep nothing half-made; the error is shown and the user can retry.
                 host.emit(Event::Message { message: Message { note: Some("failed".into()), ..msg } });
                 return Err(e);

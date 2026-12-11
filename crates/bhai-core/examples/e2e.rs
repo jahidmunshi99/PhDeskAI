@@ -64,7 +64,7 @@ async fn main() {
     let project = Project { id: bhai_core::new_id(), name: "demo".into(), path: std::fs::canonicalize(dir).unwrap().display().to_string(), added: 0 };
     let mut user = Message::new(Role::User);
     user.content = prompt.clone();
-    let chat = Chat { id: bhai_core::new_id(), project_id: Some(project.id.clone()), title: "t".into(), mode: Mode::Work, effort: Some("low".into()), created: 0, updated: 0, messages: vec![user], summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, suggest: None, pinned: false, archived: false };
+    let chat = Chat { id: bhai_core::new_id(), project_id: Some(project.id.clone()), title: "t".into(), mode: Mode::Work, effort: Some("low".into()), created: 0, updated: 0, messages: vec![user], summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, api: None, suggest: None, pinned: false, archived: false };
     let approvals = Approvals::default();
     let host = Arc::new(Print { approvals: Mutex::new(Some(approvals.clone())), deny });
     let mk_rc = |approvals: Approvals| RunCtx { cancel: CancellationToken::new(), approvals, perms: Default::default(), browser: None, sites: Default::default(), chrome: None, chrome_default: false, chrome_sites: Default::default(), last_browser: Default::default(), image: None, tasks: None, memory: None, tainted: Default::default(), servers: None, web: std::env::var("BHAI_WEB").is_ok(), agent_compact: true, suggest: false, scratch: None, render_tmp: std::env::var("BHAI_RENDER_TMP").ok().map(Into::into), outside: None, made: std::env::var("BHAI_MADE").ok().map(|d| (d.into(), std::env::var("BHAI_PDF").ok().map(Into::into))), ocr: std::env::var("BHAI_OCR").ok().map(|b| bhai_core::ocr::Ocr { helper: b.into(), tmp: std::env::temp_dir().join("bhai-e2e-ocr"), tesseract: None }), mac: None, vision_later: None };
@@ -75,6 +75,9 @@ async fn main() {
     if let Ok(v) = std::env::var("BHAI_BASE") {
         s.base_url = v;
         s.api_key = std::env::var("BHAI_KEY").unwrap_or_default();
+    }
+    if let Ok(v) = std::env::var("BHAI_MODEL") {
+        s.model = v;
     }
     // BHAI_CTX=4096 BHAI_SEED_TURNS=6: a small context plus earlier filler turns, to exercise auto-compact.
     if let Ok(v) = std::env::var("BHAI_CTX") {

@@ -244,17 +244,39 @@ impl Ledger {
     /// A finished assistant answer (counted once per message id).
     pub fn answer(&self, m: &Message) {
         let Some(t) = answer_totals(m) else { return };
+        if !self.first_time(m) {
+            return;
+        }
+        self.add(crate::now_ms(), t);
+    }
+
+    /// A finished answer from a saved API connection: its own Usage tab ("api:<connection id>"), not "This Mac".
+    pub fn api_answer(&self, conn: &str, m: &Message) {
+        let Some(t) = answer_totals(m) else { return };
+        if !crate::store::valid_id(conn) || !self.first_time(m) {
+            return;
+        }
+        // prompt_tokens includes the cached part; AgentTotals keeps them apart (as Claude/Codex report them).
+        let a = AgentTotals { runs: 1, input_tokens: t.prompt_tokens.saturating_sub(t.cached_tokens), output_tokens: t.output_tokens, cached_tokens: t.cached_tokens, cost_usd: 0.0, ms: t.ms };
+        self.data.lock().unwrap().agents.entry(format!("api:{conn}")).or_default().entry(day_key(crate::now_ms())).or_default().add(&a);
+        if let Err(e) = self.save() {
+            eprintln!("BHAI: could not save usage statistics: {e}");
+        }
+    }
+
+    /// True the first time an answer is seen (an answer can be sent to the window more than once).
+    fn first_time(&self, m: &Message) -> bool {
         {
             let mut seen = self.seen.lock().unwrap();
             if seen.contains(&m.id) {
-                return;
+                return false;
             }
             seen.push_back(m.id.clone());
             if seen.len() > 2000 {
                 seen.pop_front();
             }
         }
-        self.add(crate::now_ms(), t);
+        true
     }
 
     pub fn message(&self) {
@@ -387,6 +409,27 @@ mod tests {
             let (y, m, d) = civil_from_days(z);
             assert_eq!(days_from_civil(y, m, d), z);
         }
+    }
+
+    #[test]
+    fn api_answers_go_to_their_connection_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Ledger::open(dir.path().join("usage.json"), Vec::new);
+        let mut a = Message::new(Role::Assistant);
+        a.stats = Some(Stats { output_tokens: 50, prompt_tokens: 1000, cached_tokens: 400, ..Default::default() });
+        let conn = crate::new_id();
+        l.api_answer(&conn, &a);
+        l.api_answer(&conn, &a); // the same answer sent twice counts once
+        l.api_answer("not-an-id", &Message { id: crate::new_id(), ..a.clone() });
+        assert_eq!(l.summary(crate::now_ms()).all.answers, 0, "not counted as This Mac");
+        let tabs = l.agent_summaries(crate::now_ms());
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, format!("api:{conn}"));
+        let t = tabs[0].today;
+        assert_eq!((t.runs, t.input_tokens, t.cached_tokens, t.output_tokens), (1, 600, 400, 50));
+        // Kept across a restart.
+        let again = Ledger::open(dir.path().join("usage.json"), Vec::new);
+        assert_eq!(again.agent_summaries(crate::now_ms())[0].all.runs, 1);
     }
 
     #[test]

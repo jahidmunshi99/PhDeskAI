@@ -1,7 +1,9 @@
 import { VoiceLearned } from "./VoiceLearned";
 import { AgentsSection } from "./AgentsSection";
+import { ConnectionsSection } from "./ConnectionsSection";
+import { PickerChoice } from "./PickerChoice";
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Cpu, Download, FilePlus2, Gauge, Server, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, FilePlus2, Gauge, X } from "lucide-react";
 import { UpdatesSection } from "./Updates";
 import { ChromeSection } from "./ChromeSection";
 import { MacControlSection } from "./MacControlSection";
@@ -25,7 +27,7 @@ export function engineText(st: EngineStatus | null) {
   }
 }
 import { api, errText } from "../lib/api";
-import type { ChatMeta, EngineStatus, LocalModel, ModelInfo, Project, SettingsUpdate, SettingsView, Tune } from "../lib/types";
+import type { ChatMeta, EngineStatus, LocalModel, Project, SettingsUpdate, SettingsView, Tune } from "../lib/types";
 
 // window.confirm in a Tauri webview returns TRUE without showing anything — never use it.
 
@@ -148,12 +150,8 @@ export function MoveChat({ chat, projects, onMove, onClose }: { chat: ChatMeta; 
 
 export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, onModels, onAgentSignIn }: { initial: SettingsView; dataDir: string; version: string; onSaved: (s: SettingsView) => void; onClose: () => void; onModels: () => void; onAgentSignIn: (id: string) => void }) {
   const [s, setS] = useState(initial);
-  const [key, setKey] = useState("");
-  const [clearKey, setClearKey] = useState(false);
   const [brave, setBrave] = useState("");
   const [clearBrave, setClearBrave] = useState(false);
-  const [models, setModels] = useState<ModelInfo[] | null>(null);
-  const [probe, setProbe] = useState<string>("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -163,7 +161,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     return {
     base_url: s.base_url,
     model: s.model,
-    api_key: !keyToo ? null : clearKey ? "" : key.trim() ? key.trim() : null,
+    // The old single server's key moved into Settings › API connections (0.2.8); never changed here.
+    api_key: null,
     context_override: s.context_override,
     max_output_tokens: s.max_output_tokens,
     temperature: s.temperature,
@@ -226,31 +225,6 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     }
   }
 
-  async function test() {
-    setProbe("Checking…");
-    setError("");
-    try {
-      // Save the address first so the check talks to what is on screen.
-      const saved = await api.saveSettings(update());
-      onSaved(saved);
-      const list = await api.listModels();
-      setModels(list);
-      const m = list.find((x) => x.id === s.model) ?? list[0];
-      setProbe(
-        list.length
-          ? `Connected · ${list.length} model(s)${m ? ` · ${m.id}: ${m.context_length ? `${(m.context_length / 1024).toFixed(0)}K context` : "context unknown"}, ${m.vision === false ? "text only" : m.vision ? "sees images" : "images unknown"}` : ""}`
-          : "Connected, but the server lists no models.",
-      );
-    } catch (e) {
-      setProbe("");
-      setError(errText(e));
-    }
-  }
-
-  useEffect(() => {
-    api.listModels().then(setModels).catch(() => setModels([]));
-  }, []);
-
   async function save() {
     setSaving(true);
     setError("");
@@ -265,21 +239,24 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
     }
   }
 
+  // Saved at once (not with the form's Save): the window's own settings get the new list, the form keeps its edits.
+  async function pickerOnly(provider: string, ids: string[] | null) {
+    try {
+      const saved = await api.setPickerOnly(provider, ids);
+      setS((cur) => ({ ...cur, picker_only: saved.picker_only }));
+      onSaved(saved);
+    } catch (e) {
+      setError(errText(e));
+    }
+  }
+
   const num = (v: string) => (v.trim() === "" ? 0 : Math.max(0, Math.floor(Number(v)) || 0));
 
   return (
     <Modal title="Settings" onClose={onClose} wide>
       <div className="form">
-        <h3>Model</h3>
-        <div className="seg" role="radiogroup" aria-label="Engine">
-          <button className={s.engine === "builtin" ? "on" : ""} onClick={() => setS({ ...s, engine: "builtin" })}>
-            <Cpu size={15} /> Built-in (runs here)
-          </button>
-          <button className={s.engine === "external" ? "on" : ""} onClick={() => setS({ ...s, engine: "external" })}>
-            <Server size={15} /> External server
-          </button>
-        </div>
-        {s.engine === "builtin" ? (
+        <h3>Built-in model (runs here)</h3>
+        {(
           <>
             <label className="field">
               <span>Model file</span>
@@ -359,52 +336,18 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
                 Unload now
               </button>
             </div>
-          </>
-        ) : (
-          <>
-        <label className="field">
-          <span>Server address (OpenAI-compatible)</span>
-          <div className="row">
-            <input className="input grow" value={s.base_url} onChange={(e) => setS({ ...s, base_url: e.target.value })} placeholder="http://127.0.0.1:8000/v1" />
-            <button className="btn" onClick={() => void test()}>
-              Test
-            </button>
-          </div>
-          <small className="muted">LM Studio: http://127.0.0.1:1234/v1 · Ollama: http://127.0.0.1:11434/v1</small>
-        </label>
-        {probe && <div className="ok small">{probe}</div>}
-        <label className="field">
-          <span>Model</span>
-          <select className="input" value={s.model} onChange={(e) => setS({ ...s, model: e.target.value })}>
-            <option value="">First model the server lists</option>
-            {models?.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.id}
-              </option>
-            ))}
-            {s.model && !models?.some((m) => m.id === s.model) && <option value={s.model}>{s.model}</option>}
-          </select>
-        </label>
-        <label className="field">
-          <span>API key {s.has_api_key && !clearKey ? <em className="muted">(one is stored)</em> : null}</span>
-          <input className="input" type="password" autoComplete="off" value={key} placeholder={s.has_api_key ? "Leave empty to keep the stored key" : "Only if your server needs one"} onChange={(e) => setKey(e.target.value)} />
-          {s.has_api_key && (
-            <label className="check">
-              <input type="checkbox" checked={clearKey} onChange={(e) => setClearKey(e.target.checked)} /> Delete the stored key
-            </label>
-          )}
-        </label>
+            <PickerChoice items={(local ?? []).map((m) => ({ id: m.path, label: m.name }))} only={s.picker_only?.builtin ?? null} prefer={s.local_model || undefined} onChange={(ids) => void pickerOnly("builtin", ids)} />
           </>
         )}
+        <h3>API connections</h3>
+        <ConnectionsSection />
 
         <h3>Answers</h3>
         <div className="grid2">
-          {s.engine === "external" && (
-            <label className="field">
-              <span>Context length (0 = ask the server)</span>
-              <input className="input" inputMode="numeric" value={s.context_override || ""} placeholder="0" onChange={(e) => setS({ ...s, context_override: num(e.target.value) })} />
-            </label>
-          )}
+          <label className="field">
+            <span>API connections: context length (0 = ask the server)</span>
+            <input className="input" inputMode="numeric" value={s.context_override || ""} placeholder="0" onChange={(e) => setS({ ...s, context_override: num(e.target.value) })} />
+          </label>
           <label className="field">
             <span>Max answer tokens (0 = automatic)</span>
             <input className="input" inputMode="numeric" value={s.max_output_tokens || ""} placeholder="0" onChange={(e) => setS({ ...s, max_output_tokens: num(e.target.value) })} />
@@ -467,7 +410,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
           ))}
         </div>
         <h3>Other AIs (Claude Code, Codex, Gemini)</h3>
-        <AgentsSection onSignIn={onAgentSignIn} />
+        <AgentsSection onSignIn={onAgentSignIn} pickerOnly={s.picker_only ?? {}} onPickerOnly={(id, ids) => void pickerOnly(id, ids)} />
         <h3>Voice</h3>
         <div className="seg" role="radiogroup" aria-label="Voice language">
           {([["auto", "Auto (English / বাংলা)"], ["en", "English"], ["bn", "বাংলা"], ["any", "Any language"]] as const).map(([v, label]) => (

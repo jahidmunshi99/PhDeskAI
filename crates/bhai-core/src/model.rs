@@ -170,6 +170,9 @@ pub struct Chat {
     /// Claude Code or Codex answers this chat instead of BHAI's own model (None = BHAI's model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<ChatAgent>,
+    /// A saved API connection answers this chat (None = the built-in model). Ignored while `agent` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ChatApi>,
     /// Shown at the top of the chat list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
@@ -179,6 +182,129 @@ pub struct Chat {
     /// What the user would probably send next (the AI's own guess, see `suggest`): ghost text in the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggest: Option<String>,
+}
+
+/// A chat's saved API connection and the model it uses there ("" = that connection's default model).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChatApi {
+    pub conn: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// A saved OpenAI-compatible API (Groq, OpenAI, Claude API, LM Studio …). The key never goes to the window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Connection {
+    pub id: String,
+    pub name: String,
+    /// Ends in /v1 (no trailing slash).
+    pub base_url: String,
+    pub api_key: String,
+    /// Off = hidden from the model picker; chats that use it cannot send until it is on again.
+    pub enabled: bool,
+    /// Used when a chat names no model ("" = the first model the server lists).
+    pub default_model: String,
+    /// Picker shows every model of the connection, else only `shown`.
+    pub show_all: bool,
+    pub shown: Vec<String>,
+    /// The connection's model ids from its last check (kept so the picker needs no request).
+    pub models: Vec<String>,
+    /// Tokens per request for this connection (0 = Settings' context length, else what the server reports).
+    /// Also learned when the server refuses a request as too large (Groq's free plan).
+    pub context: u32,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Connection { id: String::new(), name: String::new(), base_url: String::new(), api_key: String::new(), enabled: true, default_model: String::new(), show_all: true, shown: vec![], models: vec![], context: 0 }
+    }
+}
+
+/// A connection as the window sees it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionView {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub enabled: bool,
+    pub default_model: String,
+    pub show_all: bool,
+    pub shown: Vec<String>,
+    pub models: Vec<String>,
+    pub context: u32,
+}
+
+/// What the window sends to add (no id) or change a connection. `api_key` as in `SettingsUpdate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionUpdate {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub default_model: String,
+    pub show_all: bool,
+    #[serde(default)]
+    pub shown: Vec<String>,
+    #[serde(default)]
+    pub context: u32,
+}
+
+const MAX_CONNECTIONS: usize = 30;
+const MAX_MODEL_IDS: usize = 500;
+
+/// "https://api.groq.com/openai/v1" → "Groq": a first name for a migrated or unnamed connection.
+pub fn connection_name(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or("");
+    let parts: Vec<&str> = host.split('.').filter(|p| !matches!(*p, "api" | "www" | "")).collect();
+    let main = if host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" { host } else { parts.first().copied().unwrap_or(host) };
+    match main {
+        "openai" => "OpenAI".into(),
+        "anthropic" => "Claude API".into(),
+        "127.0.0.1" | "localhost" => format!("Local server{}", url.rsplit_once(':').and_then(|(_, p)| p.split('/').next()).map(|p| format!(" :{p}")).unwrap_or_default()),
+        m => {
+            let mut c = m.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+    }
+}
+
+fn clean_ids(v: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in v {
+        let x: String = x.trim().chars().take(300).collect();
+        if !x.is_empty() && !out.contains(&x) && out.len() < MAX_MODEL_IDS {
+            out.push(x);
+        }
+    }
+    out
+}
+
+impl Connection {
+    pub fn view(&self) -> ConnectionView {
+        ConnectionView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            base_url: self.base_url.clone(),
+            has_api_key: !self.api_key.is_empty(),
+            enabled: self.enabled,
+            default_model: self.default_model.clone(),
+            show_all: self.show_all,
+            shown: self.shown.clone(),
+            models: self.models.clone(),
+            context: self.context,
+        }
+    }
+
+    /// The model ids last listed by the server (checked, de-duplicated, capped).
+    pub fn set_models(&mut self, ids: Vec<String>) {
+        self.models = clean_ids(ids);
+    }
 }
 
 /// The other AI a chat talks to, with its model, thinking level and its own ongoing session.
@@ -351,8 +477,22 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub suggest_next: bool,
     /// "builtin" = BHAI runs the model itself; "external" = use `base_url` (LM Studio, Ollama, …).
+    /// Since 0.2.8 an external server is a saved connection chosen per chat, and this stays "builtin".
     #[serde(default = "builtin")]
     pub engine: String,
+    /// Saved API connections (0.2.8); the built-in model and every enabled one are offered together.
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    /// What new chats start with: the user's last pick in the model picker (None = the built-in model).
+    #[serde(default)]
+    pub new_chat_api: Option<ChatApi>,
+    /// The single external server was moved into `connections` once.
+    #[serde(default)]
+    pub connections_v1: bool,
+    /// Model picker: per provider ("builtin", "claude", "codex", "gemini"), the only models to show.
+    /// No entry = show all of them. (A connection keeps its own choice in `Connection::shown`.)
+    #[serde(default)]
+    pub picker_only: std::collections::BTreeMap<String, Vec<String>>,
     /// The built-in engine's model file (part 1 of a split model). Empty = the first model found.
     #[serde(default)]
     pub local_model: String,
@@ -406,6 +546,10 @@ impl Default for Settings {
             auto_compact: true,
             suggest_next: true,
             engine: builtin(),
+            connections: vec![],
+            new_chat_api: None,
+            connections_v1: false,
+            picker_only: Default::default(),
             local_model: String::new(),
             engine_ctx: 0,
             idle_unload_mins: 5,
@@ -444,6 +588,8 @@ pub struct SettingsView {
     pub ai_browser: String,
     pub has_brave_key: bool,
     pub voice_lang: String,
+    #[serde(default)]
+    pub picker_only: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// What the UI sends back. `api_key`: None = keep the stored one; Some("") = delete it; Some(k) = replace.
@@ -496,6 +642,130 @@ pub fn origin(url: &str) -> String {
 }
 
 impl Settings {
+    /// Once: the single external server (0.2.7 and older) becomes the first saved connection, and new chats
+    /// keep using it if it was the active engine. Returns whether anything changed.
+    pub fn migrate_connections(&mut self) -> bool {
+        if self.connections_v1 {
+            return false;
+        }
+        self.connections_v1 = true;
+        let was_external = self.engine == "external";
+        if was_external || !self.api_key.is_empty() {
+            let c = Connection {
+                id: crate::new_id(),
+                name: connection_name(&self.base_url),
+                base_url: self.base_url.clone(),
+                api_key: std::mem::take(&mut self.api_key),
+                default_model: self.model.clone(),
+                ..Default::default()
+            };
+            if was_external {
+                self.new_chat_api = Some(ChatApi { conn: c.id.clone(), model: String::new() });
+            }
+            self.connections.push(c);
+        }
+        self.engine = "builtin".into();
+        true
+    }
+
+    pub fn connection(&self, id: &str) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// The settings a chat on this connection runs with: its address, key and model. Refused when the
+    /// connection was removed or is switched off.
+    pub fn for_api(&self, api: &ChatApi) -> crate::Result<Settings> {
+        let c = self.connection(&api.conn).ok_or_else(|| crate::Error::msg("This chat's API connection was removed. Pick another model."))?;
+        if !c.enabled {
+            return Err(crate::Error::msg(format!("The connection “{}” is switched off (Settings › API connections). Switch it on or pick another model.", c.name)));
+        }
+        let mut s = self.clone();
+        s.engine = "external".into();
+        s.base_url = c.base_url.clone();
+        s.api_key = c.api_key.clone();
+        s.model = if api.model.is_empty() { c.default_model.clone() } else { api.model.clone() };
+        if c.context > 0 {
+            s.context_override = c.context;
+        }
+        s.vision_now = None;
+        s.connections = vec![];
+        Ok(s)
+    }
+
+    /// Adds (no id) or changes a connection; returns its id.
+    pub fn apply_connection(&mut self, u: ConnectionUpdate) -> crate::Result<String> {
+        let url = u.base_url.trim().trim_end_matches('/').to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() > 500 || reqwest::Url::parse(&url).is_err() {
+            return Err(crate::Error::msg("The address must start with http:// or https://"));
+        }
+        let name: String = u.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        let name = if name.is_empty() { connection_name(&url) } else { name };
+        let idx = match &u.id {
+            Some(id) => self.connections.iter().position(|c| &c.id == id).ok_or_else(|| crate::Error::msg("That connection no longer exists"))?,
+            None => {
+                if self.connections.len() >= MAX_CONNECTIONS {
+                    return Err(crate::Error::msg(format!("At most {MAX_CONNECTIONS} connections")));
+                }
+                self.connections.push(Connection { id: crate::new_id(), ..Default::default() });
+                self.connections.len() - 1
+            }
+        };
+        let c = &mut self.connections[idx];
+        // A stored key belongs to its server: a new address without a new key forgets the old key.
+        let moved = !c.base_url.is_empty() && origin(&url) != origin(&c.base_url);
+        if moved {
+            c.models.clear();
+        }
+        c.base_url = url;
+        c.name = name;
+        match u.api_key {
+            Some(k) => c.api_key = k.trim().to_string(),
+            None if moved => c.api_key.clear(),
+            None => {}
+        }
+        c.enabled = u.enabled;
+        c.default_model = u.default_model.trim().chars().take(300).collect();
+        c.show_all = u.show_all;
+        c.shown = clean_ids(u.shown);
+        c.context = u.context.min(2_000_000);
+        Ok(c.id.clone())
+    }
+
+    /// A server refused a request as too large: its connection keeps the smaller size (never grows it).
+    pub fn learn_context(&mut self, conn: &str, tokens: u32) -> bool {
+        match self.connections.iter_mut().find(|c| c.id == conn) {
+            Some(c) if tokens >= 1024 && (c.context == 0 || tokens < c.context) => {
+                c.context = tokens;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Model picker: show only `ids` of a provider (None = all of them).
+    pub fn set_picker_only(&mut self, provider: &str, ids: Option<Vec<String>>) -> crate::Result<()> {
+        if !matches!(provider, "builtin" | "claude" | "codex" | "gemini") {
+            return Err(crate::Error::msg("Unknown provider"));
+        }
+        match ids {
+            None => {
+                self.picker_only.remove(provider);
+            }
+            Some(v) => {
+                self.picker_only.insert(provider.to_string(), clean_ids(v));
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a connection; new chats stop starting with it.
+    pub fn remove_connection(&mut self, id: &str) {
+        self.connections.retain(|c| c.id != id);
+        if self.new_chat_api.as_ref().is_some_and(|a| a.conn == id) {
+            self.new_chat_api = None;
+        }
+    }
+
     pub fn view(&self) -> SettingsView {
         SettingsView {
             base_url: self.base_url.clone(),
@@ -518,6 +788,7 @@ impl Settings {
             ai_browser: self.ai_browser.clone(),
             has_brave_key: !self.brave_key.is_empty(),
             voice_lang: self.voice_lang.clone(),
+            picker_only: self.picker_only.clone(),
         }
     }
 
@@ -598,6 +869,57 @@ mod tests {
         let md = chat_markdown(&c);
         assert!(md.starts_with("# T\n"));
         assert!(md.contains("## You\n\nhello") && md.contains("## Assistant\n\nhi there"));
+    }
+
+    #[test]
+    fn external_server_becomes_a_connection_once() {
+        let mut s = Settings { engine: "external".into(), base_url: "https://api.groq.com/openai/v1".into(), api_key: "k1".into(), model: "m1".into(), ..Default::default() };
+        assert!(s.migrate_connections());
+        assert_eq!(s.engine, "builtin");
+        assert!(s.api_key.is_empty(), "the key lives only in the connection now");
+        let c = &s.connections[0];
+        assert_eq!((c.name.as_str(), c.api_key.as_str(), c.default_model.as_str(), c.enabled), ("Groq", "k1", "m1", true));
+        assert_eq!(s.new_chat_api.as_ref().map(|a| a.conn.clone()), Some(c.id.clone()));
+        let run = s.for_api(s.new_chat_api.as_ref().unwrap()).unwrap();
+        assert_eq!((run.engine.as_str(), run.base_url.as_str(), run.api_key.as_str(), run.model.as_str()), ("external", "https://api.groq.com/openai/v1", "k1", "m1"));
+        assert!(!s.migrate_connections(), "runs once");
+        // Built-in with no key: nothing to move.
+        let mut b = Settings::default();
+        assert!(b.migrate_connections());
+        assert!(b.connections.is_empty() && b.new_chat_api.is_none());
+    }
+
+    #[test]
+    fn connections_keep_their_key_to_their_own_address() {
+        let mut s = Settings::default();
+        let u = |id: Option<String>, url: &str, key: Option<&str>| ConnectionUpdate { id, name: String::new(), base_url: url.into(), api_key: key.map(str::to_string), enabled: true, default_model: String::new(), show_all: false, shown: vec!["a".into(), "a".into(), " ".into()], context: 0 };
+        let id = s.apply_connection(u(None, "https://api.openai.com/v1/", Some("sk"))).unwrap();
+        let c = s.connection(&id).unwrap().clone();
+        assert_eq!((c.name.as_str(), c.base_url.as_str(), c.shown.clone()), ("OpenAI", "https://api.openai.com/v1", vec!["a".to_string()]));
+        // Same origin, no key typed: kept.
+        s.apply_connection(u(Some(id.clone()), "https://api.openai.com/v2", None)).unwrap();
+        assert_eq!(s.connection(&id).unwrap().api_key, "sk");
+        // Another server, no key typed: forgotten.
+        s.apply_connection(u(Some(id.clone()), "https://evil.example/v1", None)).unwrap();
+        assert!(s.connection(&id).unwrap().api_key.is_empty());
+        assert!(s.apply_connection(u(None, "ftp://x", None)).is_err());
+        assert!(s.apply_connection(u(Some("nope".into()), "https://x.y/v1", None)).is_err());
+        // Off = a chat on it cannot run; removed = also refused, and new chats stop using it.
+        s.new_chat_api = Some(ChatApi { conn: id.clone(), model: String::new() });
+        let mut off = u(Some(id.clone()), "https://evil.example/v1", None);
+        off.enabled = false;
+        s.apply_connection(off).unwrap();
+        assert!(s.for_api(&ChatApi { conn: id.clone(), model: "x".into() }).is_err());
+        s.remove_connection(&id);
+        assert!(s.new_chat_api.is_none() && s.for_api(&ChatApi { conn: id, model: String::new() }).is_err());
+        assert_eq!(connection_name("http://127.0.0.1:1234/v1"), "Local server :1234");
+        // A learned request limit only ever shrinks the connection's size, and reaches its runs.
+        let id2 = s.apply_connection(u(None, "https://api.groq.com/openai/v1", Some("g"))).unwrap();
+        assert!(s.learn_context(&id2, 7200));
+        assert!(!s.learn_context(&id2, 9000));
+        assert!(!s.learn_context(&id2, 100));
+        assert_eq!(s.for_api(&ChatApi { conn: id2, model: "m".into() }).unwrap().context_override, 7200);
+        assert_eq!(connection_name("https://api.anthropic.com/v1"), "Claude API");
     }
 
     fn upd(url: &str, key: Option<&str>) -> SettingsUpdate {

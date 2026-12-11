@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Copy, KeyRound, Pencil, Plug, Plus, Server, Trash2 } from "lucide-react";
 import { api, errText } from "../lib/api";
 import type { ServerItem, SshKey } from "../lib/types";
-import { Modal } from "./Dialogs";
+import { Confirm, Modal } from "./Dialogs";
 
 type Form = ServerItem & { old: string | null };
 const EMPTY: Form = { name: "", host: "", port: 22, user: "root", key: null, note: "", old: null };
@@ -13,6 +13,8 @@ export function ServersDialog({ onClose }: { onClose: () => void }) {
   const [keys, setKeys] = useState<SshKey[]>([]);
   const [form, setForm] = useState<Form | null>(null);
   const [error, setError] = useState("");
+  // window.confirm shows nothing in this webview (and answers yes): an in-app dialog asks instead.
+  const [delKey, setDelKey] = useState<{ path: string; text: string } | null>(null);
   const [tests, setTests] = useState<Record<string, { ok: boolean; text: string } | "busy">>({});
   // A key just made: its public half is shown to copy to the server.
   const [made, setMade] = useState<SshKey | null>(null);
@@ -80,6 +82,20 @@ export function ServersDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <Modal title="Servers" onClose={onClose} wide>
+      {delKey && (
+        <Confirm
+          title="Delete key"
+          text={delKey.text}
+          action="Delete"
+          danger
+          onYes={() => {
+            const path = delKey.path;
+            setDelKey(null);
+            void api.sshKeyDelete(path).then(load).catch((e) => setError(errText(e)));
+          }}
+          onClose={() => setDelKey(null)}
+        />
+      )}
       {error && <p className="error small">{error}</p>}
       {form ? (
         <div className="mem-edit">
@@ -226,8 +242,7 @@ export function ServersDialog({ onClose }: { onClose: () => void }) {
                         title="Delete key"
                         onClick={() => {
                           const used = servers.filter((s) => s.key === k.path).map((s) => s.name);
-                          if (!window.confirm(`Delete this key? It cannot be undone.${used.length ? ` ${used.join(", ")} use${used.length === 1 ? "s" : ""} it and will stop connecting.` : ""}`)) return;
-                          void api.sshKeyDelete(k.path).then(load).catch((e) => setError(errText(e)));
+                          setDelKey({ path: k.path, text: `Delete this key? It cannot be undone.${used.length ? ` ${used.join(", ")} use${used.length === 1 ? "s" : ""} it and will stop connecting.` : ""}` });
                         }}
                       >
                         <Trash2 size={14} />

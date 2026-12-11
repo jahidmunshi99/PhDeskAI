@@ -37,8 +37,16 @@ export interface Message {
 /** Claude Code / Codex as a chat's model (model "" = its default; effort null = the model's default). */
 export interface ChatAgent { id: string; model: string; effort: string | null; fast?: boolean; session?: string | null }
 
+/** A saved API connection as a chat's model (model "" = the connection's default model). */
+export interface ChatApi { conn: string; model: string }
+
+/** Settings › API connections (the key itself never reaches the window). */
+export interface ConnectionView { id: string; name: string; base_url: string; has_api_key: boolean; enabled: boolean; default_model: string; show_all: boolean; shown: string[]; models: string[]; context: number }
+export interface ConnectionUpdate { id: string | null; name: string; base_url: string; api_key: string | null; enabled: boolean; default_model: string; show_all: boolean; shown: string[]; context: number }
+
 export interface Chat {
   agent?: ChatAgent | null;
+  api?: ChatApi | null;
   side_of?: string;
   pinned?: boolean;
   archived?: boolean;
@@ -80,6 +88,8 @@ export interface SettingsView {
   ai_browser: "builtin" | "chrome";
   has_brave_key: boolean;
   voice_lang: "auto" | "en" | "bn" | "any";
+  /** Model picker: per provider ("builtin", "claude", "codex", "gemini"), the only models shown; absent = all. */
+  picker_only?: Record<string, string[]>;
 }
 
 export interface Tune {

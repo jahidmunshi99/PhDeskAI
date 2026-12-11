@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { BarChart3 } from "lucide-react";
 import { api } from "../lib/api";
-import type { AgentTotals, AgentUsage, UsageSummary, UsageTotals } from "../lib/types";
+import type { AgentTotals, AgentUsage, ConnectionView, UsageSummary, UsageTotals } from "../lib/types";
 import { Modal } from "./Dialogs";
 import { LimitBar, type LimitInfo } from "./LimitBar";
 
@@ -113,7 +113,11 @@ function limitLine(l: AgentUsage["limit"]): string | null {
   return `${kind[0].toUpperCase()}${kind.slice(1)} limit: ${status}${reset} (reported ${new Date(l.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })})`;
 }
 
-function AgentTab({ u, limitInfo }: { u: AgentUsage; limitInfo?: LimitInfo }) {
+/** "api:<id>" = a saved API connection (named from Settings), else an AI CLI. */
+const tabName = (id: string, conns: ConnectionView[]) => (id.startsWith("api:") ? conns.find((c) => `api:${c.id}` === id)?.name ?? "Removed connection" : AGENT_NAME[id] ?? id);
+
+function AgentTab({ u, limitInfo, name }: { u: AgentUsage; limitInfo?: LimitInfo; name: string }) {
+  const isApi = u.id.startsWith("api:");
   const [range, setRange] = useState<Range>("week");
   const t = u[range];
   // Same chart rule as "This Mac": Today/7 days show the last 7 days; Month only this month's days.
@@ -121,7 +125,6 @@ function AgentTab({ u, limitInfo }: { u: AgentUsage; limitInfo?: LimitInfo }) {
   const days = range === "today" || range === "week" ? u.daily.slice(-7) : range === "month" ? u.daily.filter(([k]) => k.startsWith(thisMonth)) : u.daily;
   const rows: [string, UsageTotals][] = days.map(([k, v]) => [k, asTotals(v)]);
   const limit = limitLine(u.limit);
-  const name = AGENT_NAME[u.id] ?? u.id;
   return (
     <>
       <div className="seg usage-ranges" role="tablist">
@@ -152,13 +155,15 @@ function AgentTab({ u, limitInfo }: { u: AgentUsage; limitInfo?: LimitInfo }) {
         <div className="usage-tile">
           <span className="muted small">At API prices</span>
           <strong>{t.cost_usd > 0 ? `$${t.cost_usd.toFixed(2)}` : "—"}</strong>
-          <span className="muted small">{u.id === "claude" ? "your subscription covers it" : `not reported by ${name}`}</span>
+          <span className="muted small">{u.id === "claude" ? "your subscription covers it" : isApi ? "see the provider's billing page" : `not reported by ${name}`}</span>
         </div>
       </div>
       {limitInfo && limitInfo.windows.length > 0 ? <LimitBar limit={limitInfo} /> : limit && <p className="small usage-limit">{limit}</p>}
       {(range === "today" || range === "week" || range === "month") && rows.length > 0 && <Bars rows={rows} label={keyLabel} />}
       <p className="muted small">
-        What {name} reported for the chats that use it as their model in BHAI (not its use outside BHAI{` or through /${u.id}`}).
+        {isApi
+          ? `What ${name} reported for BHAI's chats that use this connection (paid per token through your API key; not its use outside BHAI).`
+          : `What ${name} reported for the chats that use it as their model in BHAI (not its use outside BHAI or through /${u.id}).`}
       </p>
     </>
   );
@@ -171,7 +176,9 @@ export function UsageDialog({ onClose }: { onClose: () => void }) {
   const [agents, setAgents] = useState<AgentUsage[]>([]);
   const [tab, setTab] = useState("local");
   const [limits, setLimits] = useState<LimitInfo[]>([]);
+  const [conns, setConns] = useState<ConnectionView[]>([]);
   useEffect(() => {
+    api.listConnections().then(setConns).catch(() => {});
     api.usageSummary().then(setS).catch((e) => setErr(String(e)));
     api.agentsUsage().then(setAgents).catch(() => {});
     api.agentLimits(true).then(setLimits).catch(() => {});
@@ -195,14 +202,14 @@ export function UsageDialog({ onClose }: { onClose: () => void }) {
       {err && <p className="warn">{err}</p>}
       {agents.length > 0 && (
         <div className="usage-tabs" role="tablist">
-          {[{ id: "local", label: "This Mac" }, ...agents.map((a) => ({ id: a.id, label: AGENT_NAME[a.id] ?? a.id }))].map((x) => (
+          {[{ id: "local", label: "This Mac" }, ...agents.map((a) => ({ id: a.id, label: tabName(a.id, conns) }))].map((x) => (
             <button key={x.id} role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
               {x.label}
             </button>
           ))}
         </div>
       )}
-      {agentTab && <AgentTab u={agentTab} limitInfo={limits.find((l) => l.agent === agentTab.id)} />}
+      {agentTab && <AgentTab key={agentTab.id} u={agentTab} name={tabName(agentTab.id, conns)} limitInfo={limits.find((l) => l.agent === agentTab.id)} />}
       {!agentTab && s && t && (
         <>
           <div className="seg usage-ranges" role="tablist">

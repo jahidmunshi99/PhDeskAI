@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, AgentUsage, TextOverlay } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -72,6 +72,12 @@ export const api = {
   agentSetShown: (id: string, shown: boolean) => invoke<string[]>("agent_set_shown", { id, shown }),
   agentSignIn: (id: string) => invoke<string>("agent_sign_in", { id }),
   setChatAgent: (id: string, agent: ChatAgent | null) => invoke<Chat>("set_chat_agent", { id, agent }),
+  setChatApi: (id: string, api: ChatApi | null) => invoke<Chat>("set_chat_api", { id, api }),
+  listConnections: () => invoke<ConnectionView[]>("list_connections"),
+  saveConnection: (update: ConnectionUpdate) => invoke<ConnectionView[]>("save_connection", { update }),
+  deleteConnection: (id: string) => invoke<ConnectionView[]>("delete_connection", { id }),
+  checkConnection: (id: string) => invoke<ModelInfo[]>("check_connection", { id }),
+  setPickerOnly: (provider: string, ids: string[] | null) => invoke<SettingsView>("set_picker_only", { provider, ids }),
   agentsUsage: () => invoke<AgentUsage[]>("agents_usage"),
   termOpen: (projectId: string | null, cols: number, rows: number) => invoke<string>("term_open", { projectId, cols, rows }),
   termWrite: (id: string, data: string) => invoke<void>("term_write", { id, data }),

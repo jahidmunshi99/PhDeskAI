@@ -138,6 +138,8 @@ struct ChannelHost {
     usage: Arc<bhai_core::usage::Ledger>,
     /// Set when the model server reports a GPU/compute failure (see `engine::is_backend_failure`).
     backend_failed: Arc<AtomicBool>,
+    /// The saved API connection answering this run: its answers count on that connection's Usage tab.
+    api_conn: Option<String>,
 }
 
 impl Host for ChannelHost {
@@ -145,6 +147,18 @@ impl Host for ChannelHost {
         // "done" is sent by start_run itself, after the slot is freed and any restore is saved, so the
         // UI never reloads a chat that is still being written.
         if matches!(e, Event::Done) {
+            return;
+        }
+        if let Event::LearnedLimit { tokens } = e {
+            // The connection keeps the smaller size, so this chat and the next ones fit from the start.
+            if let (Some(conn), Some(app)) = (&self.api_conn, APP.get()) {
+                let st = app.state::<AppState>();
+                let mut s = st.settings.lock().unwrap();
+                let mut next = s.clone();
+                if next.learn_context(conn, tokens) && st.store.save_settings(&next).is_ok() {
+                    *s = next;
+                }
+            }
             return;
         }
         if matches!(e, Event::Tasks) {
@@ -164,7 +178,10 @@ impl Host for ChannelHost {
             }
         }
         if let Event::Message { message } = &e {
-            self.usage.answer(message);
+            match &self.api_conn {
+                Some(conn) => self.usage.api_answer(conn, message),
+                None => self.usage.answer(message),
+            }
         }
         let _ = self.channel.send(e);
     }
@@ -1107,9 +1124,105 @@ fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<bhai_cor
             let (session, upto) = (same.and_then(|o| o.session.clone()), same.and_then(|o| o.upto));
             c.agent = Some(bhai_core::model::ChatAgent { id: a.id, model: a.model, effort: a.effort, fast: a.fast, session, upto });
             c.image_mode = false;
+            c.api = None;
         }
     }
     state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
+}
+
+fn connection_views(s: &bhai_core::model::Settings) -> Vec<bhai_core::model::ConnectionView> {
+    s.connections.iter().map(|c| c.view()).collect()
+}
+
+/// Settings › API connections.
+#[tauri::command]
+fn list_connections(state: State<'_, AppState>) -> Vec<bhai_core::model::ConnectionView> {
+    connection_views(&state.settings.lock().unwrap())
+}
+
+#[tauri::command]
+fn save_connection(state: State<'_, AppState>, update: bhai_core::model::ConnectionUpdate) -> CmdResult<Vec<bhai_core::model::ConnectionView>> {
+    let mut s = state.settings.lock().unwrap();
+    let mut next = s.clone();
+    next.apply_connection(update).map_err(e2s)?;
+    state.store.save_settings(&next).map_err(e2s)?;
+    *s = next;
+    Ok(connection_views(&s))
+}
+
+#[tauri::command]
+fn delete_connection(state: State<'_, AppState>, id: String) -> CmdResult<Vec<bhai_core::model::ConnectionView>> {
+    let mut s = state.settings.lock().unwrap();
+    let mut next = s.clone();
+    next.remove_connection(&id);
+    state.store.save_settings(&next).map_err(e2s)?;
+    *s = next;
+    Ok(connection_views(&s))
+}
+
+/// Asks the connection's server for its models (the "Test" button) and keeps the ids for the picker.
+#[tauri::command]
+async fn check_connection(state: State<'_, AppState>, id: String) -> CmdResult<Vec<ModelInfo>> {
+    let run = {
+        let s = state.settings.lock().unwrap();
+        let c = s.connection(&id).ok_or("That connection no longer exists.")?;
+        let mut run = s.clone();
+        run.base_url = c.base_url.clone();
+        run.api_key = c.api_key.clone();
+        run.connections = vec![];
+        run
+    };
+    let list = llm::list_models(&state.client, &run).await.map_err(e2s)?;
+    let mut s = state.settings.lock().unwrap();
+    let mut next = s.clone();
+    // Only if the address did not change while the server was being asked.
+    if let Some(c) = next.connections.iter_mut().find(|c| c.id == id && c.base_url == run.base_url) {
+        c.set_models(list.iter().map(|m| m.id.clone()).collect());
+        state.store.save_settings(&next).map_err(e2s)?;
+        *s = next;
+    }
+    Ok(list)
+}
+
+/// Model picker: show only these models of a provider (None = all).
+#[tauri::command]
+fn set_picker_only(state: State<'_, AppState>, provider: String, ids: Option<Vec<String>>) -> CmdResult<SettingsView> {
+    let mut s = state.settings.lock().unwrap();
+    let mut next = s.clone();
+    next.set_picker_only(&provider, ids).map_err(e2s)?;
+    state.store.save_settings(&next).map_err(e2s)?;
+    *s = next;
+    Ok(s.view())
+}
+
+/// The model menu: a saved API connection (and its model) answers this chat, or None = the built-in model.
+/// Between answers only. Remembered as what new chats start with.
+#[tauri::command]
+fn set_chat_api(state: State<'_, AppState>, id: String, api: Option<bhai_core::model::ChatApi>) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
+    let mut c = state.store.load_chat(&id).map_err(e2s)?;
+    if let Some(a) = &api {
+        let s = state.settings.lock().unwrap();
+        let conn = s.connection(&a.conn).ok_or("That connection no longer exists.")?;
+        if !conn.enabled {
+            return Err(format!("The connection “{}” is switched off.", conn.name));
+        }
+        if a.model.len() > 300 || a.model.chars().any(char::is_control) {
+            return Err("That model name is not valid.".into());
+        }
+    }
+    c.api = api.clone();
+    c.agent = None;
+    c.image_mode = false;
+    state.store.save_chat(&c).map_err(e2s)?;
+    let mut s = state.settings.lock().unwrap();
+    if s.new_chat_api != api {
+        let mut next = s.clone();
+        next.new_chat_api = api;
+        state.store.save_settings(&next).map_err(e2s)?;
+        *s = next;
+    }
     Ok(c)
 }
 
@@ -1220,7 +1333,12 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
             return Err("that chat no longer exists".into());
         }
     }
-    let default_mode = state.settings.lock().unwrap().default_mode.clone();
+    let (default_mode, api) = {
+        let s = state.settings.lock().unwrap();
+        // A new chat starts with the model picked last, while that connection still exists and is on.
+        let api = s.new_chat_api.clone().filter(|a| s.connection(&a.conn).is_some_and(|c| c.enabled));
+        (s.default_mode.clone(), api)
+    };
     let c = Chat {
         id: new_id(),
         project_id: project.map(|p| p.id),
@@ -1236,6 +1354,7 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
         title: if side_of.is_some() { "Side chat".into() } else { "New chat".into() },
         side_of,
         agent: None,
+        api,
         suggest: None,
         pinned: false,
         archived: false,
@@ -1703,7 +1822,9 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
     slot.armed = false;
     let done_channel = channel.clone();
     let backend_failed = Arc::new(AtomicBool::new(false));
-    let host: Arc<dyn Host> = Arc::new(ChannelHost { channel, store: state.store.clone(), usage: state.usage.clone(), backend_failed: backend_failed.clone() });
+    // In picture mode, questions go to the chat model: the connection when one is set (drawing is counted apart).
+    let api_conn = chat.api.as_ref().filter(|_| chat.agent.is_none()).map(|a| a.conn.clone());
+    let host: Arc<dyn Host> = Arc::new(ChannelHost { channel, store: state.store.clone(), usage: state.usage.clone(), backend_failed: backend_failed.clone(), api_conn });
     let settings = state.settings.lock().unwrap().clone();
     let client = state.client.clone();
     let store = state.store.clone();
@@ -1732,6 +1853,17 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         } else if chat.agent.is_some() && !chat.image_mode {
             // Claude Code / Codex is this chat's model: nothing local is loaded.
             bhai_core::chat_agent::run(host, chat, project, rc, usage.clone()).await
+        } else if let Some(api) = chat.api.clone() {
+            // A saved API connection answers: nothing local is loaded. Checked against the settings as they are
+            // NOW (this run may have waited): a connection switched off or removed meanwhile never gets the prompt.
+            let fresh = APP.get().map(|a| a.state::<AppState>().settings.lock().unwrap().clone()).ok_or_else(|| bhai_core::Error::msg("BHAI is shutting down"));
+            match fresh.and_then(|s| s.for_api(&api)) {
+                Ok(run_settings) => agent::run(host, client, run_settings, chat, project, rc).await,
+                Err(e) => {
+                    host.emit(Event::Error { text: e.to_string() });
+                    chat
+                }
+            }
         } else {
         if settings.engine == "builtin" && !matches!(engine.status(), EngineStatus::Ready { .. }) {
             host.emit(Event::Notice { text: "Loading the model…".into() });
@@ -2355,7 +2487,10 @@ async fn compact_chat(state: State<'_, AppState>, chat_id: String) -> CmdResult<
         g = state.heavy.read() => g,
         _ = slot.cancel.cancelled() => return Err("Stopped.".into()),
     };
-    let (s, _lease) = engine_host::resolve(&state.engine, &state.tunes, &s, &state.models, false, &slot.cancel).await?;
+    let (s, _lease) = match chat.api.as_ref() {
+        Some(api) => (s.for_api(api).map_err(e2s)?, None),
+        None => engine_host::resolve(&state.engine, &state.tunes, &s, &state.models, false, &slot.cancel).await?,
+    };
     agent::compact(&state.client, &s, &mut chat, &slot.cancel).await.map_err(e2s)?;
     state.store.save_chat(&chat).map_err(e2s)?;
     drop(slot);
@@ -2681,6 +2816,12 @@ pub fn run() {
             agents_status,
             agent_set_shown,
             set_chat_agent,
+            set_chat_api,
+            list_connections,
+            save_connection,
+            delete_connection,
+            check_connection,
+            set_picker_only,
             agents_usage,
             agent_sign_in,
             memory_list,

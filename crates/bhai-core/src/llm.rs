@@ -120,6 +120,30 @@ pub enum Delta {
     Waiting(u64),
 }
 
+/// False for models an OpenAI-compatible server lists that cannot answer a chat: speech to text, text to speech,
+/// embeddings, safety classifiers, image makers (e.g. Groq's whisper-large-v3, llama-guard; OpenAI's tts-1).
+pub fn is_chat_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    const NOT_CHAT: [&str; 12] = ["whisper", "tts", "transcribe", "embed", "guard", "moderation", "rerank", "dall-e", "gpt-image", "orpheus", "playai", "distil-whisper"];
+    !NOT_CHAT.iter().any(|w| id.contains(w))
+}
+
+/// The limit a server named when it refused a request as too large ("413 … Request too large … Limit 8000,
+/// Requested 9471"), when the request asked for more than that limit.
+pub fn too_large_limit(err: &str) -> Option<u32> {
+    let low = err.to_ascii_lowercase();
+    if !(low.contains("413") || low.contains("too large")) {
+        return None;
+    }
+    let num_after = |key: &str| -> Option<u64> {
+        let at = low.find(key)? + key.len();
+        let digits: String = low[at..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let (limit, asked) = (num_after("limit")?, num_after("requested")?);
+    (asked > limit && limit > 0).then(|| limit.min(u32::MAX as u64) as u32)
+}
+
 /// How many times one request is retried after a 429 before the error is shown.
 const RATE_RETRIES: u32 = 5;
 /// A wait longer than this (e.g. a daily limit) is not waited out: the user sees the error.
@@ -548,6 +572,25 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert!(calls[0].arguments.contains("\"path\""));
+    }
+
+    #[test]
+    fn too_large_names_its_limit() {
+        let groq = "server answered 413 Payload Too Large: Request too large for model `openai/gpt-oss-120b` in organization `org_x` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested 9471, please reduce your message size";
+        assert_eq!(too_large_limit(groq), Some(8000));
+        // A 429 with room left (wait, don't shrink) and unrelated errors: none.
+        assert_eq!(too_large_limit("server answered 429 Too Many Requests: Limit 8000, Used 3795, Requested 5403"), None);
+        assert_eq!(too_large_limit("server answered 400 Bad Request: whisper"), None);
+    }
+
+    #[test]
+    fn speech_and_guard_models_are_not_chat_models() {
+        for id in ["whisper-large-v3", "whisper-large-v3-turbo", "meta-llama/llama-guard-4-12b", "playai-tts", "text-embedding-3-small", "tts-1", "gpt-4o-transcribe", "omni-moderation-latest"] {
+            assert!(!is_chat_model(id), "{id}");
+        }
+        for id in ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "claude-opus-5-5", "gpt-5", "qwen/qwen3-32b"] {
+            assert!(is_chat_model(id), "{id}");
+        }
     }
 
     #[test]

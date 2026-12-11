@@ -3,7 +3,7 @@ import { ChevronDown } from "lucide-react";
 import { PopMenu, type MenuItem } from "./PopMenu";
 import { api } from "../lib/api";
 import type { LimitInfo } from "./LimitBar";
-import type { AgentStatus, ChatAgent, ImageModelInfo, LocalModel, ModelInfo } from "../lib/types";
+import type { AgentStatus, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, LocalModel, ModelInfo } from "../lib/types";
 
 export type Permission = "read" | "plan" | "ask" | "accept" | "auto" | "bypass";
 
@@ -43,6 +43,24 @@ interface Props {
   /** They work in a folder: only chats in a project can use them. */
   inProject: boolean;
   onAgent: (a: ChatAgent | null) => void;
+  /** Saved API connections (the ones switched on are offered) and this chat's choice among them. */
+  connections: ConnectionView[];
+  chatApi: ChatApi | null;
+  onApi: (a: ChatApi | null) => void;
+  /** Per provider ("builtin", "claude", "codex", "gemini"): the only models shown; absent = all. */
+  pickerOnly: Record<string, string[]>;
+  /** The menu was opened: fetch the connections again (they change in Settings). */
+  onPickerOpen?: () => void;
+}
+
+/** Models an API lists that cannot chat (speech, text to speech, embeddings, guards, images): never offered. Same list as the core's llm::is_chat_model. */
+const NOT_CHAT = ["whisper", "tts", "transcribe", "embed", "guard", "moderation", "rerank", "dall-e", "gpt-image", "orpheus", "playai"];
+export const isChatModel = (id: string) => !NOT_CHAT.some((w) => id.toLowerCase().includes(w));
+
+/** A provider's models as the picker shows them: all, or only the chosen ones (the one in use always stays). */
+export function shownIds(ids: string[], only: string[] | undefined | null, keep?: string): string[] {
+  if (!only) return ids;
+  return ids.filter((id) => only.includes(id) || id === keep);
 }
 
 /** The model an agent uses when the chat names none: the user's own default in that AI, else its first. */
@@ -106,7 +124,10 @@ export function ComposerBar(p: Props) {
   const agentModelId = ca ? agentModel(agent, ca) : "";
   // Claude's default model is not named: its levels are the same for every model, so the first one's apply.
   const agentModelInfo = agent?.models.find((m) => m.id === agentModelId) ?? (ca && ca.id !== "codex" ? agent?.models[0] : undefined);
-  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : ca ? agentName : chatModel;
+  const capi = ca ? null : p.chatApi;
+  const conn = capi ? p.connections.find((c) => c.id === capi.conn) : undefined;
+  const apiModel = capi ? capi.model || conn?.default_model || "" : "";
+  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : ca ? agentName : capi ? (apiModel ? shortModel(apiModel) : conn?.name ?? "Connection") : chatModel;
 
   const modelItems = (): MenuItem[] => {
     // Leaving picture mode or another AI changes the chat itself: only between answers.
@@ -114,20 +135,23 @@ export function ComposerBar(p: Props) {
       if (p.imageMode) p.onImage(false, p.imageSize);
       if (ca) p.onAgent(null);
     };
+    const localShown = (local ?? []).filter((m) => shownIds([m.path], p.pickerOnly.builtin, activeLocal).length);
     const list: MenuItem[] = p.builtin
-      ? (local ?? []).map((m) => ({
+      ? localShown.map((m) => ({
           key: m.path,
           label: shortModel(m.name),
           desc: `${m.name} · ${(m.size_bytes / 1e9).toFixed(1)} GB`,
-          checked: !p.imageMode && !ca && m.path === activeLocal,
+          checked: !p.imageMode && !ca && !capi && m.path === activeLocal,
           // A model change counts from the next message.
-          disabled: p.running && (p.imageMode || !!ca),
+          disabled: p.running && (p.imageMode || !!ca || !!capi),
           onPick: () => {
-            leave();
+            // set_chat_api(null) also leaves picture mode and the other AI in one step; two calls would race.
+            if (capi) p.onApi(null);
+            else leave();
             if (m.path !== activeLocal) p.onModel(m.path);
           },
         }))
-      : p.serverModels.map((m) => ({
+      : p.serverModels.filter((m) => isChatModel(m.id)).map((m) => ({
           key: m.id,
           label: shortModel(m.id),
           desc: m.id,
@@ -138,6 +162,23 @@ export function ComposerBar(p: Props) {
             if (m.id !== p.modelId) p.onModel(m.id);
           },
         }));
+    for (const c of p.connections.filter((c) => c.enabled)) {
+      const ids = (c.show_all ? c.models : c.shown).filter(isChatModel);
+      const usedHere = capi?.conn === c.id ? apiModel : undefined;
+      const list2 = ids.length ? ids : [c.default_model];
+      for (const id of usedHere && !list2.includes(usedHere) ? [...list2, usedHere] : list2) {
+        const isDefault = !id || id === c.default_model;
+        list.push({
+          key: `__api_${c.id}_${id}`,
+          label: id ? shortModel(id) : c.name,
+          desc: `${c.name}${id ? ` · ${id}` : " · its default model"}${isDefault && id ? " (default)" : ""}`,
+          checked: !p.imageMode && !ca && capi?.conn === c.id && apiModel === id,
+          disabled: p.running,
+          // set_chat_api also leaves picture mode and the other AI, in one step (two calls would race for the chat).
+          onPick: () => p.onApi({ conn: c.id, model: id === c.default_model ? "" : id }),
+        });
+      }
+    }
     for (const a of p.agents) {
       const used = Math.max(-1, ...(p.limits?.find((l) => l.agent === a.id)?.windows.map((w) => w.used_percent) ?? []));
       list.push({
@@ -183,6 +224,7 @@ export function ComposerBar(p: Props) {
         align="right"
         onOpen={() => {
           if (p.builtin) api.listLocalModels().then(setLocal).catch(() => setLocal([]));
+          p.onPickerOpen?.();
         }}
         trigger={
 <span className="status-strong">{current}</span>
@@ -222,7 +264,7 @@ export function ComposerBar(p: Props) {
             ...(agent?.default_model || ca.id === "claude"
               ? []
               : [{ key: "", label: "Default", desc: `What ${agentName} uses unless told otherwise`, checked: !ca.model, onPick: () => p.onAgent({ ...ca, model: "" }) }]),
-            ...(agent?.models ?? []).map((m) => ({
+            ...(agent?.models ?? []).filter((m) => shownIds([m.id], p.pickerOnly[ca.id], agentModelId).length).map((m) => ({
               key: m.id,
               label: m.id,
               desc: m.id === agent?.default_model ? `Your default in ${agentName}` : undefined,

@@ -40,6 +40,16 @@ impl Store {
             }
             s.steps_v2 = true;
         }
+        // 0.2.8: the one external server becomes the first saved connection (written back at once, so the
+        // key is not kept in two places).
+        if s.migrate_connections() {
+            self.save_settings(&s)?;
+            // It was the active engine: every existing chat answered through it, so they keep it (a chat with
+            // Claude Code/Codex/Gemini as its model stays as it is).
+            if let Some(api) = s.new_chat_api.clone() {
+                self.give_chats_api(&api);
+            }
+        }
         Ok(s)
     }
 
@@ -82,6 +92,27 @@ impl Store {
     }
 
     /// Every readable chat, newest first. A chat file that cannot be parsed is skipped (and left alone).
+    /// Sets `api` on every saved chat that has no model of its own yet (the 0.2.8 migration). Unreadable chats
+    /// are left alone.
+    fn give_chats_api(&self, api: &crate::model::ChatApi) {
+        let Ok(dir) = fs::read_dir(self.dir.join("chats")) else { return };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".json") else { continue };
+            if !valid_id(id) {
+                continue;
+            }
+            if let Ok(mut c) = self.load_chat(id) {
+                if c.agent.is_none() && c.api.is_none() {
+                    c.api = Some(api.clone());
+                    if let Err(e) = self.save_chat(&c) {
+                        eprintln!("BHAI: could not move chat {id} to the saved connection: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     pub fn list_chats(&self) -> Result<Vec<ChatMeta>> {
         let mut out = vec![];
         for e in fs::read_dir(self.dir.join("chats"))? {
@@ -154,4 +185,38 @@ pub fn write_private(p: &Path, data: &[u8]) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Chat, ChatAgent, Settings};
+
+    fn chat(agent: bool) -> Chat {
+        let mut c: Chat = serde_json::from_str(r#"{"id":"x","project_id":null,"title":"t","mode":"chat","created":0,"updated":0,"messages":[]}"#).unwrap();
+        c.id = crate::new_id();
+        if agent {
+            c.agent = Some(ChatAgent { id: "codex".into(), ..Default::default() });
+        }
+        c
+    }
+
+    #[test]
+    fn external_server_chats_move_to_the_connection_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Store::open(dir.path().to_path_buf()).unwrap();
+        let (plain, codex) = (chat(false), chat(true));
+        st.save_chat(&plain).unwrap();
+        st.save_chat(&codex).unwrap();
+        let old = Settings { engine: "external".into(), base_url: "https://api.groq.com/openai/v1".into(), api_key: "k".into(), ..Default::default() };
+        st.save_settings(&old).unwrap();
+        let s = st.load_settings().unwrap();
+        let conn = s.connections[0].id.clone();
+        assert_eq!(st.load_chat(&plain.id).unwrap().api.map(|a| a.conn), Some(conn));
+        assert!(st.load_chat(&codex.id).unwrap().api.is_none(), "a chat with its own AI keeps it");
+        // Saved with the flag: a second start changes nothing.
+        let again = st.load_settings().unwrap();
+        assert_eq!(again.connections.len(), 1);
+        assert!(again.api_key.is_empty());
+    }
 }
