@@ -7,6 +7,7 @@ import { api, errText } from "../lib/api";
 import { keys } from "../lib/platform";
 import { dataUrlToScaled, fileToText, imageToDataUrl, isImage, uid } from "../lib/files";
 import type { DraftFile, DraftImage } from "../lib/types";
+import { matchSlash, parseSlash, type SlashCmd } from "../lib/slash";
 
 export interface Outgoing {
   text: string;
@@ -39,6 +40,10 @@ interface Props {
   suggestion?: string | null;
   /** The AI's guess at the user's next message: ghost text too, but only Tab or → takes it (Enter never sends it). */
   guess?: string | null;
+  /** The `/` commands offered here (built-in ones and the user's skills). */
+  commands?: SlashCmd[];
+  /** Runs a window command (`kind: "local"`); returns whether it was done (the box is then cleared). */
+  onCommand?: (name: string, arg: string) => boolean;
 }
 
 /** The @word being typed at the caret, if any. */
@@ -49,7 +54,8 @@ function mentionAt(text: string, caret: number): { start: number; query: string 
   return { start: caret - m[2].length - 1, query: m[2] };
 }
 
-export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess }: Props) {
+export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess, commands, onCommand }: Props) {
+  const [slash, setSlash] = useState<{ items: SlashCmd[]; index: number } | null>(null);
   const [text, setText] = useState("");
   const [images, setImages] = useState<DraftImage[]>([]);
   const [files, setFiles] = useState<DraftFile[]>([]);
@@ -202,10 +208,50 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
     if (heard && heard !== sent) void api.learnVoice(heard, sent).catch(() => {});
   }
 
+  /** The popup of `/` commands while the first word is being typed. */
+  function updateSlash(value: string) {
+    if (!commands?.length || !/^\/[\w-]*$/.test(value)) {
+      setSlash(null);
+      return;
+    }
+    const items = matchSlash(commands, value.slice(1));
+    setSlash(items.length ? { items, index: 0 } : null);
+  }
+
+  /** Tab / click: put the command in the box. Enter: run it when it needs nothing more. */
+  function pickSlash(c: SlashCmd, run: boolean) {
+    setSlash(null);
+    const needsArg = !!c.args && c.args.startsWith("<");
+    if (run && !needsArg) {
+      if (c.kind === "local" && onCommand) {
+        if (onCommand(c.name, "")) setText("");
+        return;
+      }
+      void send("send", `/${c.name}`);
+      return;
+    }
+    const v = `/${c.name}${c.args ? " " : ""}`;
+    setText(v);
+    requestAnimationFrame(() => {
+      ta.current?.focus();
+      ta.current?.setSelectionRange(v.length, v.length);
+    });
+  }
+
   async function send(how: "send" | "queue" | "fork" = "send", typed?: string) {
     if (busy) return;
     const t = (typed ?? text).trim();
     if (!t && !images.length && !files.length) return;
+    // A window command (/model, /perm auto …) acts here and is not sent.
+    const sl = parseSlash(t);
+    const cmd = sl && commands?.find((c) => c.kind === "local" && c.name === sl.name);
+    if (sl && cmd && onCommand) {
+      if (onCommand(sl.name, sl.arg)) {
+        setText("");
+        setSlash(null);
+      }
+      return;
+    }
     learnFrom(t);
     const mentions = [...mentioned].filter((p) => text.includes("@" + p));
     if (how === "fork" && onFork) {
@@ -276,6 +322,25 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           ))}
         </div>
       )}
+      {slash && (
+        <div className="suggest slash-list" role="listbox" aria-label="Commands">
+          {slash.items.map((c, i) => (
+            <button
+              key={c.name}
+              role="option"
+              aria-selected={i === slash.index}
+              className={i === slash.index ? "active" : ""}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                pickSlash(c, false);
+              }}
+            >
+              <span className="slash-name">/{c.name}{c.args ? <span className="muted"> {c.args}</span> : null}</span>
+              <span className="slash-desc small muted">{c.desc}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {suggest && (
         <div className="suggest" role="listbox">
           {suggest.items.map((p, i) => (
@@ -341,6 +406,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             // A cleared draft is a new message, not a correction of what was spoken.
             if (!e.target.value.trim()) voiceHeard.current = [];
             void updateSuggest(e.target.value, e.target.selectionStart);
+            updateSlash(e.target.value);
           }}
           onPaste={(e) => {
             const blobs = [...e.clipboardData.files];
@@ -350,6 +416,24 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             }
           }}
           onKeyDown={(e) => {
+            if (slash && !e.nativeEvent.isComposing) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const n = slash.items.length;
+                setSlash({ ...slash, index: (slash.index + (e.key === "ArrowDown" ? 1 : n - 1)) % n });
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                pickSlash(slash.items[slash.index]!, e.key === "Enter");
+                return;
+              }
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setSlash(null);
+                return;
+              }
+            }
             if (suggest) {
               if (e.key === "ArrowDown") {
                 e.preventDefault();

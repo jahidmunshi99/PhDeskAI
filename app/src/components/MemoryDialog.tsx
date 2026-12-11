@@ -28,8 +28,8 @@ const KINDS: { v: string; label: string }[] = [
 ];
 
 /** Memory & skills: what BHAI remembers (global or per project) and the user's skills. */
-export function MemoryDialog({ projects, initialProject, onClose, onError, onToast }: { projects: Project[]; initialProject: string | null; onClose: () => void; onError: (m: string) => void; onToast: (m: string) => void }) {
-  const [tab, setTab] = useState<Tab>("memory");
+export function MemoryDialog({ projects, initialProject, initialTab, onClose, onError, onToast }: { projects: Project[]; initialProject: string | null; initialTab?: "memory" | "skills"; onClose: () => void; onError: (m: string) => void; onToast: (m: string) => void }) {
+  const [tab, setTab] = useState<Tab>(initialTab ?? "memory");
   // "" = global, else a project id.
   const [where, setWhere] = useState<string>(initialProject ?? "");
   const [mems, setMems] = useState<MemoryItem[]>([]);

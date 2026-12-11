@@ -329,6 +329,14 @@ svg.lucide { flex-shrink: 0; stroke-width: 1.9; }
 .suggest { position: absolute; bottom: calc(100% + 6px); left: 8px; right: 8px; max-height: 260px; overflow-y: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); z-index: 20; padding: 4px; }
 .suggest button { display: block; width: 100%; text-align: left; border: none; background: none; padding: 6px 10px; border-radius: 6px; font-family: var(--mono); font-size: 12.5px; min-height: 32px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .suggest button.active, .suggest button:hover { background: var(--accent-soft); }
+.slash-list { max-height: min(320px, 45vh); }
+.slash-list button { display: flex; align-items: baseline; gap: 10px; font-family: inherit; min-height: 36px; }
+.slash-name { font-family: var(--mono); flex: none; }
+.slash-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.slash-help { display: grid; gap: 6px; max-height: 60vh; overflow-y: auto; }
+.slash-help-row { display: grid; gap: 2px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.slash-help-row code { overflow-wrap: anywhere; }
+@media (max-width: 520px) { .slash-desc { display: none; } }
 .warn { color: var(--warn); }
 .ok { color: var(--ok); }
 .error { color: var(--bad); }

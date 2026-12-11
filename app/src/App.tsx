@@ -13,8 +13,9 @@ import { ProjectsPage, SearchDialog } from "./components/Library";
 import { MemoryDialog } from "./components/MemoryDialog";
 import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
+import { BUILTIN, PERM_WORDS, memoryName, type SlashCmd } from "./lib/slash";
 import { isMac, keys } from "./lib/platform";
-import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
+import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, MemScope, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { Splitter } from "./components/Splitter";
 import type { LimitInfo } from "./components/LimitBar";
@@ -50,8 +51,9 @@ type Dialog =
   | { kind: "imagetext"; chatId: string; message: Message }
   | { kind: "image"; url: string }
   | { kind: "search" }
-  | { kind: "memory" }
+  | { kind: "memory"; tab?: "memory" | "skills" }
   | { kind: "servers" }
+  | { kind: "help" }
   | null;
 
 export default function App() {
@@ -739,6 +741,150 @@ export default function App() {
     }
   }
 
+  // `/` commands: the built-in ones that fit this chat, then the user's skills (a skill never hides a built-in).
+  const [skillCmds, setSkillCmds] = useState<SlashCmd[]>([]);
+  const projForSkills = chat?.project_id ?? null;
+  useEffect(() => {
+    let off = false;
+    const load = async () => {
+      // A project skill wins over a global one of the same name.
+      const lists = await Promise.all([...(projForSkills ? [api.memoryList("project", projForSkills)] : []), api.memoryList("global", null)]).catch(() => []);
+      const seen = new Set(BUILTIN.map((c) => c.name));
+      const out: SlashCmd[] = [];
+      for (const l of lists)
+        for (const s of l.skills)
+          if (!s.off && !seen.has(s.name.toLowerCase())) {
+            seen.add(s.name.toLowerCase());
+            out.push({ name: s.name, desc: s.description || "Skill", kind: "send" });
+          }
+      if (off) return;
+      setSkillCmds(out);
+    };
+    void load();
+    return () => {
+      off = true;
+    };
+  }, [projForSkills, dialog]);
+  const slashCmds = useMemo(() => [...BUILTIN.filter((c) => !c.project || !!chat?.project_id), ...skillCmds], [chat?.project_id, skillCmds]);
+
+  /** Opens one of the composer bar's menus (model, thinking, permissions) as if clicked. */
+  function openBarMenu(label: string): boolean {
+    const b = document.querySelector<HTMLButtonElement>(`.composer-wrap button[aria-label="${label}"]`);
+    if (!b) return false;
+    b.click();
+    return true;
+  }
+
+  /** A window command from the composer. Returns whether it was done (the box is then cleared). */
+  function runCommand(name: string, arg: string): boolean {
+    if (!chat) return false;
+    const c = chat;
+    switch (name) {
+      case "model":
+        return openBarMenu("Model") || (showError("No model menu here."), false);
+      case "think": {
+        const levels = c.api ? apiEfforts(c.api) : activeModel?.efforts ?? [];
+        // Claude Code, Codex and Gemini have their own levels: pick there.
+        if (!arg || c.agent) return openBarMenu("Thinking level") || (showError("This model has no thinking levels."), false);
+        const lv = arg.toLowerCase();
+        if (!levels.includes(lv)) {
+          showError(levels.length ? `Thinking levels here: ${levels.join(", ")}.` : "This model has no thinking levels.");
+          return false;
+        }
+        api
+          .setChatEffort(c.id, lv)
+          .then((eff) => setChat((old) => (old && old.id === c.id ? { ...old, effort: eff } : old)))
+          .catch((e) => showError(errText(e)));
+        return true;
+      }
+      case "perm": {
+        if (!arg) return openBarMenu("Permissions");
+        const p = PERM_WORDS[arg.toLowerCase().replace(/[\s_-]/g, "")];
+        if (!p) {
+          showError("Use /perm read, plan, ask, accept, auto or bypass.");
+          return false;
+        }
+        void setPermission(p);
+        return true;
+      }
+      case "compact":
+        if (c.messages.length < 2) {
+          showError("Nothing to compact yet.");
+          return false;
+        }
+        void compact();
+        return true;
+      case "fork":
+        if (!c.messages.length) {
+          showError("Nothing to fork yet.");
+          return false;
+        }
+        void api
+          .forkChat(c.id)
+          .then((f) => {
+            refreshChats();
+            void openChat(f.id);
+          })
+          .catch((e) => showError(errText(e)));
+        return true;
+      case "export":
+        void api
+          .exportChat(c.id)
+          .then((ok) => ok && setToast("Chat exported."))
+          .catch((e) => showError(errText(e)));
+        return true;
+      case "remember": {
+        if (!arg) {
+          showError("Write what to remember, e.g. /remember always use -j 4 for builds");
+          return false;
+        }
+        const scope: MemScope = c.project_id ? "project" : "global";
+        const pid = c.project_id ?? null;
+        // A save under an existing name replaces it: pick a free name.
+        void api
+          .memoryList(scope, pid)
+          .then((l) => {
+            const taken = new Set(l.memories.map((x) => x.name.toLowerCase()));
+            const base = memoryName(arg);
+            let n = base;
+            for (let i = 2; taken.has(n.toLowerCase()); i++) n = `${base}-${i}`;
+            return api.memorySave(scope, pid, n, arg.split("\n")[0]!.slice(0, 120), "feedback", arg);
+          })
+          .then((n) => setToast(`Saved to ${scope === "project" ? "this project's" : "global"} memory as “${n}”.`))
+          .catch((e) => showError(errText(e)));
+        return true;
+      }
+      case "memory":
+        setDialog({ kind: "memory" });
+        return true;
+      case "skills":
+        setDialog({ kind: "memory", tab: "skills" });
+        return true;
+      case "usage":
+        setDialog({ kind: "usage" });
+        return true;
+      case "unload":
+        void api
+          .unloadModel()
+          .then((was) => setToast(was ? "Model unloaded: its memory is free." : "No model was loaded."))
+          .catch((e) => showError(errText(e)));
+        return true;
+      case "terminal":
+      case "files":
+      case "changes":
+      case "browser":
+        setPanel(name);
+        return true;
+      case "help":
+        setDialog({ kind: "help" });
+        return true;
+      case "new":
+        void newChat(c.project_id ?? null);
+        return true;
+    }
+    return false;
+  }
+
   async function compact() {
     if (!chat) return;
     setCompacting(true);
@@ -1326,6 +1472,8 @@ export default function App() {
                 imageMode={!!chat.image_mode && !!imageModel}
                 suggestion={suggestion}
                 guess={chat.suggest ?? null}
+                commands={slashCmds}
+                onCommand={runCommand}
               />
               <ComposerBar
                 running={running}
@@ -1481,6 +1629,25 @@ export default function App() {
         />
       )}
       {dialog?.kind === "usage" && <UsageDialog onClose={() => setDialog(null)} />}
+      {dialog?.kind === "help" && (
+        <Modal title="Commands" onClose={() => setDialog(null)}>
+          <p className="muted small">Type / in the message box. Commands marked “here” act in the window and send nothing to the AI.</p>
+          <div className="slash-help">
+            {slashCmds.map((c) => (
+              <div key={c.name} className="slash-help-row">
+                <code>
+                  /{c.name}
+                  {c.args ? " " + c.args : ""}
+                </code>
+                <span className="small">
+                  {c.desc}
+                  {c.kind === "local" ? <span className="muted"> · here</span> : null}
+                </span>
+              </div>
+            ))}
+          </div>
+        </Modal>
+      )}
       {dialog?.kind === "models" && (
         <ModelsDialog
           activePath={settings?.local_model ?? ""}
@@ -1546,6 +1713,7 @@ export default function App() {
       )}
       {dialog?.kind === "memory" && (
         <MemoryDialog
+          initialTab={dialog.tab}
           projects={projects}
           initialProject={chat?.project_id && projects.some((p) => p.id === chat.project_id) ? chat.project_id : null}
           onClose={() => setDialog(null)}
