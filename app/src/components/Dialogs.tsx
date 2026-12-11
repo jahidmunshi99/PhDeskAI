@@ -148,7 +148,7 @@ export function MoveChat({ chat, projects, onMove, onClose }: { chat: ChatMeta; 
   );
 }
 
-export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, onModels, onAgentSignIn }: { initial: SettingsView; dataDir: string; version: string; onSaved: (s: SettingsView) => void; onClose: () => void; onModels: () => void; onAgentSignIn: (id: string) => void }) {
+export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, onModels, onAgentSignIn, onAgentInstall }: { initial: SettingsView; dataDir: string; version: string; onSaved: (s: SettingsView) => void; onClose: () => void; onModels: () => void; onAgentSignIn: (id: string) => void; onAgentInstall: (id: string) => void }) {
   const [s, setS] = useState(initial);
   const [brave, setBrave] = useState("");
   const [clearBrave, setClearBrave] = useState(false);
@@ -417,7 +417,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
           ))}
         </div>
         <h3>Other AIs (Claude Code, Codex, Gemini)</h3>
-        <AgentsSection onSignIn={onAgentSignIn} pickerOnly={s.picker_only ?? {}} onPickerOnly={(id, ids) => void pickerOnly(id, ids)} />
+        <AgentsSection onSignIn={onAgentSignIn} onInstall={onAgentInstall} pickerOnly={s.picker_only ?? {}} onPickerOnly={(id, ids) => void pickerOnly(id, ids)} />
         <h3>Voice</h3>
         <div className="seg" role="radiogroup" aria-label="Voice language">
           {([["auto", "Auto (English / বাংলা)"], ["en", "English"], ["bn", "বাংলা"], ["any", "Any language"]] as const).map(([v, label]) => (

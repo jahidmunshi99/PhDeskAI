@@ -96,6 +96,22 @@ async fn main() {
         }
         chat.messages.push(last);
     }
+    // BHAI_AGENT=codex|claude|gemini: the chat's model is that AI (its own session), not an API.
+    if let Ok(id) = std::env::var("BHAI_AGENT") {
+        let usage = Arc::new(bhai_core::usage::Ledger::open(std::env::temp_dir().join("bhai-e2e-usage.json"), Vec::new));
+        chat.agent = Some(bhai_core::model::ChatAgent { id, effort: Some("low".into()), ..Default::default() });
+        let mut chat = bhai_core::chat_agent::run(host.clone(), chat, Some(project.clone()), rc, usage.clone()).await;
+        println!("--- session {:?}", chat.agent.as_ref().and_then(|a| a.session.clone()));
+        if let Ok(p) = std::env::var("BHAI_SECOND") {
+            println!("=== turn 2");
+            let mut u = Message::new(Role::User);
+            u.content = p;
+            chat.messages.push(u);
+            chat = bhai_core::chat_agent::run(host, chat, Some(project), mk_rc(approvals), usage).await;
+            println!("--- session {:?}", chat.agent.as_ref().and_then(|a| a.session.clone()));
+        }
+        return;
+    }
     let mut chat = agent::run(host.clone(), bhai_core::llm::client(), s.clone(), chat, Some(project.clone()), rc).await;
     // BHAI_SECOND="<prompt>": a second turn in the same chat (checks the prompt cache across turns).
     if let Ok(p) = std::env::var("BHAI_SECOND") {

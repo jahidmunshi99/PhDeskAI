@@ -71,6 +71,7 @@ export const api = {
   agentsStatus: () => invoke<AgentsView>("agents_status"),
   agentSetShown: (id: string, shown: boolean) => invoke<string[]>("agent_set_shown", { id, shown }),
   agentSignIn: (id: string) => invoke<string>("agent_sign_in", { id }),
+  agentInstall: (id: string) => invoke<string>("agent_install", { id }),
   setChatAgent: (id: string, agent: ChatAgent | null) => invoke<Chat>("set_chat_agent", { id, agent }),
   setChatApi: (id: string, api: ChatApi | null) => invoke<Chat>("set_chat_api", { id, api }),
   listConnections: () => invoke<ConnectionView[]>("list_connections"),

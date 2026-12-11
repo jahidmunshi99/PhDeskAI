@@ -1390,6 +1390,16 @@ export default function App() {
             refreshAgents();
           }}
           onModels={() => setDialog({ kind: "models" })}
+          onAgentInstall={(id) => {
+            api
+              .agentInstall(id)
+              .then(() => {
+                setDialog(null);
+                setTermKey((k) => k + 1);
+                setPanel("terminal");
+              })
+              .catch((e) => showError(errText(e)));
+          }}
           onAgentSignIn={(id) => {
             api
               .agentSignIn(id)

@@ -1050,6 +1050,9 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
     let (mut context_now, mut window) = (0u64, 0u64);
     let mut ended = false;
     let (init_id, open_id, turn_id) = (1, 2, 3);
+    // BHAI's threads are archived after each answer (his 1/a, 2026-12-11), so they never fill Codex's own app with
+    // chats and unread marks; an archived thread is unarchived first, or Codex refuses to resume it.
+    let unarchive_id = 12;
     send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": init_id, "method": "initialize", "params": { "clientInfo": { "name": "bhai", "version": env!("CARGO_PKG_VERSION") } } })).await?;
     loop {
         let line = tokio::select! {
@@ -1063,6 +1066,17 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
         // Answers to our own requests.
         if method.is_empty() {
             let id = m.get("id").and_then(Value::as_i64).unwrap_or(0);
+            // Unarchived (or it was never archived: an error that changes nothing): now resume.
+            if id == unarchive_id {
+                if let Some(s) = session {
+                    let mut q = thread_params.clone();
+                    q["threadId"] = json!(s);
+                    // Only the thread, not its whole stored history (a long one would be one huge line).
+                    q["excludeTurns"] = json!(true);
+                    send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": open_id, "method": "thread/resume", "params": q })).await?;
+                }
+                continue;
+            }
             if let Some(err) = m.get("error") {
                 let msg = err.get("message").and_then(Value::as_str).unwrap_or("error").to_string();
                 if id == open_id && session.is_some() && thread.is_none() {
@@ -1074,17 +1088,10 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
             }
             if id == init_id {
                 send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "method": "initialized" })).await?;
-                let (meth, params) = match session {
-                    Some(s) => {
-                        let mut q = thread_params.clone();
-                        q["threadId"] = json!(s);
-                        // Only the thread, not its whole stored history (a long one would be one huge line).
-                        q["excludeTurns"] = json!(true);
-                        ("thread/resume", q)
-                    }
-                    None => ("thread/start", thread_params.clone()),
-                };
-                send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": open_id, "method": meth, "params": params })).await?;
+                match session {
+                    Some(s) => send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": unarchive_id, "method": "thread/unarchive", "params": { "threadId": s } })).await?,
+                    None => send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": open_id, "method": "thread/start", "params": thread_params.clone() })).await?,
+                }
             } else if id == open_id {
                 let tid = m.pointer("/result/thread/id").and_then(Value::as_str).ok_or_else(|| Error::msg("Codex did not open a thread"))?.to_string();
                 out.session = Some(tid.clone());
@@ -1324,6 +1331,23 @@ async fn codex(host: &dyn Host, chat: &mut Chat, rc: &RunCtx, ag: &AgentInfo, ro
         }
     }
     steps.close_all(host, chat, if stopped { "Stopped by the user." } else { "Ended without a result." });
+    // Out of Codex's own chat list again (BHAI keeps the chat; the next message unarchives it).
+    if let Some(t) = &thread {
+        if send(&mut p.stdin, &json!({ "jsonrpc": "2.0", "id": 13, "method": "thread/archive", "params": { "threadId": t } })).await.is_ok() {
+            let end = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let line = tokio::select! {
+                    l = next_line(&mut p.lines, MAX_LINE) => l.ok().flatten(),
+                    _ = tokio::time::sleep_until(end) => None,
+                };
+                let Some(line) = line else { break };
+                let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
+                if m.get("method").is_none() && m.get("id").and_then(Value::as_i64) == Some(13) {
+                    break;
+                }
+            }
+        }
+    }
     // The app server keeps running after a turn: the guard ends it.
     drop(p.stdin);
     let _ = tokio::time::timeout(Duration::from_millis(500), p.child.wait()).await;

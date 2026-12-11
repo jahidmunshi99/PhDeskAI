@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { Copy, LogIn, RefreshCw } from "lucide-react";
+import { Copy, Download, LogIn, RefreshCw } from "lucide-react";
 import { api, errText } from "../lib/api";
 import type { AgentsView } from "../lib/types";
 import { PickerChoice } from "./PickerChoice";
 
 /** Settings › Other AIs: each AI's install + sign-in state, a sign-in button, and "Show in model list". */
-export function AgentsSection({ onSignIn, pickerOnly, onPickerOnly }: { onSignIn: (id: string) => void; pickerOnly: Record<string, string[]>; onPickerOnly: (id: string, ids: string[] | null) => void }) {
+export function AgentsSection({ onSignIn, onInstall, pickerOnly, onPickerOnly }: { onSignIn: (id: string) => void; onInstall: (id: string) => void; pickerOnly: Record<string, string[]>; onPickerOnly: (id: string, ids: string[] | null) => void }) {
   const [view, setView] = useState<AgentsView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -50,6 +50,9 @@ export function AgentsSection({ onSignIn, pickerOnly, onPickerOnly }: { onSignIn
             {!a.installed && (
               <div className="agent-install">
                 <code>{a.install}</code>
+                <button className="btn sm" onClick={() => onInstall(a.id)} title="Opens BHAI's terminal, runs the official installer, then its sign-in">
+                  <Download size={14} /> Install
+                </button>
                 <button
                   className="btn sm"
                   onClick={() =>
@@ -61,7 +64,7 @@ export function AgentsSection({ onSignIn, pickerOnly, onPickerOnly }: { onSignIn
                 >
                   <Copy size={14} /> {copied === a.id ? "Copied" : "Copy"}
                 </button>
-                <span className="muted small">Run it in Terminal, then Refresh.</span>
+                <span className="muted small">Install runs it in BHAI's terminal and then signs you in; Refresh here afterwards.</span>
               </div>
             )}
             {a.installed && !a.signed_in && (

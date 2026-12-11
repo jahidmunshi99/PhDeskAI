@@ -142,6 +142,17 @@ pub fn detect() -> Vec<AgentInfo> {
     }
 }
 
+/// "Install": that AI's official installer, then its own sign-in, as one line for BHAI's terminal. Fixed text per
+/// known AI (never built from anything the window sends).
+pub fn install_line(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "claude" => "curl -fsSL https://claude.ai/install.sh | bash && \"$HOME/.local/bin/claude\"",
+        "codex" => "brew install codex && codex login",
+        "gemini" => "brew install --cask antigravity-cli && agy",
+        _ => return None,
+    })
+}
+
 pub fn find(id: &str) -> Option<AgentInfo> {
     detect().into_iter().find(|a| a.id == id)
 }

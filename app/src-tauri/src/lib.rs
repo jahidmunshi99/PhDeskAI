@@ -1269,6 +1269,17 @@ fn agent_sign_in(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, i
     Ok(tid)
 }
 
+/// "Install": a new terminal (home folder) running that AI's official installer, then its sign-in. The user sees
+/// every line and can stop it; BHAI never sees a password.
+#[tauri::command]
+fn agent_install(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, id: String) -> CmdResult<String> {
+    let line = bhai_core::agents::install_line(&id).ok_or("BHAI does not know how to install that AI.")?;
+    let home = dirs::home_dir().ok_or("No home folder.")?;
+    let tid = terms.open(&app, &home, 80, 24)?;
+    terms.write(&tid, &format!("{line}\r"))?;
+    Ok(tid)
+}
+
 /// "Test connection": logs in and runs a harmless echo (the user's own click: no approval card).
 #[tauri::command]
 async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<String> {
@@ -2843,6 +2854,7 @@ pub fn run() {
             set_picker_only,
             agents_usage,
             agent_sign_in,
+            agent_install,
             memory_list,
             memory_save,
             memory_delete,
