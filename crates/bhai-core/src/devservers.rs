@@ -93,7 +93,8 @@ pub fn answering(port: u16) -> bool {
     ["127.0.0.1", "[::1]"].iter().any(|h| format!("{h}:{port}").parse::<SocketAddr>().is_ok_and(|a| TcpStream::connect_timeout(&a, t).is_ok()))
 }
 
-fn fingerprint(command: &str, folder: &str) -> String {
+/// What an approval of a launch.json entry is bound to: the exact command and folder that were shown.
+pub fn fingerprint(command: &str, folder: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(command.as_bytes());
@@ -290,14 +291,19 @@ impl DevServers {
     }
 
     /// Starts a server. A launch.json entry that is not approved yet fails with `NeedsOk` unless `approve`.
-    pub fn start(&self, pid: &str, root: &crate::paths::ProjectRoot, id: &str, approve: bool, cancel: &tokio_util::sync::CancellationToken) -> Result<Arc<Task>> {
+    pub fn start(&self, pid: &str, root: &crate::paths::ProjectRoot, id: &str, approve: Option<&str>, cancel: &tokio_util::sync::CancellationToken) -> Result<Arc<Task>> {
         let s = self.find(pid, root.path(), id).ok_or_else(|| Error::msg(format!("no server `{id}` in this project")))?;
         if let Some(t) = self.task_of(pid, &s.id) {
             return Ok(t);
         }
         if self.needs_ok(pid, &s) {
-            if !approve {
-                return Err(Error::msg(format!("{NEEDS_OK}{}", s.command)));
+            let key = fingerprint(&s.command, &s.folder);
+            match approve {
+                // Answered as `NEEDS_OK key\nfolder\ncommand`: the window shows those and sends the key back.
+                None => return Err(Error::msg(format!("{NEEDS_OK}{key}\n{}\n{}", s.folder, s.command))),
+                // The entry changed while the user was being asked: what runs must be what they saw.
+                Some(k) if k != key => return Err(Error::msg("the server's command or folder changed while you were asked; start it again to see the new one")),
+                Some(_) => {}
             }
             let mut sv = self.saved.lock().unwrap();
             sv.approved.entry(pid.to_string()).or_default().insert(s.name.clone(), fingerprint(&s.command, &s.folder));
@@ -454,17 +460,19 @@ mod tests {
         assert!(!l[0].needs_ok && l[1].needs_ok);
         // launch.json entry: refused until approved, then runs.
         let c = tokio_util::sync::CancellationToken::new();
-        let e = ds.start("p", &root, "api", false, &c).err().unwrap().to_string();
+        let e = ds.start("p", &root, "api", None, &c).err().unwrap().to_string();
         assert!(e.contains(NEEDS_OK) && e.contains("sleep 30"));
-        let t = ds.start("p", &root, "api", true, &c).unwrap();
+        let key = e.strip_prefix(NEEDS_OK).unwrap().lines().next().unwrap().to_string();
+        assert!(ds.start("p", &root, "api", Some("0000"), &c).is_err(), "a key for another command is refused");
+        let t = ds.start("p", &root, "api", Some(&key), &c).unwrap();
         assert!(t.running());
         assert!(!ds.list("p", root.path())[1].needs_ok);
         // The command changes → asks again.
         std::fs::write(rootd.join(".claude/launch.json"), r#"{"configurations":[{"name":"api","runtimeExecutable":"sleep","runtimeArgs":["31"],"port":59871}]}"#).unwrap();
         assert!(ds.list("p", root.path())[1].needs_ok);
         // Saved: runs without approval; starting twice gives the same task.
-        let a = ds.start("p", &root, "web", false, &c).unwrap();
-        let b = ds.start("p", &root, &id, false, &c).unwrap();
+        let a = ds.start("p", &root, "web", None, &c).unwrap();
+        let b = ds.start("p", &root, &id, None, &c).unwrap();
         assert_eq!(a.id, b.id);
         assert_eq!(ds.stop_all("p"), 2);
         assert!(!ds.list("p", root.path()).iter().any(|s| s.running));

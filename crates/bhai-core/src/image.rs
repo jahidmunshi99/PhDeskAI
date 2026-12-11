@@ -474,7 +474,11 @@ pub fn resolve(setting: &str, local: Option<ImageModel>, connections: &[crate::m
             connections.iter().filter(|c| c.enabled).find_map(|c| {
                 let ms = image_models(&c.models);
                 // The provider's newest general model first: plain names ("gpt-image-2") before dated ones.
-                let dated = |m: &str| m.len() > 11 && m[m.len() - 10..].chars().filter(|c| c.is_ascii_digit()).count() == 8;
+                let dated = |m: &str| {
+                    // By characters, not bytes: a name with non-English letters must not split one.
+                    let tail: Vec<char> = m.chars().rev().take(10).collect();
+                    m.chars().count() > 11 && tail.iter().filter(|c| c.is_ascii_digit()).count() == 8
+                };
                 let pick = ms.iter().find(|m| !dated(m)).or(ms.first())?;
                 Some(online(c, pick))
             })
@@ -553,6 +557,12 @@ mod online_tests {
 
     fn conn(id: &str, name: &str, models: &[&str], on: bool) -> Connection {
         Connection { id: id.into(), name: name.into(), base_url: "https://x/v1".into(), api_key: "k".into(), enabled: on, models: models.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn model_names_with_other_letters_do_not_crash() {
+        let cs = vec![conn("o", "X", &["image-ééééééx", "image-ü"], true)];
+        assert!(resolve("auto", None, &cs).is_some());
     }
 
     #[test]

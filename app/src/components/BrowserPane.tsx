@@ -185,15 +185,15 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
     }
   }
 
-  async function startServer(pid: string, s: DevServer, approve = false) {
+  async function startServer(pid: string, s: DevServer, approve: string | null = null) {
     try {
       const r = await api.devserversStart(pid, s.id, approve);
       if (r.needs_ok) {
         onConfirm(
           `Run "${s.name}"?`,
-          `This server comes from the project's .claude/launch.json, not from you. It runs this command in ${s.folder ? `the folder ${s.folder}` : "the project folder"}:\n\n${r.needs_ok}\n\nBHAI asks once, and again if the command changes.`,
+          `This server comes from the project's .claude/launch.json, not from you. It runs this command in ${r.folder ? `the folder ${r.folder}` : "the project folder"}:\n\n${r.needs_ok}\n\nBHAI asks once, and again if the command changes.`,
           "Run",
-          () => void startServer(pid, s, true),
+          () => void startServer(pid, s, r.key ?? null),
         );
         return;
       }

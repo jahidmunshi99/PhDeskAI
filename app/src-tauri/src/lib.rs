@@ -1808,18 +1808,22 @@ fn devservers_delete(state: State<'_, AppState>, project_id: String, id: String)
 }
 
 /// Starts a server. A launch.json entry not approved yet answers `{needs_ok: <command>}`; the window shows the
-/// command and calls again with `approve` after the user's OK.
+/// command and folder and calls again with `approve` = the key it was given, after the user's OK.
 #[tauri::command]
-async fn devservers_start(app: tauri::AppHandle, state: State<'_, AppState>, project_id: String, id: String, approve: bool) -> CmdResult<serde_json::Value> {
+async fn devservers_start(app: tauri::AppHandle, state: State<'_, AppState>, project_id: String, id: String, approve: Option<String>) -> CmdResult<serde_json::Value> {
     use tauri::Emitter;
     let root = project_root(&state, &project_id)?;
     let ds = state.devservers.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || ds.start(&project_id, &root, &id, approve, &Default::default())).await.map_err(e2s)?;
+    let r = tauri::async_runtime::spawn_blocking(move || ds.start(&project_id, &root, &id, approve.as_deref(), &Default::default())).await.map_err(e2s)?;
     let _ = app.emit("tasks-changed", ());
     match r {
         Ok(t) => Ok(serde_json::json!({ "task_id": t.id })),
         Err(e) => match e.to_string().strip_prefix(bhai_core::devservers::NEEDS_OK) {
-            Some(cmd) => Ok(serde_json::json!({ "needs_ok": cmd })),
+            Some(rest) => {
+                let mut p = rest.splitn(3, '\n');
+                let (key, folder, cmd) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
+                Ok(serde_json::json!({ "needs_ok": cmd, "folder": folder, "key": key }))
+            }
             None => Err(e.to_string()),
         },
     }

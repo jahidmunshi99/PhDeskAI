@@ -441,6 +441,10 @@ pub struct SiteState {
     /// Sites (origins) where the user allowed scripts in this chat ("Allow scripts on this site in this chat"):
     /// browser_eval runs there without a card; each run still shows as a step with its code.
     pub scripts: HashSet<String>,
+    /// The chat holds text from outside (web pages, mail, connectors, browser pages, files outside the project,
+    /// servers, other AIs): from then on Auto no longer opens web addresses the model wrote itself without asking
+    /// (planted instructions could make it carry data out in the address).
+    pub outside_text: bool,
 }
 
 impl SiteState {

@@ -206,6 +206,11 @@ impl Plugins {
 
     /// Adds the picked parts of `f`: skills (commands as skills) into `scope`, connectors switched off.
     pub fn install(&self, f: &Found, picks: &[usize], mem: &MemoryStore, scope: &Scope, project: Option<&str>, mcp: &crate::mcp::Store, tmp: &Path) -> Result<Installed> {
+        // A second install would lose track of what the first one added (its connectors could then never be removed).
+        if self.list().iter().any(|x| x.name == f.name) {
+            self.drop_unused(&f.dir, &self.list());
+            return Err(Error::msg(format!("the {} plugin is installed already: remove it first to install it again", f.name)));
+        }
         let chosen: Vec<&Part> = f.parts.iter().filter(|p| picks.contains(&p.id)).collect();
         if chosen.is_empty() {
             return Err(Error::msg("nothing ticked"));
@@ -245,6 +250,20 @@ impl Plugins {
         Ok(inst)
     }
 
+    /// An unpacked zip lives in BHAI's own plugin folder: removed once no installed plugin comes from it (one zip can
+    /// hold several plugins).
+    fn drop_unused(&self, src: &Path, installed: &[Installed]) {
+        if !src.starts_with(&self.dir) || src == self.dir {
+            return;
+        }
+        let Some(top) = src.strip_prefix(&self.dir).ok().and_then(|r| r.components().next()) else { return };
+        let top = self.dir.join(top.as_os_str());
+        if installed.iter().any(|x| PathBuf::from(&x.source).starts_with(&top)) {
+            return;
+        }
+        let _ = crate::tools::remove_tree_no_follow(&top);
+    }
+
     /// Removes what the plugin added (its skills in `scope`, its connectors) and forgets it.
     pub fn remove(&self, name: &str, mem: &MemoryStore, mcp: &crate::mcp::Store) -> Result<Vec<String>> {
         let mut all = self.list();
@@ -256,14 +275,8 @@ impl Plugins {
         for c in &p.connectors {
             let _ = mcp.delete(c);
         }
-        // An unpacked zip lives in BHAI's own plugin folder: removed with the plugin.
-        let src = PathBuf::from(&p.source);
-        if src.starts_with(&self.dir) && src != self.dir {
-            if let Some(top) = src.strip_prefix(&self.dir).ok().and_then(|r| r.components().next()) {
-                let _ = crate::tools::remove_tree_no_follow(&self.dir.join(top.as_os_str()));
-            }
-        }
         self.write(&all)?;
+        self.drop_unused(&PathBuf::from(&p.source), &all);
         Ok(p.connectors)
     }
 }

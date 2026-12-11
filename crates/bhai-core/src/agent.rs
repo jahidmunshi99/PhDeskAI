@@ -375,6 +375,14 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
     if chat.messages.iter().any(|m| m.tool.as_ref().is_some_and(|t| !crate::memory::is_memory_tool(&t.name))) {
         rc.tainted.store(true, Ordering::SeqCst);
     }
+    {
+        let outside = chat.messages.iter().any(|m| m.tool.as_ref().is_some_and(|t| brings_outside_text(&t.name)));
+        let links = user_links(chat);
+        let mut st = rc.sites.lock().unwrap();
+        st.outside_text |= outside;
+        drop(st);
+        remember_links(rc, links.into_iter());
+    }
     let model = pick_model(client, s).await?;
     let mut ctx = ctx_len(s, &model);
     // A server that refused a request as too large (Groq's free plan: one request ≤ its tokens per minute):
@@ -674,6 +682,10 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                     None => ToolOutcome::err(&call.name, call.name.clone(), "no project folder is open in this chat, so file tools are not available".into()),
                 }
             };
+            // After the tool ran: its own read was judged before this text came in.
+            if brings_outside_text(&call.name) {
+                rc.sites.lock().unwrap().outside_text = true;
+            }
             let mut t = Message::new(Role::Tool);
             t.tool_call_id = Some(call.id.clone());
             t.content = outcome.model_text;
@@ -2413,12 +2425,12 @@ async fn devserver_call(host: &dyn Host, name: &str, args: &str, root: &crate::p
             let which = s("name");
             let summary = format!("Start dev server {which}");
             let Some(found) = ds.find(pid, root.path(), &which) else { return ToolOutcome::err(name, summary, format!("no server `{which}` in this project (see dev_server_list)")) };
-            let mut approve = false;
+            let mut approve: Option<String> = None;
             if ds.list(pid, root.path()).iter().any(|x| x.id == found.id && x.needs_ok) {
                 let shown = if found.folder.is_empty() { found.command.clone() } else { format!("cd {} && {}", found.folder, found.command) };
                 let summary = format!("{summary} (from .claude/launch.json)");
                 match ask(host, rc, "command", &summary, None, Some(shown), &never).await {
-                    Decision::Allow | Decision::AllowAlways => approve = true,
+                    Decision::Allow | Decision::AllowAlways => approve = Some(crate::devservers::fingerprint(&found.command, &found.folder)),
                     Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
                     _ => return ToolOutcome::denied(name, summary, "This server needs its own approval."),
                 }
@@ -2427,7 +2439,7 @@ async fn devserver_call(host: &dyn Host, name: &str, args: &str, root: &crate::p
                 return ToolOutcome::denied(name, summary, "Stopped by the user.");
             }
             let (ds2, r, p, id, stop) = (ds.clone(), root.clone(), pid.to_string(), found.id.clone(), rc.cancel.clone());
-            let task = match tokio::task::spawn_blocking(move || ds2.start(&p, &r, &id, approve, &stop)).await {
+            let task = match tokio::task::spawn_blocking(move || ds2.start(&p, &r, &id, approve.as_deref(), &stop)).await {
                 Ok(Ok(t)) => t,
                 Ok(Err(e)) => return ToolOutcome::err(name, summary, e.to_string()),
                 Err(e) => return ToolOutcome::err(name, summary, format!("start failed: {e}")),
@@ -2623,7 +2635,7 @@ async fn web_call(host: &dyn Host, name: &str, args: &str, s: &Settings, rc: &Ru
     let always = rc.web_always.as_ref().is_some_and(|a| a.contains(&origin));
     // Auto and Bypass read web pages without a card (his 1/a, 2026-12-11), except an address the model composed a
     // query for: that still asks in every mode. Counts also for a card that is waiting when the mode changes.
-    let by_level = || rc.perms.commands.load(Ordering::SeqCst) && web_free(&rc.sites.lock().unwrap(), &url, true);
+    let by_level = || rc.perms.commands.load(Ordering::SeqCst) && web_free_by_level(&rc.sites.lock().unwrap(), &url);
     let free = web_free(&rc.sites.lock().unwrap(), &url, always) || by_level();
     if !free {
         match ask(host, rc, "fetch", &format!("{} a page on {origin}", if shot { "Take a picture of" } else { "Read" }), None, Some(url.to_string()), &by_level).await {
@@ -2718,6 +2730,36 @@ pub(crate) fn web_free(st: &crate::browser::SiteState, url: &reqwest::Url, alway
     (always || st.web.contains(&crate::web::origin(url))) && (bare.query().is_none() || st.web_links.contains(bare.as_str()))
 }
 
+/// Auto / Bypass read a page without a card when the address was shown (search results, pages, the user's own
+/// messages), or, while the chat holds no outside text yet, when it has no query part. Once outside text is in,
+/// an address the model wrote itself asks: its path could carry data to a site named by planted instructions.
+pub(crate) fn web_free_by_level(st: &crate::browser::SiteState, url: &reqwest::Url) -> bool {
+    let mut bare = url.clone();
+    bare.set_fragment(None);
+    st.web_links.contains(bare.as_str()) || (!st.outside_text && bare.query().is_none())
+}
+
+/// Tools whose results are text from outside the user's own project.
+pub(crate) fn brings_outside_text(tool: &str) -> bool {
+    tool.starts_with("web_")
+        || tool.starts_with("mail_")
+        || tool.starts_with("mcp__")
+        || tool.starts_with("browser_")
+        || matches!(tool, "read_outside" | "extract_zip" | "server_run" | "ask_agent")
+}
+
+/// Web addresses the user wrote in their own messages count as shown.
+fn user_links(chat: &Chat) -> Vec<String> {
+    chat.messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| m.content.split_whitespace().map(|w| w.trim_start_matches(|c: char| matches!(c, '(' | '[' | '<' | '"' | '\'')).to_string()).collect::<Vec<_>>())
+        .filter(|w| w.starts_with("http://") || w.starts_with("https://"))
+        .map(|w| w.trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | ']' | '>' | '"' | '\'' | ';' | ':' | '!' | '?')).to_string())
+        .take(1000)
+        .collect()
+}
+
 /// Addresses the model was shown (kept per chat while BHAI runs, at most 5,000).
 fn remember_links(rc: &RunCtx, urls: impl Iterator<Item = String>) {
     let mut st = rc.sites.lock().unwrap();
@@ -2807,7 +2849,13 @@ async fn mcp_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &Run
     }
     let value: Value = serde_json::from_str(args).unwrap_or(json!({}));
     let shown_args = serde_json::to_string_pretty(&value).unwrap_or_default();
-    let shown: String = format!("{summary}\n{}", shown_args.chars().take(20_000).collect::<String>());
+    // A card shows the WHOLE call: arguments too long to show are refused, never cut (a long body could hide a
+    // later "to" field the user would approve without seeing it).
+    const SHOW_MAX: usize = 20_000;
+    if shown_args.chars().count() > SHOW_MAX {
+        return ToolOutcome::err(name, summary, format!("the arguments are too long to show for approval ({} characters, at most {SHOW_MAX}); send less at a time", shown_args.chars().count()));
+    }
+    let shown: String = format!("{summary}\n{shown_args}");
     // Reading allowance is bound to the connector AND where it points (a changed command/address asks again).
     let key = format!("{}|{}", cfg.id, serde_json::to_string(&cfg.transport).unwrap_or_default());
     let covered = || match class {
@@ -2882,7 +2930,13 @@ async fn mail_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &Ru
         if let Err(e) = crate::mail::check_draft(&d) {
             return ToolOutcome::err(name, summary, e.to_string());
         }
-        let reply = int("reply_uid").map(|u| (text("reply_folder"), u as u32));
+        let reply = match int("reply_uid") {
+            None => None,
+            Some(u) => match u32::try_from(u) {
+                Ok(u) if u > 0 => Some((text("reply_folder"), u)),
+                _ => return ToolOutcome::err(name, summary, "reply_uid must be a message number from mail_list or mail_search".into()),
+            },
+        };
         let shown = format!(
             "From: {}\nTo: {}{}\nSubject: {}{}\n\n{}",
             acct.email,
@@ -3113,5 +3167,31 @@ mod handoff_guard_tests {
         assert!(!touches_handoff(r#"{"scope":"global","name":"handoff"}"#));
         assert!(!touches_handoff(r#"{"scope":"project","name":"handoff-ideas"}"#));
         assert!(!touches_handoff("not json"));
+    }
+}
+
+#[cfg(test)]
+mod web_level_tests {
+    use super::*;
+
+    #[test]
+    fn auto_reads_composed_addresses_only_before_outside_text() {
+        let mut st = crate::browser::SiteState::default();
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(web_free_by_level(&st, &u("https://docs.rs/serde")));
+        assert!(!web_free_by_level(&st, &u("https://x.example/?q=1")), "a composed query always asks");
+        st.outside_text = true;
+        assert!(!web_free_by_level(&st, &u("https://attacker.example/c2VjcmV0")), "after outside text a composed path asks");
+        st.web_links.insert("https://docs.rs/serde".into());
+        assert!(web_free_by_level(&st, &u("https://docs.rs/serde#x")), "a shown address still reads freely");
+        assert!(brings_outside_text("web_fetch") && brings_outside_text("mcp__fiverr__list") && brings_outside_text("mail_read") && !brings_outside_text("read_file"));
+    }
+
+    #[test]
+    fn user_links_are_taken_from_user_messages() {
+        let mut m = Message::new(Role::User);
+        m.content = "check https://example.com/page, and (https://a.test/x).".into();
+        let c = Chat { id: crate::new_id(), project_id: None, title: "t".into(), mode: Mode::Chat, effort: None, created: 0, updated: 0, messages: vec![m], summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, api: None, suggest: None, pinned: false, archived: false };
+        assert_eq!(user_links(&c), vec!["https://example.com/page", "https://a.test/x"]);
     }
 }

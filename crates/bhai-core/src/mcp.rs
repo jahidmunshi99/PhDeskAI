@@ -374,18 +374,31 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
+/// Actions that send, pay, delete or run something: such a tool asks every time.
 const RISKY: &[&str] = &[
-    "send", "post", "publish", "tweet", "reply", "email", "mail", "message", "dm", "invite", "share", "notify", "broadcast", "pay", "payment", "purchase", "buy",
-    "checkout", "order", "transfer", "charge", "refund", "withdraw", "deposit", "trade", "sell", "delete", "remove", "destroy", "drop", "erase", "purge", "wipe",
-    "truncate", "cancel", "terminate", "revoke", "ban", "kick", "accept", "approve", "decline", "reject", "submit", "merge", "deploy", "release", "execute",
-    "exec", "run", "shell", "sudo", "kill", "shutdown", "restart", "reboot", "archive", "unsubscribe", "close", "sign", "upload", "grant",
+    "send", "post", "publish", "tweet", "reply", "invite", "share", "notify", "broadcast", "pay", "purchase", "buy", "checkout", "transfer", "charge",
+    "refund", "withdraw", "deposit", "trade", "sell", "delete", "remove", "destroy", "drop", "erase", "purge", "wipe", "truncate", "cancel", "terminate",
+    "revoke", "ban", "kick", "accept", "approve", "decline", "reject", "submit", "merge", "deploy", "release", "execute", "exec", "run", "shell", "sudo",
+    "kill", "shutdown", "restart", "reboot", "archive", "unsubscribe", "close", "sign", "upload", "grant",
 ];
+/// Things that are sent or paid: risky unless the tool's name starts with a reading verb ("get_email" reads,
+/// "email_customer" or "message" sends).
+const RISKY_OBJECTS: &[&str] = &["email", "mail", "message", "dm", "payment", "order"];
 const READ: &[&str] = &[
     "get", "list", "search", "read", "fetch", "find", "query", "lookup", "look", "view", "show", "describe", "count", "check", "status", "browse", "retrieve",
     "inspect", "explain", "info", "whoami", "summary", "summarize", "preview", "download", "export", "resolve", "validate",
 ];
 /// A read verb followed by one of these is still a write ("read_and_delete" is caught by RISKY anyway).
 const NOT_READ: &[&str] = &["create", "update", "set", "edit", "write", "add", "put", "patch", "save", "modify", "change", "move", "rename", "mark", "toggle"];
+
+/// A word made of several run together ("sendemail", "deletefile"): risky when it starts with a risky action or holds
+/// a risky object. Errs on the side of asking ("postgres" asks too).
+fn glued_risky(w: &str) -> bool {
+    if READ.contains(&w) || NOT_READ.contains(&w) {
+        return false;
+    }
+    RISKY.iter().any(|v| w.len() > v.len() && w.starts_with(v)) || RISKY_OBJECTS.iter().any(|o| w.len() > o.len() && w.contains(o))
+}
 
 pub fn class_of(t: &Tool) -> Class {
     let w: Vec<String> = words(&t.name).into_iter().chain(words(&t.title)).collect();
@@ -397,6 +410,9 @@ pub fn class_of(t: &Tool) -> Class {
     let first_read = words(&t.name).first().is_some_and(|f| READ.contains(&f.as_str()));
     if first_read && t.read_only_hint != Some(false) && !w.iter().any(|x| NOT_READ.contains(&x.as_str())) {
         return Class::Read;
+    }
+    if w.iter().any(|x| RISKY_OBJECTS.contains(&x.as_str()) || glued_risky(x)) {
+        return Class::Risky;
     }
     Class::Write
 }
@@ -543,7 +559,8 @@ impl Conn {
         let link = match &cfg.transport {
             Transport::Stdio { command, args, env } => Link::Stdio(start_stdio(command, args, env, stale.clone())?),
             Transport::Http { url, headers } => Link::Http(HttpLink {
-                client: reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(20)).build().map_err(|e| Error::msg(e.to_string()))?,
+                // No redirects: one would carry the connector's own headers (API keys) and the call to another site.
+                client: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(20)).build().map_err(|e| Error::msg(e.to_string()))?,
                 url: url.clone(),
                 headers: headers.clone(),
                 session: Mutex::new(None),
@@ -720,6 +737,17 @@ fn base_env() -> Vec<(String, std::ffi::OsString)> {
     v
 }
 
+/// Replaces every configured secret value in a line of connector output.
+fn mask_secrets(line: &str, secrets: &[String]) -> String {
+    let mut out = line.to_string();
+    for s in secrets {
+        if out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "•••");
+        }
+    }
+    out
+}
+
 fn start_stdio(command: &str, args: &[String], env: &BTreeMap<String, String>, stale: Arc<AtomicBool>) -> Result<StdioLink> {
     let program = crate::agents::find_program(command.trim()).ok_or_else(|| Error::msg(format!("{command} was not found on this computer (install it, or give its full path)")))?;
     let mut c = tokio::process::Command::new(&program);
@@ -780,9 +808,12 @@ fn start_stdio(command: &str, args: &[String], env: &BTreeMap<String, String>, s
     }
     {
         let log = log.clone();
+        // The connector's own settings (tokens) are write-only: masked if it prints them.
+        let secrets: Vec<String> = env.values().filter(|v| v.chars().count() >= 4).cloned().collect();
         tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
+                let l = mask_secrets(&l, &secrets);
                 let mut g = log.lock().unwrap();
                 if g.len() >= 200 {
                     g.pop_front();
@@ -828,8 +859,20 @@ impl HttpLink {
         let resp = rq.json(m).send().await.map_err(|e| Error::msg(format!("could not reach the connector: {}", e.without_url())))?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             let www = resp.headers().get("www-authenticate").and_then(|h| h.to_str().ok()).map(String::from);
-            *LAST_WWW.lock().unwrap() = www;
+            // Kept per connector address: another connector's sign-in must never use it.
+            let mut w = LAST_WWW.lock().unwrap();
+            match www {
+                Some(h) => {
+                    w.insert(self.url.clone(), h);
+                }
+                None => {
+                    w.remove(&self.url);
+                }
+            }
             return Err(Error::msg(SIGN_IN));
+        }
+        if resp.status().is_redirection() {
+            return Err(Error::msg(format!("the connector's address answered with a redirect ({}); put its final address in the connector's settings", resp.status().as_u16())));
         }
         if let Some(s) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
             if s.len() <= 512 && s.chars().all(|c| c.is_ascii_graphic()) {
@@ -910,7 +953,7 @@ async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>> {
 }
 
 /// The WWW-Authenticate of the last 401 (for the sign-in that follows).
-static LAST_WWW: Mutex<Option<String>> = Mutex::new(None);
+static LAST_WWW: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
 
 // ------------------------------------------------------------ the hub
 
@@ -1146,7 +1189,7 @@ impl Hub {
     pub async fn sign_in(&self, id: &str, open: &(dyn Fn(&str) + Send + Sync), cancel: &CancellationToken) -> Result<()> {
         let cfg = self.store.get(id).ok_or_else(|| Error::msg("that connector is gone"))?;
         let Transport::Http { url, .. } = &cfg.transport else { return Err(Error::msg("only online connectors sign in")) };
-        let www = LAST_WWW.lock().unwrap().clone();
+        let www = LAST_WWW.lock().unwrap().remove(url.as_str());
         let t = crate::oauth::sign_in(url, www.as_deref(), open, Duration::from_secs(300), cancel).await?;
         self.store.set_token(id, Some(t))?;
         self.stop(id).await;
@@ -1322,6 +1365,14 @@ mod tests {
         assert_eq!(class_of(&tool("get_and_set_flag", Some(true))), Class::Write);
         // Words are whole: "orders" is not "order", so listing orders only reads.
         assert_eq!(class_of(&tool("list_orders", None)), Class::Read);
+        // Words run together are still seen; a bare object that is sent asks too.
+        for n in ["sendemail", "deletefile", "SendEmail", "paybill", "email", "message_user", "emailcustomer"] {
+            assert_eq!(class_of(&tool(n, None)), Class::Risky, "{n}");
+        }
+        // Reading mail or messages is reading.
+        for n in ["get_email", "list_messages", "read_message", "search_mail"] {
+            assert_eq!(class_of(&tool(n, None)), Class::Read, "{n}");
+        }
     }
 
     #[test]
