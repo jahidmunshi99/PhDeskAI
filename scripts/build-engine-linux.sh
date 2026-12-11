@@ -86,7 +86,13 @@ check_deps() { # <file> [extra allowed soname regex]
 # Never publish the build machine's folder paths: C/C++ record source paths (asserts, logs).
 PREFIX_MAP="-ffile-prefix-map=$HOME=/home -ffile-prefix-map=$ROOT=/build -ffile-prefix-map=$SRCROOT=/src"
 STATIC_RT="-static-libstdc++ -static-libgcc"
-COMMON=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_C_FLAGS="$PREFIX_MAP" -DCMAKE_CXX_FLAGS="$PREFIX_MAP")
+# arm64: Ubuntu 22.04's gcc 11 knows neither the newest Arm CPU variants llama.cpp builds (armv9.2-a+sme)
+# nor Tesseract's dot-product code; clang 15 builds both. x86_64 keeps gcc.
+ARM_CC=()
+if [ "$(uname -m)" = aarch64 ]; then
+  ARM_CC=(-DCMAKE_C_COMPILER=clang-15 -DCMAKE_CXX_COMPILER=clang++-15)
+fi
+COMMON=("${ARM_CC[@]}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_C_FLAGS="$PREFIX_MAP" -DCMAKE_CXX_FLAGS="$PREFIX_MAP")
 
 # ---- Vulkan build toolchain: headers, SPIR-V headers, glslc (pinned; cached by marker) ----
 STAMP="$TOOLS/.built-$VULKAN_SDK_TAG-$SHADERC_COMMIT"
@@ -119,14 +125,8 @@ echo "vulkan: headers $VULKAN_SDK_TAG, glslc $("$TOOLS/bin/glslc" --version | he
 SRC="$SRCROOT/llama.cpp"
 fetch_src "$SRC" https://github.com/ggml-org/llama.cpp.git "$LLAMA_TAG" "$LLAMA_COMMIT"
 B="$SRC/build-$TRIPLE"
-# arm64: Ubuntu 22.04's gcc 11 does not know the newest Arm CPU variants (armv9.2-a+sme) that
-# GGML_CPU_ALL_VARIANTS builds; clang 15 does. x86_64 keeps gcc.
-LLAMA_CC=()
-if [ "$(uname -m)" = aarch64 ]; then
-  LLAMA_CC=(-DCMAKE_C_COMPILER=clang-15 -DCMAKE_CXX_COMPILER=clang++-15)
-fi
 # shellcheck disable=SC2016 # $ORIGIN is for the dynamic loader, not the shell
-cmake -S "$SRC" -B "$B" "${COMMON[@]}" "${LLAMA_CC[@]}" "${VK[@]}" -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+cmake -S "$SRC" -B "$B" "${COMMON[@]}" "${VK[@]}" -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
   -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=ON -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF \
   -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_HTML=OFF \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib/BHAI/engines/llama:$ORIGIN' >/dev/null
