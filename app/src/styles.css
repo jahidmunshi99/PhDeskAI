@@ -933,3 +933,10 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .browser-server-row > .field { flex: 1 1 120px; }
 .browser-server-row.end { justify-content: flex-end; }
 .confirm-text { white-space: pre-line; overflow-wrap: anywhere; }
+.pictures-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pictures-choices { display: flex; flex-direction: column; gap: 2px; }
+.pictures-choice { display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; min-height: 36px; min-width: 0; }
+.pictures-choice:hover { background: var(--row-hover); }
+.pictures-choice.off { opacity: 0.55; cursor: default; }
+.pictures-choice input { margin-top: 3px; flex-shrink: 0; }
+.pictures-choice-text { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }

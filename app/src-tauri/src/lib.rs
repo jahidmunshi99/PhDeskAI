@@ -2153,22 +2153,89 @@ fn set_chat_options(state: State<'_, AppState>, id: String, mode: Mode, effort: 
 struct ImageModelInfo {
     name: String,
     size_bytes: u64,
+    /// Made by an online service (it costs API credit; the description leaves this computer).
+    online: bool,
 }
 
-/// The installed image model, if any.
+const NO_PICTURES: &str = "Nothing can make pictures yet: download the image model (Settings › Models › Pictures) or add an API connection that has an image model (OpenAI, Gemini).";
+
+/// Where pictures are made now (Settings › Pictures), or None when nothing can make them.
+fn picture_source(state: &AppState) -> Option<bhai_core::image::Source> {
+    let local = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
+    let s = state.settings.lock().unwrap();
+    bhai_core::image::resolve(&s.picture_source, local, &s.connections)
+}
+
+#[derive(Serialize)]
+struct PictureChoice {
+    value: String,
+    label: String,
+    detail: String,
+    available: bool,
+}
+
+/// The choices for Settings › Pictures › "Make pictures with", the saved one, and what it resolves to now.
 #[tauri::command]
-fn image_model() -> Option<ImageModelInfo> {
-    let m = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()))?;
-    let size_bytes = [&m.diffusion, &m.text_encoder, &m.vae].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|x| x.len()).sum();
-    Some(ImageModelInfo { name: m.name, size_bytes })
+fn picture_sources(state: State<'_, AppState>) -> serde_json::Value {
+    let local = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
+    let (current, conns) = {
+        let s = state.settings.lock().unwrap();
+        (s.picture_source.clone(), s.connections.clone())
+    };
+    let now = bhai_core::image::resolve(&current, local.clone(), &conns);
+    let mut v = vec![
+        PictureChoice { value: "auto".into(), label: "Auto".into(), detail: "This Mac's image model when it is downloaded, else the first API connection with an image model".into(), available: true },
+        PictureChoice {
+            value: "local".into(),
+            label: format!("On this computer{}", local.as_ref().map(|m| format!(" · {}", m.name)).unwrap_or_default()),
+            detail: if local.is_some() { "Free and private; the chat model is unloaded while it draws".into() } else { "Not downloaded yet (Settings › Models › Pictures)".into() },
+            available: local.is_some(),
+        },
+    ];
+    for c in conns.iter() {
+        for m in bhai_core::image::image_models(&c.models) {
+            v.push(PictureChoice {
+                value: format!("api:{}:{m}", c.id),
+                label: format!("{} · {m}", c.name),
+                detail: if c.enabled { "Online: the description is sent to this service and uses your API credit".into() } else { "This connection is switched off".into() },
+                available: c.enabled,
+            });
+        }
+    }
+    serde_json::json!({ "current": current, "choices": v, "now": now.map(|s| s.label()) })
+}
+
+#[tauri::command]
+fn set_picture_source(state: State<'_, AppState>, value: String) -> CmdResult<()> {
+    let ok = value == "auto" || value == "local" || value.strip_prefix("api:").and_then(|r| r.split_once(':')).is_some_and(|(id, m)| {
+        state.settings.lock().unwrap().connections.iter().any(|c| c.id == id && bhai_core::image::image_models(&c.models).iter().any(|x| x == m))
+    });
+    if !ok {
+        return Err("That picture maker is not available.".into());
+    }
+    let mut s = state.settings.lock().unwrap();
+    s.picture_source = value;
+    state.store.save_settings(&s).map_err(e2s)
+}
+
+/// Where pictures are made now, if anything can make them.
+#[tauri::command]
+fn image_model(state: State<'_, AppState>) -> Option<ImageModelInfo> {
+    match picture_source(&state)? {
+        bhai_core::image::Source::Local(m) => {
+            let size_bytes = [&m.diffusion, &m.text_encoder, &m.vae].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|x| x.len()).sum();
+            Some(ImageModelInfo { name: m.name, size_bytes, online: false })
+        }
+        s => Some(ImageModelInfo { name: s.label(), size_bytes: 0, online: true }),
+    }
 }
 
 /// Image mode on/off for a chat, and its picture size.
 #[tauri::command]
 fn set_chat_image(state: State<'_, AppState>, id: String, on: bool, size: String) -> CmdResult<Chat> {
     let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
-    if on && bhai_core::image::find_model(&engine_host::image_models_dir(&data_root())).is_none() {
-        return Err("No image model is installed yet.".into());
+    if on && picture_source(&state).is_none() {
+        return Err(NO_PICTURES.into());
     }
     bhai_core::image::size_of(&size).map_err(e2s)?;
     let mut c = state.store.load_chat(&id).map_err(e2s)?;
@@ -2372,7 +2439,7 @@ fn reserve(state: &AppState, id: &str, busy: &str) -> CmdResult<Slot> {
 /// retry, regenerate), put back whole if the run ends with no new answer: a dead server or an early
 /// Stop must never lose the old answer, the later messages or the message's own text.
 fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Project>, channel: Channel<Event>, restore: Option<Chat>, direct_image: Option<bhai_core::image::ImageRequest>) {
-    let image_model = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
+    let image_model = picture_source(state);
     let image_slot = image_model.as_ref().map(|_| Arc::new(Mutex::new(direct_image)));
     let run_perms = state.perms.lock().unwrap().entry(chat.id.clone()).or_default().clone();
     // Read once, before the struct: a lock guard made inside a field expression lives until the whole
@@ -2526,7 +2593,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         // A requested picture that was not drawn means there is no new answer (the old one comes back).
         let mut picture_failed = false;
         if let (Some(req), Some(model)) = (wanted, image_model) {
-            picture_failed = cancel2.is_cancelled() || !draw_image(&heavy, &engine, &usage, host2.as_ref(), &mut done, &model, &req, &cancel2).await;
+            picture_failed = cancel2.is_cancelled() || !draw_picture(&heavy, &engine, &usage, host2.as_ref(), &mut done, &model, &req, &cancel2).await;
         }
         let new_answer = !picture_failed && done.messages[base_len.min(done.messages.len())..].iter().any(|m| m.role == Role::Assistant && (!m.content.is_empty() || !m.tool_calls.is_empty() || !m.images.is_empty()));
         if let Some(before) = restore.filter(|_| !new_answer) {
@@ -2544,6 +2611,45 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         }
         let _ = done_channel.send(Event::Done);
     });
+}
+
+/// Makes the picture where Settings › Pictures says: on this computer (`draw_image`) or online.
+#[allow(clippy::too_many_arguments)]
+async fn draw_picture(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bhai_core::usage::Ledger, host: &dyn Host, chat: &mut Chat, src: &bhai_core::image::Source, req: &bhai_core::image::ImageRequest, cancel: &CancellationToken) -> bool {
+    let (connection, base_url, api_key, model) = match src {
+        bhai_core::image::Source::Local(m) => return draw_image(heavy, engine, usage, host, chat, m, req, cancel).await,
+        bhai_core::image::Source::Online { connection, base_url, api_key, model } => (connection, base_url, api_key, model),
+    };
+    host.emit(Event::Progress { text: format!("Making the picture with {connection} ({model})…") });
+    let t0 = std::time::Instant::now();
+    let r = bhai_core::image::generate_online(base_url, api_key, model, req, cancel).await;
+    host.emit(Event::Progress { text: String::new() });
+    let (bytes, mime) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            if !cancel.is_cancelled() {
+                host.emit(Event::Error { text: format!("{connection} could not make the picture: {e}") });
+            }
+            return false;
+        }
+    };
+    use base64::Engine as _;
+    let mut msg = Message::new(Role::Assistant);
+    let dims = bhai_core::image::dimensions(&bytes).map(|(w, h)| format!("{w}×{h}, ")).unwrap_or_default();
+    msg.content = format!("**Picture** ({dims}made by {connection} · {model}, {:.0}s): {}", t0.elapsed().as_secs_f64(), req.prompt.trim());
+    if !req.text.trim().is_empty() {
+        msg.content.push_str(&format!("\n\nText on the picture: “{}”", req.text.trim()));
+        msg.overlay = Some(bhai_core::model::TextOverlay::new(&req.text));
+    }
+    msg.images = vec![format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))];
+    chat.messages.push(msg.clone());
+    chat.updated = now_ms();
+    if let Err(e) = host.save(chat) {
+        host.emit(Event::Error { text: format!("could not save the chat: {e}") });
+    }
+    host.emit(Event::Message { message: msg });
+    usage.image();
+    true
 }
 
 /// Draws a picture for `chat` once no chat uses the model: unloads the chat model, runs sd-cli, adds the
@@ -2728,11 +2834,11 @@ fn image_prompt<'a>(chat: &Chat, content: &'a str) -> Option<&'a str> {
 
 /// What a user message asks for besides a plain answer, refused here when it cannot be done: a picture
 /// to draw right away (returned), or "/claude <task>", "/codex <task>" (that AI works in the project folder).
-fn direct_request(chat: &Chat, project: Option<&Project>, content: &str) -> CmdResult<Option<bhai_core::image::ImageRequest>> {
+fn direct_request(state: &AppState, chat: &Chat, project: Option<&Project>, content: &str) -> CmdResult<Option<bhai_core::image::ImageRequest>> {
     let direct = image_prompt(chat, content).map(|r| bhai_core::image::from_user(r, &chat.image_size));
     if let Some(d) = &direct {
-        if bhai_core::image::find_model(&engine_host::image_models_dir(&data_root())).is_none() {
-            return Err("No image model is installed yet.".into());
+        if picture_source(state).is_none() {
+            return Err(NO_PICTURES.into());
         }
         bhai_core::image::check(d).map_err(e2s)?;
     }
@@ -2802,7 +2908,7 @@ async fn send_message(
         return Err("Type a message first.".into());
     }
     // Checked before anything is saved, so a refused request leaves no unanswered message.
-    let direct = direct_request(&chat, project.as_ref(), &msg.content)?;
+    let direct = direct_request(&state, &chat, project.as_ref(), &msg.content)?;
     if chat.messages.is_empty() || chat.title == "New chat" {
         chat.title = title_from(&msg.content);
     }
@@ -2882,7 +2988,7 @@ async fn rewind(state: State<'_, AppState>, chat_id: String, message_id: String,
         }
     }
     // Refused before anything changes on disk.
-    let direct = direct_request(&chat, project.as_ref(), &chat.messages[at].content)?;
+    let direct = direct_request(&state, &chat, project.as_ref(), &chat.messages[at].content)?;
     chat.messages.truncate(at + 1);
     drop_stale_summary(&mut chat, true);
     chat.suggest = None;
@@ -3730,6 +3836,8 @@ pub fn run() {
             updater::update_install,
             updater::update_open_page,
             set_chat_image,
+            picture_sources,
+            set_picture_source,
             browser_select_tab,
             browser_close_tab,
             browser_open_external,

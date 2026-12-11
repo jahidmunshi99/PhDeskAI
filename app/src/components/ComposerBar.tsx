@@ -157,7 +157,7 @@ export function ComposerBar(p: Props) {
   const capi = ca ? null : p.chatApi;
   const conn = capi ? p.connections.find((c) => c.id === capi.conn) : undefined;
   const apiModel = capi ? capi.model || conn?.default_model || "" : "";
-  const current = p.imageMode && p.imageModel ? p.imageModel.name.replace(/-/g, " ") : ca ? agentName : capi ? (apiModel ? apiModelName(apiModel) : conn?.name ?? "Connection") : chatModel;
+  const current = p.imageMode && p.imageModel ? (p.imageModel.online ? p.imageModel.name : p.imageModel.name.replace(/-/g, " ")) : ca ? agentName : capi ? (apiModel ? apiModelName(apiModel) : conn?.name ?? "Connection") : chatModel;
 
   const modelItems = (): MenuItem[] => {
     // Leaving picture mode or another AI changes the chat itself: only between answers.
@@ -228,8 +228,8 @@ export function ComposerBar(p: Props) {
     if (p.imageModel) {
       list.push({
         key: "__image",
-        label: p.imageModel.name.replace(/-/g, " "),
-        desc: `Makes pictures from your text · ${(p.imageModel.size_bytes / 1e9).toFixed(1)} GB`,
+        label: p.imageModel.online ? `Pictures · ${p.imageModel.name}` : p.imageModel.name.replace(/-/g, " "),
+        desc: p.imageModel.online ? "Makes pictures online · uses your API credit (Settings › Pictures)" : `Makes pictures from your text on this computer · ${(p.imageModel.size_bytes / 1e9).toFixed(1)} GB`,
         checked: p.imageMode,
         disabled: p.running && !p.imageMode,
         onPick: () => !p.imageMode && p.onImage(true, p.imageSize),

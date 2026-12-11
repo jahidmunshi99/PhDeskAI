@@ -153,7 +153,8 @@ export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "s
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
-export interface ImageModelInfo { name: string; size_bytes: number }
+export interface ImageModelInfo { name: string; size_bytes: number; online: boolean }
+export interface PictureChoices { current: string; now: string | null; choices: { value: string; label: string; detail: string; available: boolean }[] }
 export interface UsageTotals { answers: number; messages: number; prompt_tokens: number; output_tokens: number; cached_tokens: number; ms: number; images: number }
 export interface UsageSummary {
   today: UsageTotals; week: UsageTotals; month: UsageTotals; year: UsageTotals; all: UsageTotals;

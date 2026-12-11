@@ -505,6 +505,9 @@ pub struct Settings {
     /// the user types /handoff when they want it; a project set to "Always" still updates by itself).
     #[serde(default = "yes")]
     pub handoff_ask: bool,
+    /// Where pictures are made: "auto", "local", or "api:<connection id>:<model>" (see `image::resolve`).
+    #[serde(default = "auto")]
+    pub picture_source: String,
     /// "builtin" = BHAI runs the model itself; "external" = use `base_url` (LM Studio, Ollama, …).
     /// Since 0.2.8 an external server is a saved connection chosen per chat, and this stays "builtin".
     #[serde(default = "builtin")]
@@ -578,6 +581,7 @@ impl Default for Settings {
             api_compact_at: api_compact_default(),
             suggest_next: true,
             handoff_ask: true,
+            picture_source: auto(),
             engine: builtin(),
             connections: vec![],
             new_chat_api: None,

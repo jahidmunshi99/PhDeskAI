@@ -58,7 +58,11 @@ export default function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [imageModel, setImageModel] = useState<ImageModelInfo | null>(null);
   useEffect(() => {
-    api.imageModel().then(setImageModel).catch(() => {});
+    const load = () => void api.imageModel().then(setImageModel).catch(() => {});
+    load();
+    // Settings › Pictures changed where pictures are made.
+    window.addEventListener("bhai-pictures-changed", load);
+    return () => window.removeEventListener("bhai-pictures-changed", load);
   }, []);
   // Claude Code / Codex for the model menu: only the installed, signed-in ones the user did not hide.
   const [agentList, setAgentList] = useState<AgentStatus[]>([]);

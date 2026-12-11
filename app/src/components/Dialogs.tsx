@@ -3,6 +3,7 @@ import { WebAlways } from "./WebAlways";
 import { MailSection } from "./MailSection";
 import { ConnectorsSection } from "./ConnectorsSection";
 import { PluginsSection } from "./PluginsSection";
+import { PicturesSection } from "./PicturesSection";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectionsSection } from "./ConnectionsSection";
 import { PickerChoice } from "./PickerChoice";
@@ -349,6 +350,9 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         )}
         <h3>API connections</h3>
         <ConnectionsSection />
+
+        <h3>Pictures</h3>
+        <PicturesSection />
 
         <h3>Answers</h3>
         <div className="grid2">

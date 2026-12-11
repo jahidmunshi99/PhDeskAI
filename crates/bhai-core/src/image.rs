@@ -158,7 +158,7 @@ pub fn drawn_prompt(req: &ImageRequest) -> String {
 pub fn definition() -> serde_json::Value {
     serde_json::json!({"type":"function","function":{
         "name":"make_image",
-        "description":"Draw a picture from a description with BHAI's image model (Z-Image-Turbo, on this computer). Write the description in English, concrete and visual: subject, setting, style, lighting, colours, composition. The image model cannot write letters: never put words to show in `prompt`; put them in `text` instead, exactly as the user wants them (any language, e.g. Bangla), and BHAI writes them on the picture with a real font. The picture is drawn after your answer ends.",
+        "description":"Draw a picture from a description with the picture maker chosen in BHAI's Settings (on this computer, or an online image service). Write the description in English, concrete and visual: subject, setting, style, lighting, colours, composition. The image model cannot write letters: never put words to show in `prompt`; put them in `text` instead, exactly as the user wants them (any language, e.g. Bangla), and BHAI writes them on the picture with a real font. The picture is drawn after your answer ends.",
         "parameters":{"type":"object","properties":{
             "prompt":{"type":"string","description":"The picture, described in detail, with no words or letters in it (at most 2000 characters)."},
             "text":{"type":"string","description":"Optional: the exact words to write on the picture (a title, a greeting, a name). Leave out when the picture needs no words."},
@@ -423,4 +423,156 @@ mod tests {
         assert_eq!(parse_progress("[I] sample completed in 66.35 s --- executor.cpp:249").as_deref(), Some("Finishing the picture…"));
         assert_eq!(parse_progress("nothing here"), None);
     }
+}
+
+// ---- Pictures made online, through an API connection (OpenAI-style /images/generations) ----
+
+/// Where this chat's pictures are made.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// The image model on this computer.
+    Local(ImageModel),
+    /// An API connection's image model. The description is sent to that provider (it costs API credit).
+    Online { connection: String, base_url: String, api_key: String, model: String },
+}
+
+impl Source {
+    /// Shown in the picker and under each picture, e.g. "Z-Image-Turbo" or "OpenAI · gpt-image-2".
+    pub fn label(&self) -> String {
+        match self {
+            Source::Local(m) => m.name.clone(),
+            Source::Online { connection, model, .. } => format!("{connection} · {model}"),
+        }
+    }
+}
+
+/// The image models among a connection's model ids.
+pub fn image_models(models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|m| {
+            let m = m.to_ascii_lowercase();
+            m.contains("image") && !m.contains("vision") && !m.contains("embed") || m.starts_with("dall-e") || m.starts_with("imagen")
+        })
+        .cloned()
+        .collect()
+}
+
+/// Settings' "Make pictures with": "auto", "local", or "api:<connection id>:<model>".
+/// Auto = the model on this computer when installed, else the first switched-on connection with an image model.
+pub fn resolve(setting: &str, local: Option<ImageModel>, connections: &[crate::model::Connection]) -> Option<Source> {
+    let online = |c: &crate::model::Connection, m: &str| Source::Online { connection: c.name.clone(), base_url: c.base_url.clone(), api_key: c.api_key.clone(), model: m.to_string() };
+    match setting {
+        "local" => local.map(Source::Local),
+        s if s.starts_with("api:") => {
+            let rest = &s[4..];
+            let (id, model) = rest.split_once(':')?;
+            let c = connections.iter().find(|c| c.id == id && c.enabled)?;
+            image_models(&c.models).iter().any(|m| m == model).then(|| online(c, model))
+        }
+        _ => local.map(Source::Local).or_else(|| {
+            connections.iter().filter(|c| c.enabled).find_map(|c| {
+                let ms = image_models(&c.models);
+                // The provider's newest general model first: plain names ("gpt-image-2") before dated ones.
+                let dated = |m: &str| m.len() > 11 && m[m.len() - 10..].chars().filter(|c| c.is_ascii_digit()).count() == 8;
+                let pick = ms.iter().find(|m| !dated(m)).or(ms.first())?;
+                Some(online(c, pick))
+            })
+        }),
+    }
+}
+
+/// The size sent online: OpenAI's picture models take 1024², 1536×1024 and 1024×1536.
+fn online_size(model: &str, size: &str) -> &'static str {
+    let gpt = model.starts_with("gpt-image");
+    match size {
+        "1344x768" => if gpt { "1536x1024" } else { "1792x1024" },
+        "768x1344" => if gpt { "1024x1536" } else { "1024x1792" },
+        _ => "1024x1024",
+    }
+}
+
+/// What the returned bytes are (only pictures are accepted).
+pub fn picture_mime(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Makes one picture through an API connection. Returns the picture bytes and their type.
+pub async fn generate_online(base_url: &str, api_key: &str, model: &str, req: &ImageRequest, cancel: &CancellationToken) -> Result<(Vec<u8>, &'static str)> {
+    check(req)?;
+    let mut body = serde_json::json!({ "model": model, "prompt": drawn_prompt(req), "size": online_size(model, &req.size), "n": 1 });
+    // gpt-image models always answer with base64 and refuse this field; the others need it (else a link).
+    if !model.starts_with("gpt-image") {
+        body["response_format"] = "b64_json".into();
+    }
+    let url = format!("{}/images/generations", base_url.trim_end_matches('/'));
+    let send = crate::llm::client().post(&url).bearer_auth(api_key).timeout(std::time::Duration::from_secs(300)).json(&body).send();
+    let resp = tokio::select! {
+        r = send => r.map_err(|e| Error::msg(format!("could not reach the picture service: {e}")))?,
+        _ = cancel.cancelled() => return Err(Error::msg("Stopped by the user.")),
+    };
+    let status = resp.status();
+    // A picture as base64 is a few MB; refuse anything far bigger.
+    let mut bytes = Vec::new();
+    let mut resp = resp;
+    loop {
+        let chunk = tokio::select! {
+            c = resp.chunk() => c.map_err(|e| Error::msg(format!("the picture service stopped answering: {e}")))?,
+            _ = cancel.cancelled() => return Err(Error::msg("Stopped by the user.")),
+        };
+        let Some(c) = chunk else { break };
+        bytes.extend_from_slice(&c);
+        if bytes.len() > 60 * 1024 * 1024 {
+            return Err(Error::msg("the picture service sent too much data"));
+        }
+    }
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::msg(format!("the picture service answered {status} with something that is not JSON")))?;
+    if !status.is_success() {
+        let msg = v.pointer("/error/message").and_then(|m| m.as_str()).or_else(|| v.pointer("/0/error/message").and_then(|m| m.as_str())).unwrap_or("no reason given");
+        return Err(Error::msg(format!("{status}: {}", crate::shell::cap_text(msg, 600))));
+    }
+    let b64 = v.pointer("/data/0/b64_json").and_then(|x| x.as_str()).ok_or_else(|| Error::msg("the picture service sent no picture"))?;
+    use base64::Engine as _;
+    let pic = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| Error::msg("the picture service sent a damaged picture"))?;
+    let mime = picture_mime(&pic).ok_or_else(|| Error::msg("the picture service sent something that is not a picture"))?;
+    Ok((pic, mime))
+}
+
+#[cfg(test)]
+mod online_tests {
+    use super::*;
+    use crate::model::Connection;
+
+    fn conn(id: &str, name: &str, models: &[&str], on: bool) -> Connection {
+        Connection { id: id.into(), name: name.into(), base_url: "https://x/v1".into(), api_key: "k".into(), enabled: on, models: models.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn picks_the_picture_source() {
+        let cs = vec![conn("g", "Groq", &["llama-4"], true), conn("o", "OpenAI", &["gpt-6", "gpt-image-2-2026-04-21", "gpt-image-2", "omni-moderation"], true), conn("off", "Off", &["dall-e-3"], false)];
+        assert_eq!(image_models(&cs[1].models), vec!["gpt-image-2-2026-04-21", "gpt-image-2"]);
+        let local = ImageModel { name: "Z-Image-Turbo".into(), diffusion: "a".into(), text_encoder: "b".into(), vae: "c".into(), steps: 8 };
+        assert_eq!(resolve("auto", Some(local.clone()), &cs).unwrap().label(), "Z-Image-Turbo");
+        assert_eq!(resolve("auto", None, &cs).unwrap().label(), "OpenAI · gpt-image-2", "plain name before the dated one");
+        assert!(resolve("local", None, &cs).is_none());
+        assert_eq!(resolve("api:o:gpt-image-2", Some(local), &cs).unwrap().label(), "OpenAI · gpt-image-2");
+        assert!(resolve("api:o:gpt-6", None, &cs).is_none(), "only image models");
+        assert!(resolve("api:off:dall-e-3", None, &cs).is_none(), "a switched-off connection is never used");
+        assert!(resolve("auto", None, &cs[..1]).is_none());
+        assert_eq!(online_size("gpt-image-2", "1344x768"), "1536x1024");
+        assert!(picture_mime(b"\x89PNG\r\n\x1a\nxx").is_some() && picture_mime(b"<html>").is_none());
+    }
+}
+
+/// Width and height of a picture, read from its header.
+pub fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    ::image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok()?.into_dimensions().ok()
 }
