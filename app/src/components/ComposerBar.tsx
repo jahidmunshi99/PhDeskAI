@@ -19,7 +19,7 @@ interface Props {
   defaultEffort: string | null;
   effort: string | null;
   onEffort: (e: string | null) => void;
-  /** null = plain chat (no tools, nothing to permit). */
+  /** null = no menu (picture mode). */
   permission: Permission | null;
   onPermission: (p: Permission) => void;
   used: number | null;
@@ -120,9 +120,19 @@ const PERMS: { key: Permission; label: string; desc: string }[] = [
   { key: "plan", label: "Plan", desc: "Looks around and writes a plan first; you start the work" },
   { key: "ask", label: "Ask first", desc: "Asks before every edit and command" },
   { key: "accept", label: "Accept edits", desc: "Edits files without asking; commands still ask" },
-  { key: "auto", label: "Auto", desc: "Edits and everyday commands run without asking; risky ones (delete, sudo, git push, uploads, database drops…) still ask" },
-  { key: "bypass", label: "Bypass permissions", desc: "Runs every edit and command without asking, even risky ones" },
+  { key: "auto", label: "Auto", desc: "Edits, everyday commands and reading websites run without asking; risky ones (delete, sudo, git push, uploads, database drops…) still ask" },
+  { key: "bypass", label: "Bypass permissions", desc: "Runs every edit and command and reads websites without asking, even risky ones" },
 ];
+
+/** The same six levels in a chat without a project folder: no files to edit or commands to run here. */
+const PLAIN_DESC: Record<Permission, string> = {
+  read: "Answers only; never uses your apps",
+  plan: "Writes a plan first; you start the work",
+  ask: "Asks before every website, app action and server command",
+  accept: "Same as Ask first here: no project files to edit",
+  auto: "Reads websites without asking; clicks, typing and sending still ask",
+  bypass: "Reads websites without asking; clicks, typing and sending still ask",
+};
 
 /** The chat mode a permission needs: changing it changes the model's tools, so only between answers. */
 export function modeOf(p: Permission | null): "chat" | "plan" | "work" {
@@ -346,7 +356,7 @@ export function ComposerBar(p: Props) {
       {!p.imageMode && p.permission && (
         <PopMenu
           label="Permissions"
-          title="What BHAI may do in this project"
+          title={p.inProject ? "What BHAI may do in this project" : "What BHAI may do in this chat"}
           heading="Permissions"
           align="right"
           triggerClass={`pill-btn ${p.permission === "accept" ? "pill-on" : ""}`}
@@ -356,7 +366,7 @@ export function ComposerBar(p: Props) {
               key: x.key,
               label: x.label,
               // Read only changes which tools the model has: that waits for the answer to end.
-              desc: p.running && modeOf(x.key) !== modeOf(p.permission) ? "After this answer" : x.desc,
+              desc: p.running && modeOf(x.key) !== modeOf(p.permission) ? "After this answer" : p.inProject ? x.desc : PLAIN_DESC[x.key],
               kbd: String(i + 1),
               checked: p.permission === x.key,
               disabled: p.running && modeOf(x.key) !== modeOf(p.permission),

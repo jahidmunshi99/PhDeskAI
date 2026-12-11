@@ -301,7 +301,8 @@ export default function App() {
   const newChat = useCallback(
     async (projectId: string | null) => {
       try {
-        const c = await api.newChat(projectId, projectId ? undefined : "chat");
+        // Plain chats start at the same default permission as Code chats (they have the menu too now).
+        const c = await api.newChat(projectId, undefined);
         currentId.current = c.id;
         setChat(c);
         setProjectsOpen(false);
@@ -740,7 +741,9 @@ export default function App() {
         setDialog({
           kind: "confirm",
           title: "Bypass permissions?",
-          text: "In this chat BHAI will run every edit and every command without asking, even risky ones (deleting files, sudo, git push, database drops). Browser sites, clicks and typing still ask. Use it only in a project you can restore.",
+          text: chat.project_id
+            ? "In this chat BHAI will run every edit and every command without asking, even risky ones (deleting files, sudo, git push, database drops), and read websites without asking. Browser sites, clicks and typing still ask. Use it only in a project you can restore."
+            : "In this chat BHAI will read websites without asking. Browser sites, app clicks and typing still ask.",
           action: "Bypass",
           danger: true,
           onYes: () => void apply().catch((e) => showError(errText(e))),
@@ -1311,7 +1314,7 @@ export default function App() {
                     .then((eff) => setChat((old) => (old && old.id === id ? { ...old, effort: eff } : old)))
                     .catch((err) => showError(errText(err)));
                 }}
-                permission={project ? (chat.mode === "chat" ? "read" : chat.mode === "plan" ? "plan" : perm.bypass ? "bypass" : perm.commands ? "auto" : perm.edits ? "accept" : "ask") : null}
+                permission={chat.mode === "chat" ? "read" : chat.mode === "plan" ? "plan" : perm.bypass ? "bypass" : perm.commands ? "auto" : perm.edits ? "accept" : "ask"}
                 onPermission={(p) => void setPermission(p)}
                 used={usage?.estimated ?? null}
                 limit={ctxLimit}

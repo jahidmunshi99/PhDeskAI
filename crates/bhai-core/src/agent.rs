@@ -2449,9 +2449,12 @@ async fn web_call(host: &dyn Host, name: &str, args: &str, s: &Settings, rc: &Ru
     // An allowed site reads without asking, except an address with a query part that the model composed itself
     // (not shown by a search or a page): a query is the usual way to carry data out (agreed 2026-12-10, 2/a).
     let always = rc.web_always.as_ref().is_some_and(|a| a.contains(&origin));
-    let free = web_free(&rc.sites.lock().unwrap(), &url, always);
+    // Auto and Bypass read web pages without a card (his 1/a, 2026-12-11), except an address the model composed a
+    // query for: that still asks in every mode. Counts also for a card that is waiting when the mode changes.
+    let by_level = || rc.perms.commands.load(Ordering::SeqCst) && web_free(&rc.sites.lock().unwrap(), &url, true);
+    let free = web_free(&rc.sites.lock().unwrap(), &url, always) || by_level();
     if !free {
-        match ask(host, rc, "fetch", &format!("{} a page on {origin}", if shot { "Take a picture of" } else { "Read" }), None, Some(url.to_string()), &|| false).await {
+        match ask(host, rc, "fetch", &format!("{} a page on {origin}", if shot { "Take a picture of" } else { "Read" }), None, Some(url.to_string()), &by_level).await {
             Decision::Allow => {}
             Decision::AllowSite => {
                 rc.sites.lock().unwrap().web.insert(origin.clone());
