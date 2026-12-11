@@ -242,7 +242,9 @@ jobs:
           fi
           cd dist
           # (Git Bash's sha256sum may prefix a backslash; strip it so every OS writes the same format.)
-          for f in *; do h=$(sha256sum "$f"); h=${h%% *}; h=${h#\\}; printf '%s  %s\n' "$h" "$f"; done > "SHA256SUMS-$ID.txt"
+          # (Written outside the folder first, so the list never lists itself.)
+          for f in *; do h=$(sha256sum "$f"); h=${h%% *}; h=${h#\\}; printf '%s  %s\n' "$h" "$f"; done > "../SHA256SUMS-$ID.txt"
+          mv "../SHA256SUMS-$ID.txt" .
           cat "SHA256SUMS-$ID.txt"
 
       - name: Upload

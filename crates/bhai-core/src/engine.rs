@@ -1429,14 +1429,24 @@ pub fn auto_ctx(ram: u64, model_main_bytes: u64) -> u32 {
     }
     // Sized for the 8-bit KV cache (half the memory per token): twice what the same memory held before.
     let left = ram.saturating_sub(model_main_bytes).saturating_sub(4 * GB);
-    match left {
+    let by_tier = match left {
         x if x < GB => 8192,
         x if x < 2 * GB => 16384,
         x if x < 4 * GB => 32768,
         x if x < 8 * GB => 65536,
         x if x < 16 * GB => 131072,
         _ => 262144,
+    };
+    // A small model needs little memory per token (a 1.5B model ~7 KB at 8 bits, the 35B Qwen4 ~38 KB), so on a
+    // small computer it still gets the 32K a project chat needs (its tools alone are ~9K tokens). Rough, generous
+    // estimate: 6 KB per token per GB of model, from what is left or an eighth of the RAM, whichever is more.
+    let per_token = (model_main_bytes / GB).max(1) * (6 << 10);
+    let budget = left.max(ram / 8);
+    if model_main_bytes > ram / 2 {
+        return by_tier; // a big model for this computer: keep the careful size
     }
+    let by_size = [32768u32, 16384].into_iter().find(|&c| c as u64 * per_token <= budget).unwrap_or(8192);
+    by_tier.max(by_size)
 }
 
 #[cfg(test)]
@@ -1541,7 +1551,9 @@ mod tests {
     fn context_follows_free_memory() {
         const GB: u64 = 1 << 30;
         assert_eq!(auto_ctx(24 * GB, 15 * GB), 65536); // this Mac + the Qwen4 IQ3_XXS (8-bit cache)
-        assert_eq!(auto_ctx(16 * GB, 15 * GB), 8192);
+        assert_eq!(auto_ctx(16 * GB, 15 * GB), 8192); // a big model for this computer: careful size
+        assert_eq!(auto_ctx(4 * GB, GB + GB / 10), 32768); // a small VM + a 1.5B model: room for project chats
+        assert_eq!(auto_ctx(2 * GB, 8 * GB), 8192); // nothing fits: stay small
         assert_eq!(auto_ctx(64 * GB, 15 * GB), 262144);
         // At start: 64K when the Mac is idle (measured: 83% of 24 GB free), 32K when other apps hold the memory.
         assert_eq!(fit_ctx(65536, 15_500_000_000, 24 * GB * 83 / 100, true), 65536);
