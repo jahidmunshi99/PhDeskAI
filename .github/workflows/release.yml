@@ -166,7 +166,12 @@ jobs:
             PATS=("$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup" "$HOME/work/BHAI" "$RUNNER_TEMP")
           fi
           ARGS=(); for p in "${PATS[@]}"; do ARGS+=(-e "$p"); done
-          LEAKS=$(grep -rlaiF "${ARGS[@]}" "${SCAN[@]}" || true)
+          # Tauri's GStreamer asset plugin is built by the bundler without our path flags: it keeps the runner's
+          # generic Cargo paths (/home/runner/.cargo, public GitHub layout). It may not hold our project paths.
+          LEAKS=$(grep -rlaiF --exclude=libgsttauriasset.so "${ARGS[@]}" "${SCAN[@]}" || true)
+          if [ "$RUNNER_OS" != Windows ]; then
+            LEAKS+=$(find "${SCAN[@]}" -name libgsttauriasset.so -exec grep -laiF -e "$GITHUB_WORKSPACE" -e "$RUNNER_TEMP" {} + || true)
+          fi
           if [ -n "$LEAKS" ]; then
             echo "::error::these files contain runner paths:"
             while IFS= read -r f; do echo "$f"; grep -aoiF "${ARGS[@]}" "$f" | sort | uniq -c | head -5; done <<< "$LEAKS"
