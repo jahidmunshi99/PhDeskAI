@@ -597,6 +597,7 @@ mod tests {
             tainted: Default::default(),
             servers: None,
             mail: None,
+            mcp: None,
             web: false,
             ocr: None,
             render_tmp: None,

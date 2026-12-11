@@ -360,6 +360,8 @@ pub struct SiteState {
     pub servers: HashSet<String>,
     /// Mail accounts the user allowed in this chat (id|host|user): reading them does not ask again.
     pub mail: HashSet<String>,
+    /// Connectors whose reading tools the user allowed in this chat (id|transport).
+    pub mcp: HashSet<String>,
     /// Sites (origins) where the user allowed scripts in this chat ("Allow scripts on this site in this chat"):
     /// browser_eval runs there without a card; each run still shows as a step with its code.
     pub scripts: HashSet<String>,

@@ -151,6 +151,8 @@ pub struct RunCtx {
     pub servers: Option<Arc<crate::servers::Servers>>,
     /// The user's mail accounts, when the app keeps them (read / search / save drafts; never send).
     pub mail: Option<Arc<crate::mail::Mail>>,
+    /// The user's MCP connectors, when the app keeps them.
+    pub mcp: Option<Arc<crate::mcp::Hub>>,
     /// The direct internet tools (web_search, web_fetch) are offered.
     pub web: bool,
     /// Text in pictures for models that cannot see.
@@ -389,6 +391,22 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
     let pid = project.map(|p| p.id.clone());
     let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() }
         + &rc.mail.as_ref().map(|m| m.prompt_section()).unwrap_or_default();
+    // Connectors: started on first use (local ones may take a while the first time: npx downloads them).
+    // Read only and Plan get their reading tools only.
+    let (mcp_defs, mcp_text) = match rc.mcp.as_ref().filter(|h| h.has_enabled()) {
+        Some(h) => {
+            host.emit(Event::Progress { text: "Starting connectors…".into() });
+            let o = tokio::select! {
+                o = h.offer(chat.mode != Mode::Work) => o,
+                _ = rc.cancel.cancelled() => return Ok(()),
+            };
+            host.emit(Event::Progress { text: String::new() });
+            let text = if o.defs.is_empty() && o.problems.is_empty() { String::new() } else { crate::mcp::prompt_section(&o.problems, o.dropped) };
+            (o.defs, text)
+        }
+        None => (vec![], String::new()),
+    };
+    let srv_text = srv_text + &mcp_text;
     let asked_handoff = chat.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| crate::memory::wants_handoff(&m.content));
     let asked_skill = chat.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| crate::memory::wants_skill(&m.content));
     let mem_text = |pid: &Option<String>| {
@@ -430,6 +448,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         if rc.mail.as_ref().is_some_and(|m| !m.list().is_empty()) {
             defs.extend(crate::mail::definitions().into_iter().filter(|d| chat.mode == Mode::Work || d["function"]["name"] != "mail_draft"));
         }
+        defs.extend(mcp_defs.iter().cloned());
         defs.extend(crate::mac::definitions(&chat.mode, rc));
         if root.is_some() {
             let found = crate::agents::detect_handoff();
@@ -615,6 +634,8 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                     Some(root) => agent_call(host, &call.arguments, root, &chat.mode, rc).await,
                     None => ToolOutcome::err(&call.name, "Ask another AI".into(), "no project folder is open in this chat".into()),
                 }
+            } else if crate::mcp::is_mcp_tool(&call.name) {
+                mcp_call(host, &call.name, &call.arguments, &chat.mode, rc).await
             } else if crate::mail::is_mail_tool(&call.name) {
                 mail_call(host, &call.name, &call.arguments, &chat.mode, rc).await
             } else if crate::mac::is_mac_tool(&call.name) {
@@ -2624,6 +2645,68 @@ async fn server_call(host: &dyn Host, args: &str, s: &Settings, rc: &RunCtx) -> 
     };
     o.record.name = NAME.into();
     o
+}
+
+/// A connector (MCP) tool. Risky ones (send, post, pay, delete…) ask EVERY time, even in Bypass, showing the exact
+/// arguments; reading tools ask once per connector per chat ("Allow its reading tools in this chat"), not in Auto /
+/// Bypass; other tools ask each call except in Bypass. Read only / Plan: reading tools only. Results are untrusted.
+async fn mcp_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &RunCtx) -> ToolOutcome {
+    let Some(hub) = rc.mcp.clone() else { return ToolOutcome::err(name, "Connector".into(), "connectors are not available here".into()) };
+    let Some((cfg, t)) = hub.resolve(name) else {
+        return ToolOutcome::err(name, "Connector".into(), "that connector tool is not available (switched off or removed)".into());
+    };
+    let live = hub.tool(&cfg, &t.name).await;
+    // A tool the running server no longer describes is treated as a writer.
+    let class = live.as_ref().map(crate::mcp::class_of).unwrap_or(crate::mcp::Class::Write);
+    let server = crate::control::one_line(&cfg.name, 40);
+    let summary = format!("{} › {}", server, crate::control::one_line(&t.name, 80));
+    if *mode != Mode::Work && class != crate::mcp::Class::Read {
+        return ToolOutcome::denied(name, summary, "In Read only and Plan only the connectors' reading tools can be used.");
+    }
+    let value: Value = serde_json::from_str(args).unwrap_or(json!({}));
+    let shown_args = serde_json::to_string_pretty(&value).unwrap_or_default();
+    let shown: String = format!("{summary}\n{}", shown_args.chars().take(20_000).collect::<String>());
+    // Reading allowance is bound to the connector AND where it points (a changed command/address asks again).
+    let key = format!("{}|{}", cfg.id, serde_json::to_string(&cfg.transport).unwrap_or_default());
+    let covered = || match class {
+        crate::mcp::Class::Risky => false,
+        crate::mcp::Class::Read => rc.perms.commands.load(Ordering::SeqCst) || rc.sites.lock().unwrap().mcp.contains(&key),
+        crate::mcp::Class::Write => rc.perms.bypass.load(Ordering::SeqCst),
+    };
+    if !covered() {
+        let kind = match class {
+            crate::mcp::Class::Risky => "mcp_danger",
+            crate::mcp::Class::Read => "mcp_read",
+            crate::mcp::Class::Write => "mcp",
+        };
+        match ask(host, rc, kind, &summary, None, Some(shown), &covered).await {
+            Decision::Allow | Decision::AllowAlways => {}
+            Decision::AllowSite if class == crate::mcp::Class::Read => {
+                rc.sites.lock().unwrap().mcp.insert(key.clone());
+            }
+            Decision::AllowSite => {}
+            Decision::AllowAllEdits => return ToolOutcome::denied(name, summary, "Connector tools need their own approval."),
+            Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
+        }
+    }
+    if rc.cancel.is_cancelled() {
+        return ToolOutcome::denied(name, summary, "Stopped by the user.");
+    }
+    rc.tainted.store(true, Ordering::SeqCst);
+    match hub.call(&cfg, &t.name, value, &rc.cancel).await {
+        Ok(r) => {
+            let model = crate::mcp::result_for_model(&server, &t.name, &r);
+            let display: String = r.text.chars().take(6000).collect();
+            if r.is_error {
+                let mut o = ToolOutcome::err(name, summary, crate::control::one_line(&r.text, 300));
+                o.model_text = model;
+                o
+            } else {
+                ToolOutcome::ok(name, summary, model, display)
+            }
+        }
+        Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+    }
 }
 
 /// The mail tools. Reading (list, search, read) asks once per account per chat ("Allow this account in this chat"),

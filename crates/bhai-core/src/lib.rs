@@ -40,6 +40,8 @@ pub mod web;
 pub mod control;
 pub mod mac;
 pub mod mail;
+pub mod oauth;
+pub mod mcp;
 
 pub use reqwest;
 

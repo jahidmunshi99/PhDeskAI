@@ -86,6 +86,7 @@ struct AppState {
     import_scan: Mutex<Option<ImportScan>>,
     servers: Arc<bhai_core::servers::Servers>,
     mail: Arc<bhai_core::mail::Mail>,
+    mcp: Arc<bhai_core::mcp::Hub>,
     /// Held while side chats are listed+deleted with their main chat, or one is created.
     sides: std::sync::Mutex<()>,
     /// Mac app control per chat (allowed apps, last looks); cleared on Stop and when the chat is deleted.
@@ -1543,6 +1544,111 @@ async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<Stri
     }
 }
 
+// ------------------------------------------------------------ connectors (MCP)
+
+/// Settings › Connectors: every connector, with its tools once it ran (never env/header values).
+#[tauri::command]
+async fn mcp_list(state: State<'_, AppState>) -> CmdResult<Vec<bhai_core::mcp::ServerView>> {
+    Ok(state.mcp.views().await)
+}
+
+/// Adds or changes a connector; a running one is stopped so the change counts at its next use.
+#[tauri::command]
+async fn mcp_save(state: State<'_, AppState>, form: bhai_core::mcp::ServerForm) -> CmdResult<String> {
+    let c = state.mcp.store.save(form).map_err(e2s)?;
+    state.mcp.stop(&c.id).await;
+    Ok(c.id)
+}
+
+#[tauri::command]
+async fn mcp_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.mcp.stop(&id).await;
+    state.mcp.store.delete(&id).map_err(e2s)
+}
+
+#[tauri::command]
+async fn mcp_set_enabled(state: State<'_, AppState>, id: String, on: bool) -> CmdResult<()> {
+    state.mcp.store.set_enabled(&id, on).map_err(e2s)?;
+    if !on {
+        state.mcp.stop(&id).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn mcp_set_tool(state: State<'_, AppState>, id: String, tool: String, on: bool) -> CmdResult<()> {
+    state.mcp.store.set_tool(&id, &tool, on).map_err(e2s)
+}
+
+/// Starts a connector to show its tools ("Start" / "Test"): "N tools".
+#[tauri::command]
+async fn mcp_start(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let cfg = state.mcp.store.get(&id).ok_or("That connector is gone.")?;
+    state.mcp.stop(&id).await;
+    let c = state.mcp.conn(&cfg).await.map_err(e2s)?;
+    let n = c.tools.lock().unwrap().len();
+    Ok(format!("{n} tools"))
+}
+
+/// Browser sign-in for an online connector (OAuth). Opens the sign-in page in the user's browser and waits.
+#[tauri::command]
+async fn mcp_sign_in(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let opener = app.clone();
+    let open = move |url: &str| {
+        let _ = opener.opener().open_url(url, None::<&str>);
+    };
+    state.mcp.sign_in(&id, &open, &CancellationToken::new()).await.map_err(e2s)
+}
+
+#[tauri::command]
+async fn mcp_sign_out(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.mcp.sign_out(&id).await.map_err(e2s)
+}
+
+/// The last import scan of Claude Code's connectors: the window answers with numbers into it.
+static MCP_SCAN: Mutex<Option<(String, Vec<bhai_core::mcp::Found>)>> = Mutex::new(None);
+
+#[derive(Serialize)]
+struct McpScanView {
+    token: String,
+    found: Vec<bhai_core::mcp::Found>,
+}
+
+/// Connectors in Claude Code's settings (user list, and this project's when a project is given). Offered unticked.
+#[tauri::command]
+fn mcp_import_scan(state: State<'_, AppState>, project_id: Option<String>) -> CmdResult<McpScanView> {
+    let project = project_by_id(&state, &project_id)?.map(|p| std::path::PathBuf::from(p.path));
+    let home = dirs::home_dir().ok_or("No home folder.")?;
+    let found = bhai_core::mcp::scan_claude(&home, project.as_deref());
+    let token = new_id();
+    *MCP_SCAN.lock().unwrap() = Some((token.clone(), found.clone()));
+    Ok(McpScanView { token, found })
+}
+
+/// Adds the ticked ones (by number in that scan), switched OFF until the user turns each on. Returns the names added.
+#[tauri::command]
+async fn mcp_import_pick(state: State<'_, AppState>, token: String, ids: Vec<usize>) -> CmdResult<Vec<String>> {
+    let scan = MCP_SCAN.lock().unwrap().clone();
+    let Some((t, found)) = scan.filter(|(t, _)| *t == token) else { return Err("That list is old: scan again.".into()) };
+    let _ = t;
+    let have: Vec<String> = state.mcp.store.list().iter().map(|c| c.name.to_lowercase()).collect();
+    let mut added = vec![];
+    for i in ids.into_iter().take(200) {
+        let Some(f) = found.get(i) else { continue };
+        let Some(form) = f.form.clone() else { continue };
+        if have.contains(&f.name.to_lowercase()) || added.iter().any(|a: &String| a.eq_ignore_ascii_case(&f.name)) {
+            continue;
+        }
+        let mut form = form.0;
+        form.enabled = false;
+        if state.mcp.store.save(form).is_ok() {
+            added.push(f.name.clone());
+        }
+    }
+    Ok(added)
+}
+
 // ------------------------------------------------------------ mail accounts
 
 /// Accounts for Settings › Mail: never the passwords.
@@ -2147,6 +2253,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         tainted: Default::default(),
         servers: Some(state.servers.clone()),
         mail: Some(state.mail.clone()),
+        mcp: Some(state.mcp.clone()),
         web: true,
         ocr: Some(picture_reader()),
         agent_compact,
@@ -3077,6 +3184,7 @@ pub(crate) async fn stop_helpers(app: &tauri::AppHandle) {
     app.state::<AppState>().tasks.stop_all();
     app.state::<terminal::Terminals>().close_all();
     bhai_core::agents::kill_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), app.state::<AppState>().mcp.stop_all()).await;
     let engine = app.state::<AppState>().engine.clone();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(12), engine.unload(true)).await;
 }
@@ -3228,6 +3336,7 @@ pub fn run() {
         mac: Default::default(),
         servers: Arc::new(bhai_core::servers::Servers::new(&data_root())),
         mail: Arc::new(bhai_core::mail::Mail::new(&data_root())),
+        mcp: Arc::new(bhai_core::mcp::Hub::new(&data_root())),
         heavy: Arc::new(tokio::sync::RwLock::new(())),
         usage,
         store,
@@ -3288,6 +3397,14 @@ pub fn run() {
                 let mins = handle.state::<AppState>().settings.lock().unwrap().idle_unload_mins.max(1);
                 std::time::Duration::from_secs(mins as u64 * 60)
             });
+            // Connectors nobody used for 10 minutes are stopped (local ones end their program).
+            let mcp = app.state::<AppState>().mcp.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    mcp.reap_idle().await;
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -3307,6 +3424,16 @@ pub fn run() {
             promote_chat,
             servers_list,
             mail_accounts,
+            mcp_list,
+            mcp_save,
+            mcp_delete,
+            mcp_set_enabled,
+            mcp_set_tool,
+            mcp_start,
+            mcp_sign_in,
+            mcp_sign_out,
+            mcp_import_scan,
+            mcp_import_pick,
             mail_save,
             mail_delete,
             mail_test,
@@ -3459,9 +3586,11 @@ pub fn run() {
                 // Claude Code / Codex runs end with BHAI: an "allow edits" run must not keep changing files.
                 bhai_core::agents::kill_all();
                 let engine = app.state::<AppState>().engine.clone();
+                let mcp = app.state::<AppState>().mcp.clone();
                 // Bounded: quitting never hangs on the engine. If this times out the guard still stops the
-                // server when BHAI's process ends (its pipe closes).
+                // server when BHAI's process ends (its pipe closes). Local connectors end too (stdin closes).
                 tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), mcp.stop_all()).await;
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(12), engine.unload(true)).await;
                 });
             }
@@ -3608,7 +3737,7 @@ mod tests {
                 let s: Sites = Default::default();
                 {
                     let st = &mut *s.lock().unwrap();
-                    for set in [&mut st.allowed, &mut st.approved, &mut st.links, &mut st.web, &mut st.web_links, &mut st.servers, &mut st.mail, &mut st.written] {
+                    for set in [&mut st.allowed, &mut st.approved, &mut st.links, &mut st.web, &mut st.web_links, &mut st.servers, &mut st.mail, &mut st.mcp, &mut st.written] {
                         set.insert("https://example.com".into());
                     }
                     st.links_from = "https://example.com".into();

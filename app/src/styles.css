@@ -897,3 +897,13 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mail-form-pair { display: grid; grid-template-columns: minmax(0, 1fr) 96px; gap: 8px; }
 @media (max-width: 480px) { .mail-form-pair { grid-template-columns: minmax(0, 1fr); } }
 .mail-form-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.mcp-item { padding: 2px 0; border-bottom: 1px solid var(--line, rgba(127,127,127,.15)); min-width: 0; }
+.mcp-switch { min-width: 36px; min-height: 36px; display: flex; align-items: center; justify-content: center; }
+.mcp-detail { overflow-wrap: anywhere; }
+.mcp-tools { padding: 4px 0 8px 40px; display: grid; gap: 2px; min-width: 0; }
+@media (max-width: 480px) { .mcp-tools { padding-left: 8px; } }
+.mcp-tool { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-height: 36px; }
+.mcp-tool-name { overflow-wrap: anywhere; }
+.mcp-class-risky { color: var(--bad); }
+.mcp-log { max-height: 200px; overflow: auto; position: relative; }
+.mcp-add { justify-content: flex-start; }

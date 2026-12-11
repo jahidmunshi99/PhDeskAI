@@ -149,7 +149,7 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch" | "outside" | "extract" | "mac" | "mac_app" | "mail" | "mail_draft";
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch" | "outside" | "extract" | "mac" | "mac_app" | "mail" | "mail_draft" | "mcp" | "mcp_read" | "mcp_danger";
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
@@ -215,6 +215,12 @@ export interface SshKey { path: string; label: string; public: string | null; bh
 export interface MailAccountView { id: string; name: string; email: string; host: string; port: number; user: string; has_password: boolean }
 /** What the window sends to save one: an empty password keeps the stored one (same server and user only). */
 export interface MailAccountForm { id: string; name: string; email: string; host: string; port: number; user: string; password: string }
+/** Settings › Connectors (MCP): a connector as the window sees it (env / header VALUES never come back). */
+export interface McpTool { name: string; title: string; description: string; on: boolean; class: "read" | "write" | "risky" }
+export interface McpServer { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env_keys: string[]; header_keys: string[]; enabled: boolean; source: string; signed_in: boolean; status: string; tools: McpTool[]; log: string[] }
+/** Saving one: a value left empty keeps the stored one for that name (same command / address only). */
+export interface McpForm { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env: [string, string][]; headers: [string, string][]; enabled: boolean; source: string }
+export interface McpFound { name: string; kind: string; detail: string; scope: string }
 
 /** Claude Code / Codex on this computer (Settings › Other AIs; the model picker lists the signed-in ones). */
 export interface AgentModel { id: string; efforts: string[]; default_effort: string }

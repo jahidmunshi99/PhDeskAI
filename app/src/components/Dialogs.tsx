@@ -1,6 +1,7 @@
 import { VoiceLearned } from "./VoiceLearned";
 import { WebAlways } from "./WebAlways";
 import { MailSection } from "./MailSection";
+import { ConnectorsSection } from "./ConnectorsSection";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectionsSection } from "./ConnectionsSection";
 import { PickerChoice } from "./PickerChoice";
@@ -451,6 +452,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
           )}
         </label>
         <WebAlways onError={setError} />
+        <h3>Connectors</h3>
+        <ConnectorsSection onError={setError} />
         <h3>Mail</h3>
         <MailSection onError={setError} />
         <h3>AI browser</h3>

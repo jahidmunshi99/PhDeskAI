@@ -236,6 +236,27 @@ fn base_command(agent: &AgentInfo) -> Command {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
+/// A program by name in the user's login PATH and the usual install folders (MCP servers: npx, uvx, node…),
+/// or an absolute path as given. Windows also tries .exe / .cmd / .bat.
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return is_exec(p).then(|| p.to_path_buf());
+    }
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    search_dirs().into_iter().flat_map(|d| exts.iter().map(move |e| d.join(format!("{name}{e}")))).find(|c| is_exec(c))
+}
+
+/// The PATH a program BHAI starts gets: the login shell's (GUI apps start with a short one).
+pub(crate) fn user_path() -> std::ffi::OsString {
+    let mut dirs = search_dirs();
+    dirs.dedup();
+    std::env::join_paths(dirs).unwrap_or_else(|_| login_path().into())
+}
+
 fn is_exec(p: &Path) -> bool {
     #[cfg(unix)]
     {

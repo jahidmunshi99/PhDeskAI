@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -68,6 +68,16 @@ export const api = {
   sshKeyDelete: (path: string) => invoke<void>("ssh_key_delete", { path }),
   sshKeyPick: () => invoke<string | null>("ssh_key_pick"),
   serverTest: (name: string) => invoke<string>("server_test", { name }),
+  mcpList: () => invoke<McpServer[]>("mcp_list"),
+  mcpSave: (form: McpForm) => invoke<string>("mcp_save", { form }),
+  mcpDelete: (id: string) => invoke<void>("mcp_delete", { id }),
+  mcpSetEnabled: (id: string, on: boolean) => invoke<void>("mcp_set_enabled", { id, on }),
+  mcpSetTool: (id: string, tool: string, on: boolean) => invoke<void>("mcp_set_tool", { id, tool, on }),
+  mcpStart: (id: string) => invoke<string>("mcp_start", { id }),
+  mcpSignIn: (id: string) => invoke<void>("mcp_sign_in", { id }),
+  mcpSignOut: (id: string) => invoke<void>("mcp_sign_out", { id }),
+  mcpImportScan: (projectId: string | null) => invoke<{ token: string; found: McpFound[] }>("mcp_import_scan", { projectId }),
+  mcpImportPick: (token: string, ids: number[]) => invoke<string[]>("mcp_import_pick", { token, ids }),
   mailAccounts: () => invoke<MailAccountView[]>("mail_accounts"),
   mailSave: (account: MailAccountForm) => invoke<MailAccountView>("mail_save", { account }),
   mailDelete: (id: string) => invoke<void>("mail_delete", { id }),
