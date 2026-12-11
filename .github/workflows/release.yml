@@ -161,11 +161,17 @@ jobs:
             DEBDATA=$(find "$BUNDLE/deb" -mindepth 2 -maxdepth 2 -type d -name data | head -1)
             [ -n "$DEBDATA" ] || { echo "::error::no deb staging folder"; exit 1; }
             SCAN+=("$TARGET/release/bhai" "$DEBDATA")
-            PATS=("$GITHUB_WORKSPACE" "$HOME/" "$RUNNER_TEMP")
+            # Our paths only: prebuilt pieces Tauri ships (its GStreamer asset plugin) carry Tauri's own CI paths,
+            # which also start with /home/runner/.
+            PATS=("$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup" "$HOME/work/BHAI" "$RUNNER_TEMP")
           fi
           ARGS=(); for p in "${PATS[@]}"; do ARGS+=(-e "$p"); done
           LEAKS=$(grep -rlaiF "${ARGS[@]}" "${SCAN[@]}" || true)
-          if [ -n "$LEAKS" ]; then echo "::error::these files contain runner paths:"; echo "$LEAKS"; exit 1; fi
+          if [ -n "$LEAKS" ]; then
+            echo "::error::these files contain runner paths:"
+            while IFS= read -r f; do echo "$f"; grep -aoiF "${ARGS[@]}" "$f" | sort | uniq -c | head -5; done <<< "$LEAKS"
+            exit 1
+          fi
 
           if [ "$RUNNER_OS" = Windows ]; then
             # Start every engine the way the installed app has them: all in one folder, no GPU driver on the runner.
