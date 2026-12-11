@@ -149,7 +149,7 @@ export type AgentEvent =
   | { type: "error"; text: string }
   | { type: "done" };
 
-export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch" | "outside" | "extract" | "mac" | "mac_app";
+export type ApprovalKind = "edit" | "command" | "browse" | "click" | "type" | "script" | "memory" | "server" | "server_danger" | "agent" | "agent_ro" | "agent_edit" | "fetch" | "outside" | "extract" | "mac" | "mac_app" | "mail" | "mail_draft";
 /** `image` + `point`: a screenshot with the spot to click (fractions of its width and height). */
 export interface PendingApproval { approval_id: string; kind: ApprovalKind; summary: string; diff: string | null; command: string | null; image?: string; point?: [number, number] }
 
@@ -211,6 +211,10 @@ export interface SkillItem { scope: MemScope; name: string; description: string;
 
 export interface ServerItem { name: string; host: string; port: number; user: string; key: string | null; note: string }
 export interface SshKey { path: string; label: string; public: string | null; bhai: boolean }
+/** Settings › Mail: an account as the window sees it (never the password). */
+export interface MailAccountView { id: string; name: string; email: string; host: string; port: number; user: string; has_password: boolean }
+/** What the window sends to save one: an empty password keeps the stored one (same server and user only). */
+export interface MailAccountForm { id: string; name: string; email: string; host: string; port: number; user: string; password: string }
 
 /** Claude Code / Codex on this computer (Settings › Other AIs; the model picker lists the signed-in ones). */
 export interface AgentModel { id: string; efforts: string[]; default_effort: string }

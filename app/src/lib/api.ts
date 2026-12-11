@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -68,6 +68,11 @@ export const api = {
   sshKeyDelete: (path: string) => invoke<void>("ssh_key_delete", { path }),
   sshKeyPick: () => invoke<string | null>("ssh_key_pick"),
   serverTest: (name: string) => invoke<string>("server_test", { name }),
+  mailAccounts: () => invoke<MailAccountView[]>("mail_accounts"),
+  mailSave: (account: MailAccountForm) => invoke<MailAccountView>("mail_save", { account }),
+  mailDelete: (id: string) => invoke<void>("mail_delete", { id }),
+  mailTest: (id: string) => invoke<string>("mail_test", { id }),
+  mailGuessHost: (email: string) => invoke<string | null>("mail_guess_host", { email }),
   promoteChat: (id: string) => invoke<Chat>("promote_chat", { id }),
   /** A copy of the chat; with `upto` (a message id) only the messages up to and including that one. */
   forkChat: (id: string, upto?: string) => invoke<Chat>("fork_chat", { id, upto: upto ?? null }),

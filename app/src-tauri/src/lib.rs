@@ -85,6 +85,7 @@ struct AppState {
     /// The last import scan (skills or memory), with the scope it was made for. The window answers with numbers into it.
     import_scan: Mutex<Option<ImportScan>>,
     servers: Arc<bhai_core::servers::Servers>,
+    mail: Arc<bhai_core::mail::Mail>,
     /// Held while side chats are listed+deleted with their main chat, or one is created.
     sides: std::sync::Mutex<()>,
     /// Mac app control per chat (allowed apps, last looks); cleared on Stop and when the chat is deleted.
@@ -1542,6 +1543,39 @@ async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<Stri
     }
 }
 
+// ------------------------------------------------------------ mail accounts
+
+/// Accounts for Settings › Mail: never the passwords.
+#[tauri::command]
+fn mail_accounts(state: State<'_, AppState>) -> Vec<bhai_core::mail::AccountView> {
+    state.mail.list()
+}
+
+/// Adds or changes an account. An empty password keeps the saved one (unless the server or user changed).
+#[tauri::command]
+fn mail_save(state: State<'_, AppState>, account: bhai_core::mail::MailAccount) -> CmdResult<bhai_core::mail::AccountView> {
+    state.mail.save(account).map_err(e2s)
+}
+
+#[tauri::command]
+fn mail_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.mail.delete(&id).map_err(e2s)
+}
+
+/// Signs in to a saved account: "Connected: N folders".
+#[tauri::command]
+async fn mail_test(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let a = state.mail.find(Some(&id)).map_err(e2s)?;
+    let n = bhai_core::mail::test(&a).await.map_err(e2s)?;
+    Ok(format!("Connected: {n} folders"))
+}
+
+/// The IMAP server usually used for an address's domain (Gmail, Yahoo, iCloud…), if known.
+#[tauri::command]
+fn mail_guess_host(email: String) -> Option<String> {
+    bhai_core::mail::guess_host(&email).map(Into::into)
+}
+
 /// Export a skill as <folder>/<name>/SKILL.md (native folder dialog). Returns the file written, or None.
 #[tauri::command]
 async fn skill_export(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>, name: String) -> CmdResult<Option<String>> {
@@ -2112,6 +2146,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         memory: Some(state.memory.clone()),
         tainted: Default::default(),
         servers: Some(state.servers.clone()),
+        mail: Some(state.mail.clone()),
         web: true,
         ocr: Some(picture_reader()),
         agent_compact,
@@ -3192,6 +3227,7 @@ pub fn run() {
         sides: Default::default(),
         mac: Default::default(),
         servers: Arc::new(bhai_core::servers::Servers::new(&data_root())),
+        mail: Arc::new(bhai_core::mail::Mail::new(&data_root())),
         heavy: Arc::new(tokio::sync::RwLock::new(())),
         usage,
         store,
@@ -3270,6 +3306,11 @@ pub fn run() {
             fork_chat,
             promote_chat,
             servers_list,
+            mail_accounts,
+            mail_save,
+            mail_delete,
+            mail_test,
+            mail_guess_host,
             web_always_list,
             web_always_remove,
             server_save,
@@ -3567,7 +3608,7 @@ mod tests {
                 let s: Sites = Default::default();
                 {
                     let st = &mut *s.lock().unwrap();
-                    for set in [&mut st.allowed, &mut st.approved, &mut st.links, &mut st.web, &mut st.web_links, &mut st.servers, &mut st.written] {
+                    for set in [&mut st.allowed, &mut st.approved, &mut st.links, &mut st.web, &mut st.web_links, &mut st.servers, &mut st.mail, &mut st.written] {
                         set.insert("https://example.com".into());
                     }
                     st.links_from = "https://example.com".into();

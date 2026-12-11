@@ -39,6 +39,7 @@ pub mod picture;
 pub mod web;
 pub mod control;
 pub mod mac;
+pub mod mail;
 
 pub use reqwest;
 

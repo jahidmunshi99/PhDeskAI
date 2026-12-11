@@ -149,6 +149,8 @@ pub struct RunCtx {
     pub tainted: Arc<AtomicBool>,
     /// The user's SSH servers, when the app keeps them.
     pub servers: Option<Arc<crate::servers::Servers>>,
+    /// The user's mail accounts, when the app keeps them (read / search / save drafts; never send).
+    pub mail: Option<Arc<crate::mail::Mail>>,
     /// The direct internet tools (web_search, web_fetch) are offered.
     pub web: bool,
     /// Text in pictures for models that cannot see.
@@ -385,7 +387,8 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         context::system_prompt(&chat.mode, project.zip(overview).map(|(p, o)| (p.name.as_str(), p.path.as_str(), o)), &os_name(), browser_info(rc, !browser_full))
     };
     let pid = project.map(|p| p.id.clone());
-    let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() };
+    let srv_text = if chat.mode == Mode::Work { rc.servers.as_ref().map(|x| x.prompt_section()).unwrap_or_default() } else { String::new() }
+        + &rc.mail.as_ref().map(|m| m.prompt_section()).unwrap_or_default();
     let asked_handoff = chat.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| crate::memory::wants_handoff(&m.content));
     let asked_skill = chat.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| crate::memory::wants_skill(&m.content));
     let mem_text = |pid: &Option<String>| {
@@ -422,6 +425,10 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         }
         if chat.mode == Mode::Work && rc.servers.as_ref().is_some_and(|x| !x.list().is_empty()) {
             defs.push(crate::servers::definition());
+        }
+        // Mail: reading in every mode (it changes nothing); saving a draft only in work modes.
+        if rc.mail.as_ref().is_some_and(|m| !m.list().is_empty()) {
+            defs.extend(crate::mail::definitions().into_iter().filter(|d| chat.mode == Mode::Work || d["function"]["name"] != "mail_draft"));
         }
         defs.extend(crate::mac::definitions(&chat.mode, rc));
         if root.is_some() {
@@ -608,6 +615,8 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                     Some(root) => agent_call(host, &call.arguments, root, &chat.mode, rc).await,
                     None => ToolOutcome::err(&call.name, "Ask another AI".into(), "no project folder is open in this chat".into()),
                 }
+            } else if crate::mail::is_mail_tool(&call.name) {
+                mail_call(host, &call.name, &call.arguments, &chat.mode, rc).await
             } else if crate::mac::is_mac_tool(&call.name) {
                 crate::mac::call(host, &call.name, &call.arguments, &chat.mode, vision, rc).await
             } else if call.name == "server_run" {
@@ -2615,6 +2624,117 @@ async fn server_call(host: &dyn Host, args: &str, s: &Settings, rc: &RunCtx) -> 
     };
     o.record.name = NAME.into();
     o
+}
+
+/// The mail tools. Reading (list, search, read) asks once per account per chat ("Allow this account in this chat"),
+/// or not at all in Auto / Bypass. A draft is shown whole and asks in Ask first; Accept edits and up save it without
+/// a card (it only lands in Drafts: the user sends it). Mail text is untrusted, and nothing is ever sent.
+async fn mail_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &RunCtx) -> ToolOutcome {
+    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let int = |k: &str| v.get(k).and_then(Value::as_u64);
+    let Some(mail) = rc.mail.clone() else { return ToolOutcome::err(name, "Mail".into(), "mail is not available here".into()) };
+    let acct = match mail.find(Some(text("account")).filter(|a| !a.is_empty()).as_deref()) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::err(name, "Mail".into(), e.to_string()),
+    };
+    let label = crate::control::one_line(&acct.name, 40);
+    let folder = Some(text("folder")).filter(|f| !f.is_empty());
+    let count = int("count").unwrap_or(15) as usize;
+    let summary = match name {
+        "mail_list" if v.get("folders").and_then(Value::as_bool) == Some(true) => format!("List mail folders ({label})"),
+        "mail_list" => format!("List mail in {} ({label})", folder.as_deref().unwrap_or("INBOX")),
+        "mail_search" => format!("Search mail ({label})"),
+        "mail_read" => format!("Read mail {} ({label})", int("uid").unwrap_or(0)),
+        _ => format!("Save a draft ({label})"),
+    };
+    if name == "mail_draft" {
+        if *mode != Mode::Work {
+            return ToolOutcome::denied(name, summary, "Saving drafts needs a work permission level (Ask first or above).");
+        }
+        let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        let d = crate::mail::Draft { to: list("to"), cc: list("cc"), subject: text("subject"), body: v.get("body").and_then(Value::as_str).unwrap_or("").to_string() };
+        if let Err(e) = crate::mail::check_draft(&d) {
+            return ToolOutcome::err(name, summary, e.to_string());
+        }
+        let reply = int("reply_uid").map(|u| (text("reply_folder"), u as u32));
+        let shown = format!(
+            "From: {}\nTo: {}{}\nSubject: {}{}\n\n{}",
+            acct.email,
+            d.to.join(", "),
+            if d.cc.is_empty() { String::new() } else { format!("\nCc: {}", d.cc.join(", ")) },
+            d.subject,
+            reply.as_ref().map(|(f, u)| format!("\n(a reply to message {u} in {})", if f.is_empty() { "INBOX" } else { f })).unwrap_or_default(),
+            d.body
+        );
+        let covered = || rc.perms.edits.load(Ordering::SeqCst);
+        if !covered() {
+            match ask(host, rc, "mail_draft", &summary, None, Some(shown.clone()), &covered).await {
+                Decision::Allow | Decision::AllowAlways | Decision::AllowSite | Decision::AllowAllEdits => {}
+                Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
+            }
+        }
+        let r = tokio::select! {
+            r = crate::mail::save_draft(&acct, &d, reply.as_ref().map(|(f, u)| (if f.is_empty() { "INBOX" } else { f.as_str() }, *u))) => r,
+            _ = rc.cancel.cancelled() => return ToolOutcome::denied(name, summary, "Stopped by the user."),
+        };
+        return match r {
+            Ok(f) => ToolOutcome::ok(name, format!("{summary} — in {f}"), format!("Draft saved in {f} of the {label} account. It was NOT sent: the user checks and sends it."), shown),
+            Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+        };
+    }
+    // Reading: once per account (bound to its server and user) per chat, or Auto / Bypass.
+    let key = format!("{}|{}|{}", acct.id, acct.host, acct.user);
+    let covered = || rc.perms.commands.load(Ordering::SeqCst) || rc.sites.lock().unwrap().mail.contains(&key);
+    if !covered() {
+        match ask(host, rc, "mail", &format!("{label} <{}>", acct.email), None, None, &covered).await {
+            Decision::Allow | Decision::AllowAlways => {}
+            Decision::AllowSite => {
+                rc.sites.lock().unwrap().mail.insert(key.clone());
+            }
+            Decision::AllowAllEdits => return ToolOutcome::denied(name, summary, "Reading mail needs its own approval."),
+            Decision::Deny(r) => return ToolOutcome::denied(name, summary, &r),
+        }
+    }
+    // What a mail read brings in is untrusted: memory changes ask from here on.
+    rc.tainted.store(true, Ordering::SeqCst);
+    let work = async {
+        match name {
+            "mail_list" if v.get("folders").and_then(Value::as_bool) == Some(true) => crate::mail::folders(&acct).await.map(|f| {
+                let names: Vec<String> = f.iter().map(|x| format!("{}{}", crate::browser::defang(&x.name), if x.drafts { " (drafts)" } else if x.sent { " (sent)" } else { "" })).collect();
+                (format!("Folders of {label}:\n{}", names.join("\n")), names.join("\n"))
+            }),
+            "mail_list" | "mail_search" => {
+                let q = crate::mail::Query {
+                    text: text("text"),
+                    from: text("from"),
+                    subject: text("subject"),
+                    since: text("since"),
+                    before: text("before"),
+                    unread: v.get("unread").and_then(Value::as_bool).unwrap_or(false),
+                };
+                crate::mail::search(&acct, folder.as_deref(), &q, count).await.map(|(f, total, list)| {
+                    let shown = list.iter().map(|m| format!("{}{} — {} — {}", if m.unread { "● " } else { "" }, m.date.get(..10).unwrap_or(&m.date), m.from, m.subject)).collect::<Vec<_>>().join("\n");
+                    (crate::mail::summaries_for_model(&label, &f, total, &list), shown)
+                })
+            }
+            _ => {
+                let Some(uid) = int("uid").filter(|u| *u > 0 && *u <= u32::MAX as u64) else { return Err(crate::Error::msg("uid: the number from mail_list or mail_search")) };
+                crate::mail::read(&acct, folder.as_deref(), uid as u32).await.map(|l| {
+                    let shown = format!("From: {}\nSubject: {}\nDate: {}\n\n{}", l.from, l.subject, l.date, l.body.chars().take(4000).collect::<String>());
+                    (crate::mail::letter_for_model(&label, &l, int("start").unwrap_or(0) as usize), shown)
+                })
+            }
+        }
+    };
+    let r = tokio::select! {
+        r = work => r,
+        _ = rc.cancel.cancelled() => return ToolOutcome::denied(name, summary, "Stopped by the user."),
+    };
+    match r {
+        Ok((model, shown)) => ToolOutcome::ok(name, summary, model, shown),
+        Err(e) => ToolOutcome::err(name, summary, e.to_string()),
+    }
 }
 
 /// `ask_agent`: hand a task to another AI installed here (Claude Code, Codex). ALWAYS asks, even in Bypass:

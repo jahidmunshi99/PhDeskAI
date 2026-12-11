@@ -358,6 +358,8 @@ pub struct SiteState {
     /// SSH servers the user allowed in this chat (Server::fingerprint: name + user + host + port + key) ("Allow this server in this chat"): their safe commands run
     /// without asking; dangerous ones still ask.
     pub servers: HashSet<String>,
+    /// Mail accounts the user allowed in this chat (id|host|user): reading them does not ask again.
+    pub mail: HashSet<String>,
     /// Sites (origins) where the user allowed scripts in this chat ("Allow scripts on this site in this chat"):
     /// browser_eval runs there without a card; each run still shows as a step with its code.
     pub scripts: HashSet<String>,

@@ -889,3 +889,11 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .web-always-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; min-height: 36px; }
 .web-always-row code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .web-always-row .icon-btn { min-width: 36px; min-height: 36px; }
+.mail-row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; padding: 6px 0; min-height: 36px; }
+.mail-row-main { min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
+.mail-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.mail-row-actions .btn, .mail-form-actions .btn, .mail-section > .btn { min-height: 36px; }
+.mail-form { display: grid; gap: 8px; margin-top: 8px; min-width: 0; }
+.mail-form-pair { display: grid; grid-template-columns: minmax(0, 1fr) 96px; gap: 8px; }
+@media (max-width: 480px) { .mail-form-pair { grid-template-columns: minmax(0, 1fr); } }
+.mail-form-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }

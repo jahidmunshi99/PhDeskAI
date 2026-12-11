@@ -1,5 +1,6 @@
 import { VoiceLearned } from "./VoiceLearned";
 import { WebAlways } from "./WebAlways";
+import { MailSection } from "./MailSection";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectionsSection } from "./ConnectionsSection";
 import { PickerChoice } from "./PickerChoice";
@@ -450,6 +451,8 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
           )}
         </label>
         <WebAlways onError={setError} />
+        <h3>Mail</h3>
+        <MailSection onError={setError} />
         <h3>AI browser</h3>
         <ChromeSection value={s.ai_browser} onChange={(v) => setS({ ...s, ai_browser: v })} />
         <h3>{appControlTitle}</h3>

@@ -596,6 +596,7 @@ mod tests {
             memory: None,
             tainted: Default::default(),
             servers: None,
+            mail: None,
             web: false,
             ocr: None,
             render_tmp: None,
