@@ -7,12 +7,12 @@
 #
 # 1. finds the successful "Release (Windows + Linux)" run for the tag (or uses run-id) and checks it built
 #    the tag's exact commit;
-# 2. downloads its artifacts, checks every file against the SHA256SUMS the workflow made, and checks the
-#    draft release holds byte-identical files (GitHub's sha256 digest of each asset);
-# 3. signs every installer with the BH family update key (same call as scripts/release-macos.sh);
+# 2. downloads only the run's SHA256SUMS (not the ~600 MB of installers), checks it equals the draft's
+#    SHA256SUMS and that the draft's installers have exactly those digests (GitHub's sha256 of each asset);
+# 3. signs every installer's name + SHA-256 with the BH family update key (the same message the app checks);
 # 4. writes per-OS .sha256 files and, right before uploading, checks once more that each .sig verifies
-#    against the local file, the local file is still the one in SHA256SUMS, and the draft still holds those
-#    exact bytes (CI never replaces a draft's asset); then uploads the .sig/.sha256 files to the draft release
+#    against its SHA256SUMS line and the draft still holds those exact bytes (CI never replaces a draft's
+#    asset); then uploads the .sig/.sha256 files to the draft release
 #    and checks the draft's installers one last time.
 # It never publishes a release and never deletes one.
 set -euo pipefail
@@ -52,17 +52,20 @@ is_draft || die "$TAG has no DRAFT release (CI makes one on the tag push); this 
 # ---- download + check ----
 WORK=$(mktemp -d)
 trap 'rm -rf "${WORK:?}"' EXIT
-gh run download "$RUN" --repo "$REPO" --dir "$WORK/artifacts"
+# Only the run's SHA256SUMS is downloaded (a few hundred bytes): a signature covers just the file name and its
+# SHA-256, and GitHub reports the SHA-256 of every draft asset, so the 600 MB of installers never need to come
+# to this Mac. The run's sums must equal the draft's SHA256SUMS asset, and every draft installer's digest must
+# equal its line (draft_matches) - the same bytes the old full download proved.
+gh run download "$RUN" --repo "$REPO" --name bhai-sha256sums --dir "$WORK/artifacts"
 mkdir -p "$WORK/dist"
-for f in "${FILES[@]}" SHA256SUMS; do
-  # Each name must exist exactly once across the artifacts.
-  hits=$(find "$WORK/artifacts" -type f -name "$f")
-  [ "$(printf '%s\n' "$hits" | grep -c .)" -eq 1 ] || die "expected one $f in run $RUN's artifacts"
-  cp "$hits" "$WORK/dist/$f"
-done
+hits=$(find "$WORK/artifacts" -type f -name SHA256SUMS)
+[ "$(printf '%s\n' "$hits" | grep -c .)" -eq 1 ] || die "expected one SHA256SUMS in run $RUN's artifacts"
+cp "$hits" "$WORK/dist/SHA256SUMS"
+gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS --dir "$WORK/draft"
+cmp -s "$WORK/dist/SHA256SUMS" "$WORK/draft/SHA256SUMS" || die "the draft's SHA256SUMS differs from run $RUN's"
 cd "$WORK/dist"
 [ "$(awk '{print $2}' SHA256SUMS | sort)" = "$(printf '%s\n' "${FILES[@]}" | sort)" ] || die "SHA256SUMS does not list exactly the five installers"
-shasum -a 256 -c SHA256SUMS
+awk 'NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ {bad=1} END {exit bad}' SHA256SUMS || die "SHA256SUMS has a malformed line"
 # The draft must hold the very same bytes (GitHub records a sha256 digest per asset).
 draft_matches() {
   local assets f want got
@@ -74,24 +77,23 @@ draft_matches() {
   done
 }
 draft_matches
-echo "==> all five files match SHA256SUMS and the draft release"
+echo "==> the draft's five installers match run $RUN's SHA256SUMS"
 
 # ---- sign (the app refuses an installer without a valid signature) ----
 export CARGO_BUILD_JOBS="${BHAI_BUILD_JOBS:-4}"
-(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- sign "$KEY" "${FILES[@]/#/$WORK/dist/}")
-shasum -a 256 "BHAI-$VER-setup.exe" > "BHAI-$VER-windows.sha256"
-shasum -a 256 "BHAI-$VER-x86_64.AppImage" "bhai_${VER}_amd64.deb" > "BHAI-$VER-linux-x86_64.sha256"
-shasum -a 256 "BHAI-$VER-aarch64.AppImage" "bhai_${VER}_arm64.deb" > "BHAI-$VER-linux-aarch64.sha256"
+(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- sign-sums "$KEY" "$WORK/dist/SHA256SUMS" "$WORK/dist")
+sums_of() { local f; for f in "$@"; do awk -v n="$f" '$2 == n' SHA256SUMS; done; }
+sums_of "BHAI-$VER-setup.exe" > "BHAI-$VER-windows.sha256"
+sums_of "BHAI-$VER-x86_64.AppImage" "bhai_${VER}_amd64.deb" > "BHAI-$VER-linux-x86_64.sha256"
+sums_of "BHAI-$VER-aarch64.AppImage" "bhai_${VER}_arm64.deb" > "BHAI-$VER-linux-aarch64.sha256"
 UPLOAD=("${FILES[@]/%/.sig}" "BHAI-$VER-windows.sha256" "BHAI-$VER-linux-x86_64.sha256" "BHAI-$VER-linux-aarch64.sha256")
 for f in "${UPLOAD[@]}"; do [ -s "$f" ] || die "$f was not written"; done
 
 # ---- upload (only to a draft, everything checked again right before) ----
-# Signing took a while: each .sig must verify against the local file, the local file must still be the one in
-# SHA256SUMS, and the draft must still hold those bytes. Together: every .sig uploaded verifies against the
-# draft's asset of the same name. (CI's draft job never replaces an existing asset, so it cannot change after
-# this check; the check after the upload would still catch it.)
-(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- verify "${FILES[@]/#/$WORK/dist/}") || die "a signature does not match its file; nothing uploaded"
-shasum -a 256 -c SHA256SUMS >/dev/null || die "a local file changed after signing; nothing uploaded"
+# Each .sig must verify against its SHA256SUMS line, and the draft must still hold those bytes. Together: every
+# .sig uploaded verifies against the draft's asset of the same name. (CI's draft job never replaces an existing
+# asset, so it cannot change after this check; the check after the upload would still catch it.)
+(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- verify-sums "$WORK/dist/SHA256SUMS" "$WORK/dist") || die "a signature does not match SHA256SUMS; nothing uploaded"
 draft_matches
 is_draft || die "$TAG stopped being a draft; nothing uploaded"
 gh release upload "$TAG" --repo "$REPO" --clobber "${UPLOAD[@]}"
