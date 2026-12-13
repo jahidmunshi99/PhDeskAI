@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 #
-# Builds the macOS release on THIS Mac: BHAI.app for Apple silicon (the engines use Metal; Intel Macs are
+# Builds the macOS release on THIS Mac: PhDeskAI.app for Apple silicon (the engines use Metal; Intel Macs are
 # not supported), signed with the persistent "BHTerminal Dev" identity so the Microphone permission
 # survives updates, wrapped as a branded .pkg and a .dmg.
 #
-# Needs the engines first: scripts/build-engine.sh (llama-server, whisper-cli, sd-cli, bhai-chrome-bridge).
+# Needs the engines first: scripts/build-engine.sh (llama-server, whisper-cli, sd-cli, phdeskai-chrome-bridge).
 # Usage: scripts/release-macos.sh [out-dir]      (default: dist/)
 
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-"$HERE/dist"}
 IDENTITY="BHTerminal Dev"
-BUNDLE_ID=com.biswashost.bhai
+BUNDLE_ID=io.github.jahidmunshi99.phdeskai
 TRIPLE=aarch64-apple-darwin
 
-for b in llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr bhai-pdf bhai-control tesseract; do
+for b in llama-server whisper-cli whisper-quantize sd-cli phdeskai-chrome-bridge phdeskai-ocr phdeskai-pdf phdeskai-control tesseract; do
   [ -x "$HERE/app/src-tauri/binaries/$b-$TRIPLE" ] || { echo "missing engine $b: run scripts/build-engine.sh" >&2; exit 1; }
 done
 
 # Few parallel jobs, low priority: an unlimited build froze a 24 GB Mac (2026-12-09).
-export CARGO_BUILD_JOBS="${BHAI_BUILD_JOBS:-4}"
+export CARGO_BUILD_JOBS="${PHDESKAI_BUILD_JOBS:-4}"
 # Never publish this Mac's folder paths (user name, folder layout): Rust records source paths for error
 # messages; map the home folder to a neutral name.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 cd "$HERE/app"
 nice -n 10 npx tauri build --target "$TRIPLE" --bundles app
-APP="$HERE/target.noindex/$TRIPLE/release/bundle/macos/BHAI.app"
+APP="$HERE/target.noindex/$TRIPLE/release/bundle/macos/PhDeskAI.app"
 [ -d "$APP" ] || { echo "no app bundle at $APP" >&2; exit 1; }
 
-for b in bhai llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr bhai-pdf bhai-control tesseract; do
+for b in phdeskai llama-server whisper-cli whisper-quantize sd-cli phdeskai-chrome-bridge phdeskai-ocr phdeskai-pdf phdeskai-control tesseract; do
   [ -x "$APP/Contents/MacOS/$b" ] || { echo "bundle lacks $b" >&2; exit 1; }
 done
 
@@ -45,8 +45,8 @@ fi
 
 # Hardened runtime (no injected libraries, no debugger attach), each binary signed on its own, the app last.
 ENT="$HERE/app/src-tauri/Entitlements.plist"
-for b in llama-server whisper-cli whisper-quantize sd-cli bhai-chrome-bridge bhai-ocr bhai-pdf bhai-control tesseract; do
-  codesign --force --options runtime --sign "$IDENTITY" --identifier "com.biswashost.bhai.$b" --timestamp=none "$APP/Contents/MacOS/$b"
+for b in llama-server whisper-cli whisper-quantize sd-cli phdeskai-chrome-bridge phdeskai-ocr phdeskai-pdf phdeskai-control tesseract; do
+  codesign --force --options runtime --sign "$IDENTITY" --identifier "io.github.jahidmunshi99.phdeskai.$b" --timestamp=none "$APP/Contents/MacOS/$b"
 done
 codesign --force --options runtime --entitlements "$ENT" --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"
@@ -58,7 +58,7 @@ echo "$REQ" | grep -q 'certificate leaf' || { echo "signature does not use the c
 echo "$REQ" | grep -q 'cdhash' && { echo "ad-hoc signature (cdhash) -- refusing to ship" >&2; exit 1; }
 
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
-echo "==> BHAI $VERSION (Apple silicon), signed with $IDENTITY"
+echo "==> PhDeskAI $VERSION (Apple silicon), signed with $IDENTITY"
 mkdir -p "$OUT"
 
 # .pkg -- quits a running copy first and reopens it after (app/packaging/pkg-scripts).
@@ -68,7 +68,7 @@ mkdir -p "$PKGROOT/Applications" "$PKGTMP/res"
 cp -R "$APP" "$PKGROOT/Applications/"
 sed "s/__VERSION__/$VERSION/g" "$HERE/app/packaging/welcome.html"    > "$PKGTMP/res/welcome.html"
 sed "s/__VERSION__/$VERSION/g" "$HERE/app/packaging/conclusion.html" > "$PKGTMP/res/conclusion.html"
-# Not relocatable: an update always lands in /Applications, never in some other copy of BHAI.app.
+# Not relocatable: an update always lands in /Applications, never in some other copy of PhDeskAI.app.
 pkgbuild --analyze --root "$PKGROOT" "$PKGTMP/component.plist"
 # The key may be missing (missing = relocatable): set it, or add it.
 /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$PKGTMP/component.plist" 2>/dev/null \
@@ -79,7 +79,7 @@ pkgbuild --root "$PKGROOT" --component-plist "$PKGTMP/component.plist" --install
 cat > "$PKGTMP/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="1">
-  <title>BHAI</title>
+  <title>PhDeskAI</title>
   <welcome file="welcome.html" mime-type="text/html"/>
   <conclusion file="conclusion.html" mime-type="text/html"/>
   <volume-check><allowed-os-versions><os-version min="13.3"/></allowed-os-versions></volume-check>
@@ -89,21 +89,21 @@ cat > "$PKGTMP/distribution.xml" <<XML
   <pkg-ref id="$BUNDLE_ID" version="$VERSION">component.pkg</pkg-ref>
 </installer-gui-script>
 XML
-PKG="$OUT/BHAI-$VERSION.pkg"
+PKG="$OUT/PhDeskAI-$VERSION.pkg"
 rm -f "$PKG"
 productbuild --distribution "$PKGTMP/distribution.xml" --resources "$PKGTMP/res" --package-path "$PKGTMP" "$PKG"
 
 # .dmg -- the app and an Applications shortcut to drag it onto.
 cp -R "$APP" "$DMGSRC/"
 ln -s /Applications "$DMGSRC/Applications"
-DMG="$OUT/BHAI-$VERSION.dmg"
+DMG="$OUT/PhDeskAI-$VERSION.dmg"
 rm -f "$DMG"
-hdiutil create -quiet -volname "BHAI $VERSION" -srcfolder "$DMGSRC" -fs HFS+ -format UDZO "$DMG"
+hdiutil create -quiet -volname "PhDeskAI $VERSION" -srcfolder "$DMGSRC" -fs HFS+ -format UDZO "$DMG"
 
 # Update signatures (the app refuses an installer without one). BiswasHost's family update key: one
 # 32-byte Ed25519 key for every BH app, kept on this Mac only (never in a repository).
 KEY="${BH_UPDATE_KEY:-$HOME/.bh-release/update-signing.key}"
 [ -f "$KEY" ] || { echo "missing $KEY (the update signing key)" >&2; exit 1; }
-(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- sign "$KEY" "$PKG" "$DMG")
-(cd "$OUT" && shasum -a 256 "BHAI-$VERSION.pkg" "BHAI-$VERSION.dmg" > "BHAI-$VERSION.sha256")
+(cd "$HERE" && nice -n 10 cargo run -q --release -p phdeskai-core --example release_sign -- sign "$KEY" "$PKG" "$DMG")
+(cd "$OUT" && shasum -a 256 "PhDeskAI-$VERSION.pkg" "PhDeskAI-$VERSION.dmg" > "PhDeskAI-$VERSION.sha256")
 ls -lh "$PKG" "$PKG.sig" "$DMG" "$DMG.sig"

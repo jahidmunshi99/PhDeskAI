@@ -1,5 +1,5 @@
 //! The browser panel: a web view placed inside the main window, over the area the React pane leaves for it.
-//! It has its own cookie store (never BHAI's), cannot call BHAI's commands (see the invoke guard in lib.rs),
+//! It has its own cookie store (never PhDeskAI's), cannot call PhDeskAI's commands (see the invoke guard in lib.rs),
 //! loads only http(s) and never downloads. Tabs: one web view each, only the active one is shown; the AI
 //! works in the active tab. "New window" links open a new tab (at most MAX_TABS, then in place).
 
@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhai_core::browser::{BoxFut, Browser, View};
-use bhai_core::{Error, Result};
+use phdeskai_core::browser::{BoxFut, Browser, View};
+use phdeskai_core::{Error, Result};
 use serde::Serialize;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
@@ -23,7 +23,7 @@ pub struct Rect {
     pub y: f64,
     pub w: f64,
     pub h: f64,
-    /// Height of BHAI's page viewport (window.innerHeight): the title bar may cover the top of the
+    /// Height of PhDeskAI's page viewport (window.innerHeight): the title bar may cover the top of the
     /// main web view, so page coordinates start that much lower in the window.
     #[serde(default)]
     pub vh: f64,
@@ -79,7 +79,7 @@ pub struct BrowserHost {
     user_origins: Mutex<std::collections::HashSet<String>>,
     /// Things the AI should hear about after its next step (a link opened a new tab).
     notes: Arc<Mutex<Vec<String>>>,
-    /// Windows: the page views stay hidden while the screenshot overlay covers BHAI's window (a native page
+    /// Windows: the page views stay hidden while the screenshot overlay covers PhDeskAI's window (a native page
     /// view would sit on top of it).
     held_back: AtomicBool,
     /// Set by the AI (browser_resize), cleared when its answer ends.
@@ -93,7 +93,7 @@ fn allowed_scheme(u: &Url) -> bool {
 }
 
 /// macOS 14+ can keep a separate, persistent store per id; older systems get a private one (forgotten on quit)
-/// rather than sharing BHAI's own store.
+/// rather than sharing PhDeskAI's own store.
 #[cfg(target_os = "macos")]
 fn separate_store(b: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
     let major = std::process::Command::new("/usr/sbin/sysctl")
@@ -104,7 +104,7 @@ fn separate_store(b: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
         .unwrap_or(0);
     if major >= 14 {
         // Fixed id = the same browser profile on every launch (sign-ins are kept).
-        b.profile_identifier(*b"BHAI-browser-v1\0")
+        b.profile_identifier(*b"PhDk-browser-v1\0")
     } else {
         b.incognito(true)
     }
@@ -211,7 +211,7 @@ impl BrowserHost {
     }
 
     fn make_tab(&self, url: Option<Url>) -> Result<Tab> {
-        let win = self.app.get_window("main").ok_or_else(|| Error::msg("the BHAI window is not open"))?;
+        let win = self.app.get_window("main").ok_or_else(|| Error::msg("the PhDeskAI window is not open"))?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) as u32;
         let (loads, loading, title) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(String::new())));
         let (l2, g2, t2, app) = (loads.clone(), loading.clone(), title.clone(), self.app.clone());
@@ -221,7 +221,7 @@ impl BrowserHost {
         let label2 = label.clone();
         let b = WebviewBuilder::new(&label, WebviewUrl::External(url.unwrap_or_else(|| Url::parse("about:blank").unwrap())))
             // Runs before any page script: keeps the browser's own functions safe from the page.
-            .initialization_script(bhai_core::browser::INIT_JS)
+            .initialization_script(phdeskai_core::browser::INIT_JS)
             .on_navigation(allowed_scheme)
             .on_new_window(move |url, _| {
                 // Links that would open a new window open in a new tab (or here, when there are too many).
@@ -234,7 +234,7 @@ impl BrowserHost {
                         let Some(h) = app.try_state::<Arc<BrowserHost>>() else { return };
                         let shown: String = url.as_str().chars().take(300).collect();
                         let note = match h.new_tab(Some(url.clone())) {
-                            Ok(t) => format!("The page opened a new tab (#{}) at {shown}; BHAI now works in that tab (browser_tabs switches back).", t.id),
+                            Ok(t) => format!("The page opened a new tab (#{}) at {shown}; PhDeskAI now works in that tab (browser_tabs switches back).", t.id),
                             Err(_) => {
                                 if let Some(v) = app.get_webview(&here) {
                                     let _ = v.navigate(url);
@@ -356,7 +356,7 @@ impl BrowserHost {
         }
     }
 
-    /// Where BHAI's own page starts inside the window (below the title bar), in logical points: the pane
+    /// Where PhDeskAI's own page starts inside the window (below the title bar), in logical points: the pane
     /// reports positions relative to that page, the child view is placed relative to the window.
     fn origin(&self, page_h: f64) -> (f64, f64) {
         let Some(main) = self.app.get_webview("main") else { return (0.0, 0.0) };
@@ -376,7 +376,7 @@ impl BrowserHost {
         }
     }
 
-    /// Hides the page views while BHAI's window shows the screenshot overlay, and puts them back after.
+    /// Hides the page views while PhDeskAI's window shows the screenshot overlay, and puts them back after.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn hold_back(&self, on: bool) {
         self.held_back.store(on, Ordering::SeqCst);
@@ -401,7 +401,7 @@ impl BrowserHost {
 
     /// The user's own navigation from the pane (no approval: they typed it).
     pub async fn go(&self, url: &str) -> Result<()> {
-        let (url, origin) = bhai_core::browser::check_url(url)?;
+        let (url, origin) = phdeskai_core::browser::check_url(url)?;
         let v = self.view()?.view;
         self.reveal();
         self.user_origins.lock().unwrap().insert(origin);
@@ -439,7 +439,7 @@ impl BrowserHost {
         }
     }
 
-    /// Forgets the browser's sign-ins, cookies, cache and site storage (its own store only, never BHAI's).
+    /// Forgets the browser's sign-ins, cookies, cache and site storage (its own store only, never PhDeskAI's).
     pub fn clear_data(&self) -> Result<()> {
         let tab = self.tabs.lock().unwrap().first().cloned();
         let (tab, temporary) = match tab {
@@ -504,7 +504,7 @@ fn set_scheme(view: &Webview, scheme: Option<&str>) {
     });
 }
 
-/// Windows: WebView2's preferred colour scheme of the browser's profile (BHAI's browser has its own data folder).
+/// Windows: WebView2's preferred colour scheme of the browser's profile (PhDeskAI's browser has its own data folder).
 #[cfg(windows)]
 fn set_scheme(view: &Webview, scheme: Option<&str>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -542,7 +542,7 @@ fn set_scheme(view: &Webview, scheme: Option<&str>) {
 #[cfg(target_os = "linux")]
 const SCHEME_JS: &str = r#"(() => {
   const want = __WANT__;
-  const st = window.__bhaiScheme || (window.__bhaiScheme = { orig: new WeakMap(), mm: window.matchMedia.bind(window) });
+  const st = window.__phdeskaiScheme || (window.__phdeskaiScheme = { orig: new WeakMap(), mm: window.matchMedia.bind(window) });
   const swap = (text) => text.replace(/\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)/gi, (_, s) => (s.toLowerCase() === want ? "(min-width: 0px)" : "(max-width: 0px)"));
   const walk = (rules) => {
     for (const r of rules) {
@@ -578,7 +578,7 @@ impl Browser for BrowserHost {
 
     fn navigate<'a>(&'a self, url: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let (url, _) = bhai_core::browser::check_url(url)?;
+            let (url, _) = phdeskai_core::browser::check_url(url)?;
             let t = self.view()?;
             self.reveal();
             let before = t.loads.load(Ordering::SeqCst);
@@ -634,10 +634,10 @@ impl Browser for BrowserHost {
         Box::pin(async move { Self::run_js(&self.view()?, js).await })
     }
 
-    fn tabs(&self) -> BoxFut<'_, Vec<bhai_core::browser::TabEntry>> {
+    fn tabs(&self) -> BoxFut<'_, Vec<phdeskai_core::browser::TabEntry>> {
         Box::pin(async move {
             let s = self.state();
-            Ok(s.tabs.into_iter().map(|t| bhai_core::browser::TabEntry { id: t.id as u64, current: Some(t.id) == s.active, url: t.url, title: t.title }).collect())
+            Ok(s.tabs.into_iter().map(|t| phdeskai_core::browser::TabEntry { id: t.id as u64, current: Some(t.id) == s.active, url: t.url, title: t.title }).collect())
         })
     }
 

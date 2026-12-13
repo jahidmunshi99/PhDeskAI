@@ -23,7 +23,7 @@ interface Props {
   /** Show the panel list (switch to another panel). */
   onMenu: () => void;
   onError: (msg: string) => void;
-  /** Asks the user to confirm (BHAI's own dialog). */
+  /** Asks the user to confirm (PhDeskAI's own dialog). */
   onConfirm: (title: string, text: string, action: string, onYes: () => void) => void;
   pos: PanelPos;
   onPos: (p: PanelPos) => void;
@@ -36,7 +36,7 @@ interface Props {
 }
 
 /**
- * The browser panel. The page itself is a separate native web view (with its own cookies) that BHAI places
+ * The browser panel. The page itself is a separate native web view (with its own cookies) that PhDeskAI places
  * over the `.browser-page` box below; this component draws the bar and reports where that box is.
  */
 export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos, onPos, expanded, onExpand, canPlace, project }: Props) {
@@ -159,11 +159,11 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
         await MenuItem.new({
           text: "Clear browsing data…",
           action: () =>
-            onConfirm("Clear browsing data?", "BHAI's browser forgets its sign-ins, cookies, cache and site data. Your other browsers are not touched.", "Clear", run(api.browserClearData)),
+            onConfirm("Clear browsing data?", "PhDeskAI's browser forgets its sign-ins, cookies, cache and site data. Your other browsers are not touched.", "Clear", run(api.browserClearData)),
         }),
       ];
       const m = await Menu.new({ items });
-      // Under the button, right-aligned with it (window coordinates: the title bar sits above BHAI's page).
+      // Under the button, right-aligned with it (window coordinates: the title bar sits above PhDeskAI's page).
       const r = btn.getBoundingClientRect();
       const top = Math.max(0, window.outerHeight - window.innerHeight);
       await m.popup(new LogicalPosition(Math.max(0, r.right - 230), r.bottom + top + 4));
@@ -191,7 +191,7 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
       if (r.needs_ok) {
         onConfirm(
           `Run "${s.name}"?`,
-          `This server comes from the project's .claude/launch.json, not from you. It runs this command in ${r.folder ? `the folder ${r.folder}` : "the project folder"}:\n\n${r.needs_ok}\n\nBHAI asks once, and again if the command changes.`,
+          `This server comes from the project's .claude/launch.json, not from you. It runs this command in ${r.folder ? `the folder ${r.folder}` : "the project folder"}:\n\n${r.needs_ok}\n\nPhDeskAI asks once, and again if the command changes.`,
           "Run",
           () => void startServer(pid, s, r.key ?? null),
         );
@@ -222,7 +222,7 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
           sub.push(
             await MenuItem.new({
               text: "Remove",
-              action: () => onConfirm(`Remove "${s.name}"?`, "BHAI forgets this server (stopping it if it runs). Your project files are not touched.", "Remove", () => void api.devserversDelete(pid, s.id).catch((e) => onError(errText(e)))),
+              action: () => onConfirm(`Remove "${s.name}"?`, "PhDeskAI forgets this server (stopping it if it runs). Your project files are not touched.", "Remove", () => void api.devserversDelete(pid, s.id).catch((e) => onError(errText(e)))),
             }),
           );
         }
@@ -429,7 +429,7 @@ export function BrowserPane({ suspended, onHide, onMenu, onError, onConfirm, pos
         {!st.open && (
           <div className="browser-empty">
             <Globe size={28} />
-            <p>BHAI's browser</p>
+            <p>PhDeskAI's browser</p>
             <p className="small muted">Pages the AI opens show here. It has its own sign-ins, separate from your other browsers. Type an address above to open one yourself.</p>
           </div>
         )}

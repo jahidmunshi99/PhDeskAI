@@ -411,7 +411,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", outside: "Let BHAI read this? It is outside the project.", extract: "Unpack this zip?", click: "Click this?", type: "Type this text?", fill: "Fill in these fields?", upload: "Upload these files?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?", mcp: "Use this connector tool?", mcp_read: "Let BHAI read with this connector?", mcp_danger: "Send, post, pay or delete with this connector? This asks every time.", mail: "Let BHAI read your mail?", mail_draft: "Save this draft? You send it yourself.", mac: "Act in another app?", mac_app: isMac ? "Mac app control:" : "App control:" };
+const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", outside: "Let PhDeskAI read this? It is outside the project.", extract: "Unpack this zip?", click: "Click this?", type: "Type this text?", fill: "Fill in these fields?", upload: "Upload these files?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?", mcp: "Use this connector tool?", mcp_read: "Let PhDeskAI read with this connector?", mcp_danger: "Send, post, pay or delete with this connector? This asks every time.", mail: "Let PhDeskAI read your mail?", mail_draft: "Save this draft? You send it yourself.", mac: "Act in another app?", mac_app: isMac ? "Mac app control:" : "App control:" };
 const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", fetch: "Read", outside: "Allow for this chat", extract: "Unpack", click: "Click", type: "Type", fill: "Fill in", upload: "Upload", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits", mac: "Allow", mac_app: "Allow in this chat" };
 
 export function ApprovalCard({
@@ -431,7 +431,7 @@ export function ApprovalCard({
       {a.diff && <DiffView diff={a.diff} />}
       {a.image && (
         <div className="approval-shot">
-          <img src={a.image} alt="Where BHAI will click" />
+          <img src={a.image} alt="Where PhDeskAI will click" />
           {a.point && <span className="shot-mark" style={{ left: `${a.point[0] * 100}%`, top: `${a.point[1] * 100}%` }} aria-hidden />}
         </div>
       )}
@@ -439,7 +439,7 @@ export function ApprovalCard({
       {a.kind === "script" && <div className="approval-note">The script can read and change anything on this page with your sign-ins, password fields included (the other browser tools never touch those). Run it only if you understand it.</div>}
       {a.kind === "mac" && a.summary.includes("\n") && <div className="approval-note mac-risk">{a.summary.split("\n").slice(1).join(" ")}</div>}
       {a.kind === "mac_app" && a.command && <div className="approval-note">{a.command}</div>}
-      {a.kind === "mac" && a.command && <div className="muted small">The full text BHAI will type:</div>}
+      {a.kind === "mac" && a.command && <div className="muted small">The full text PhDeskAI will type:</div>}
       {a.command && a.kind !== "mac_app" && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
       {a.kind.startsWith("agent") && (
         <div className="approval-note">
@@ -474,7 +474,7 @@ export function ApprovalCard({
             {VERB[a.kind]}
           </button>
           {(a.kind === "browse" || a.kind === "click") && (
-            <button className="btn" onClick={() => onAnswer("allow_site")} title="Clicking and opening links shown on this site will not ask again in this chat. Typing, and addresses BHAI makes up itself, still ask.">
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="Clicking and opening links shown on this site will not ask again in this chat. Typing, and addresses PhDeskAI makes up itself, still ask.">
               Allow this site in this chat
             </button>
           )}
@@ -499,7 +499,7 @@ export function ApprovalCard({
             </button>
           )}
           {a.kind === "mail" && (
-            <button className="btn" onClick={() => onAnswer("allow_site")} title="BHAI may list, search and read this account's mail in this chat without asking again. Nothing is ever marked read, moved, deleted or sent.">
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="PhDeskAI may list, search and read this account's mail in this chat without asking again. Nothing is ever marked read, moved, deleted or sent.">
               Allow this account in this chat
             </button>
           )}
@@ -514,7 +514,7 @@ export function ApprovalCard({
             </button>
           )}
           {a.kind === "edit" && (
-            <button className="btn" onClick={() => onAnswer("allow_all")} title="Edits in this chat will no longer ask (until you turn it off or restart BHAI). Commands still ask.">
+            <button className="btn" onClick={() => onAnswer("allow_all")} title="Edits in this chat will no longer ask (until you turn it off or restart PhDeskAI). Commands still ask.">
               Allow all edits in this chat
             </button>
           )}

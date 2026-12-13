@@ -3,7 +3,7 @@ import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalMode
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
-  console.error("BHAI: Tauri bridge missing — this page only works inside the app.");
+  console.error("PhDeskAI: Tauri bridge missing — this page only works inside the app.");
 }
 
 export const api = {

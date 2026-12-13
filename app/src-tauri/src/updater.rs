@@ -1,10 +1,10 @@
-//! Checking for, downloading and starting a newer BHAI (the BH family pattern, from BHCapture):
+//! Checking for, downloading and starting a newer PhDeskAI (the BH family pattern, from BHCapture):
 //! a check a little after launch and every few hours, a Settings section and a tray item, a banner
-//! when a new version appears. Only GitHub release assets of wpexpertinbd/BHAI are downloaded, into
+//! when a new version appears. Only GitHub release assets of jahidmunshi99/PhDeskAI are downloaded, into
 //! a private folder; only the file this process downloaded is ever started; nothing installs without
-//! the user's click. macOS: Installer opens the .pkg, which quits BHAI and reopens it. Windows: the per-user
-//! NSIS `BHAI-X.Y.Z-setup.exe` runs in passive mode (progress only) after BHAI has stopped its engine and
-//! helpers, replaces the app in place and starts it again (`/R`). Linux: BHAI never installs anything; it
+//! the user's click. macOS: Installer opens the .pkg, which quits PhDeskAI and reopens it. Windows: the per-user
+//! NSIS `PhDeskAI-X.Y.Z-setup.exe` runs in passive mode (progress only) after PhDeskAI has stopped its engine and
+//! helpers, replaces the app in place and starts it again (`/R`). Linux: PhDeskAI never installs anything; it
 //! says a new version is out and opens the release page (AppImage/.deb are the user's or the package
 //! manager's business).
 
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use bhai_core::update::{self, Available};
+use phdeskai_core::update::{self, Available};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
@@ -68,18 +68,18 @@ fn set_prefs(f: impl FnOnce(&mut Prefs)) -> Result<(), String> {
     f(&mut p);
     *PREFS.lock().unwrap() = Some(p.clone());
     let bytes = serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?;
-    bhai_core::store::write_private(&prefs_path(), &bytes).map_err(|e| e.to_string())
+    phdeskai_core::store::write_private(&prefs_path(), &bytes).map_err(|e| e.to_string())
 }
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// The version compared against GitHub. `BHAI_UPDATE_AS_VERSION` (debug builds only) pretends to be
+/// The version compared against GitHub. `PHDESKAI_UPDATE_AS_VERSION` (debug builds only) pretends to be
 /// older, to try the flow.
 fn running_version() -> String {
     #[cfg(debug_assertions)]
-    if let Ok(v) = std::env::var("BHAI_UPDATE_AS_VERSION") {
+    if let Ok(v) = std::env::var("PHDESKAI_UPDATE_AS_VERSION") {
         return v;
     }
     env!("CARGO_PKG_VERSION").to_string()
@@ -147,7 +147,7 @@ pub(crate) async fn check(app: &tauri::AppHandle, manual: bool) {
             v.available = None;
         }),
         Err(e) => {
-            eprintln!("BHAI: update check failed: {e}");
+            eprintln!("PhDeskAI: update check failed: {e}");
             if manual {
                 set_view(app, |v| {
                     v.status = "failed".into();
@@ -224,12 +224,12 @@ pub(crate) async fn update_set_auto(app: tauri::AppHandle, enabled: bool) -> Res
 }
 
 /// A folder only this process created (unpredictable name; `create_dir` refuses anything already
-/// there, a symlink included), inside BHAI's private data folder.
+/// there, a symlink included), inside PhDeskAI's private data folder.
 fn private_dir() -> Result<PathBuf, String> {
     let base = crate::data_root().join("tmp");
-    bhai_core::store::make_private_dir(&base).map_err(|e| e.to_string())?;
+    phdeskai_core::store::make_private_dir(&base).map_err(|e| e.to_string())?;
     for _ in 0..8 {
-        let dir = base.join(format!("update-{}", bhai_core::new_id()));
+        let dir = base.join(format!("update-{}", phdeskai_core::new_id()));
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -240,7 +240,7 @@ fn private_dir() -> Result<PathBuf, String> {
         if b.create(&dir).is_ok() {
             let m = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
             if m.file_type().is_symlink() || !m.is_dir() {
-                return Err("the download folder was not what BHAI created".into());
+                return Err("the download folder was not what PhDeskAI created".into());
             }
             return Ok(dir);
         }
@@ -281,8 +281,8 @@ async fn install(app: &tauri::AppHandle) -> Result<(), String> {
     };
     *DOWNLOADED.lock().unwrap() = Some(path.clone());
     set_view(app, |v| v.status = "ready".into());
-    // Windows: the installer replaces files BHAI and its helpers have open. Everything BHAI started is
-    // stopped first (the model is unloaded the normal way), then the installer starts and BHAI quits.
+    // Windows: the installer replaces files PhDeskAI and its helpers have open. Everything PhDeskAI started is
+    // stopped first (the model is unloaded the normal way), then the installer starts and PhDeskAI quits.
     #[cfg(windows)]
     {
         crate::stop_helpers(app).await;
@@ -297,7 +297,7 @@ async fn install(app: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         start(&path)?;
-        // BHAI keeps running while Installer is open; if it is cancelled, the update stays on offer.
+        // PhDeskAI keeps running while Installer is open; if it is cancelled, the update stays on offer.
         let a = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -314,7 +314,7 @@ async fn install(app: &tauri::AppHandle) -> Result<(), String> {
 /// Hands the downloaded installer to the system. Only ever the exact file `install` just saved.
 fn start(path: &std::path::Path) -> Result<(), String> {
     if DOWNLOADED.lock().unwrap().as_deref() != Some(path) {
-        return Err("that file was not downloaded by BHAI; refusing to run it".into());
+        return Err("that file was not downloaded by PhDeskAI; refusing to run it".into());
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     // Per system: the .pkg on macOS, the NSIS setup .exe on Windows; Linux never installs (see for_this_system).
@@ -323,18 +323,18 @@ fn start(path: &std::path::Path) -> Result<(), String> {
         return Err(format!("{ext} is not an installer for this computer"));
     }
     #[cfg(debug_assertions)]
-    if std::env::var_os("BHAI_UPDATE_NO_START").is_some() {
-        eprintln!("BHAI: test build, not starting {}", path.display());
+    if std::env::var_os("PHDESKAI_UPDATE_NO_START").is_some() {
+        eprintln!("PhDeskAI: test build, not starting {}", path.display());
         return Ok(());
     }
     #[cfg(target_os = "macos")]
     std::process::Command::new("/usr/bin/open").arg(path).spawn().map_err(|e| format!("could not open the installer: {e}"))?;
-    // Tauri's NSIS installer: /P = passive (a progress window, no questions; it closes a BHAI that is still
-    // running), /R = start BHAI again when it is done. Per-user install: no administrator prompt.
+    // Tauri's NSIS installer: /P = passive (a progress window, no questions; it closes a PhDeskAI that is still
+    // running), /R = start PhDeskAI again when it is done. Per-user install: no administrator prompt.
     #[cfg(windows)]
     std::process::Command::new(path).args(["/P", "/R"]).spawn().map_err(|e| format!("could not start the installer: {e}"))?;
     #[cfg(not(any(target_os = "macos", windows)))]
-    return Err("BHAI does not install updates on this system; use the download page.".into());
+    return Err("PhDeskAI does not install updates on this system; use the download page.".into());
     #[cfg(any(target_os = "macos", windows))]
     Ok(())
 }
@@ -350,7 +350,7 @@ pub(crate) fn update_open_page(app: tauri::AppHandle) -> Result<(), String> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
-/// The tray's "Check for Updates…": opens BHAI on its update section and checks.
+/// The tray's "Check for Updates…": opens PhDeskAI on its update section and checks.
 pub(crate) fn from_tray(app: &tauri::AppHandle) {
     crate::show_main(app);
     let _ = app.emit_to("main", "open-updates", ());

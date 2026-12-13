@@ -6,8 +6,8 @@
       "binaries/whisper-cli",
       "binaries/whisper-quantize",
       "binaries/sd-cli",
-      "binaries/bhai-chrome-bridge",
-      "binaries/bhai-control",
+      "binaries/phdeskai-chrome-bridge",
+      "binaries/phdeskai-control",
       "binaries/tesseract"
     ],
     "resources": {

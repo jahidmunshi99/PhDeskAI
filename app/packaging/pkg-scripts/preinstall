@@ -1,10 +1,10 @@
 #!/bin/sh
 #
-# Runs as root BEFORE the new BHAI.app is written, so the update replaces a LIVE app rather than leaving
+# Runs as root BEFORE the new PhDeskAI.app is written, so the update replaces a LIVE app rather than leaving
 # the old copy running. Matched by EXACT executable path, never by name, so a development build elsewhere
-# is never touched. BHAI stops its own engines when it quits (and they die with it if it is killed).
+# is never touched. PhDeskAI stops its own engines when it quits (and they die with it if it is killed).
 
-PATTERN='^/Applications/BHAI\.app/Contents/MacOS/bhai( |$)'
+PATTERN='^/Applications/PhDeskAI\.app/Contents/MacOS/phdeskai( |$)'
 
 /usr/bin/pkill -TERM -f "$PATTERN" 2>/dev/null || true
 

@@ -90,8 +90,8 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
         }
       });
     };
-    window.addEventListener("bhai-mention", on);
-    return () => window.removeEventListener("bhai-mention", on);
+    window.addEventListener("phdeskai-mention", on);
+    return () => window.removeEventListener("phdeskai-mention", on);
   }, [takesMentions]);
 
   useEffect(() => {

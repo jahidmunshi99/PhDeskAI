@@ -1,4 +1,4 @@
-# Windows + Linux builds of BHAI. macOS is built on the release Mac (scripts/build-engine.sh +
+# Windows + Linux builds of PhDeskAI. macOS is built on the release Mac (scripts/build-engine.sh +
 # scripts/release-macos.sh), never here.
 #
 # - A pushed tag vX.Y.Z builds everything and uploads the files to a DRAFT release for that tag (created if
@@ -48,7 +48,7 @@ jobs:
       run:
         shell: bash
     env:
-      BHAI_BUILD_JOBS: '4'
+      PHDESKAI_BUILD_JOBS: '4'
       # The AppImage tools are AppImages themselves; extracting avoids needing FUSE on the runner.
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
@@ -107,10 +107,10 @@ jobs:
         run: |
           # Neutral folders outside the workspace: MSVC writes source paths into programs (asserts).
           if [ "$RUNNER_OS" = Windows ]; then
-            printf '%s\n' 'BHAI_SRC_DIR=C:\bhsrc' 'BHAI_TOOLS_DIR=C:\bhvk' >> "$GITHUB_ENV"
+            printf '%s\n' 'PHDESKAI_SRC_DIR=C:\bhsrc' 'PHDESKAI_TOOLS_DIR=C:\bhvk' >> "$GITHUB_ENV"
           else
-            echo "BHAI_SRC_DIR=$RUNNER_TEMP/bhsrc" >> "$GITHUB_ENV"
-            echo "BHAI_TOOLS_DIR=$RUNNER_TEMP/bhvk" >> "$GITHUB_ENV"
+            echo "PHDESKAI_SRC_DIR=$RUNNER_TEMP/bhsrc" >> "$GITHUB_ENV"
+            echo "PHDESKAI_TOOLS_DIR=$RUNNER_TEMP/bhvk" >> "$GITHUB_ENV"
           fi
 
       # Only the Vulkan BUILD toolchain is cached (headers, loader, glslc: ~10 min to build). The engines
@@ -134,7 +134,7 @@ jobs:
         working-directory: app
         run: npm ci
 
-      - name: Build BHAI
+      - name: Build PhDeskAI
         working-directory: app
         env:
           BUNDLES: ${{ matrix.bundles }}
@@ -155,15 +155,15 @@ jobs:
           BIN=app/src-tauri/binaries
           SCAN=("$BIN" app/src-tauri/tessdata)
           if [ "$RUNNER_OS" = Windows ]; then
-            SCAN+=("$TARGET/release/bhai.exe")
+            SCAN+=("$TARGET/release/phdeskai.exe")
             PATS=("$GITHUB_WORKSPACE" "${GITHUB_WORKSPACE//\\//}" "$USERPROFILE" "${USERPROFILE//\\//}" runneradmin "$RUNNER_TEMP")
           else
             DEBDATA=$(find "$BUNDLE/deb" -mindepth 2 -maxdepth 2 -type d -name data | head -1)
             [ -n "$DEBDATA" ] || { echo "::error::no deb staging folder"; exit 1; }
-            SCAN+=("$TARGET/release/bhai" "$DEBDATA")
+            SCAN+=("$TARGET/release/phdeskai" "$DEBDATA")
             # Our paths only: prebuilt pieces Tauri ships (its GStreamer asset plugin) carry Tauri's own CI paths,
             # which also start with /home/runner/.
-            PATS=("$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup" "$HOME/work/BHAI" "$RUNNER_TEMP")
+            PATS=("$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup" "$HOME/work/PhDeskAI" "$RUNNER_TEMP")
           fi
           ARGS=(); for p in "${PATS[@]}"; do ARGS+=(-e "$p"); done
           # Tauri's GStreamer asset plugin is built by the bundler without our path flags: it keeps the runner's
@@ -182,7 +182,7 @@ jobs:
             # Start every engine the way the installed app has them: all in one folder, no GPU driver on the runner.
             T="$RUNNER_TEMP/smoke"; mkdir -p "$T"
             cp "$BIN"/llama-libs/* "$T/"
-            for b in llama-server whisper-cli whisper-quantize sd-cli tesseract bhai-chrome-bridge; do cp "$BIN/$b-$TRIPLE.exe" "$T/$b.exe"; done
+            for b in llama-server whisper-cli whisper-quantize sd-cli tesseract phdeskai-chrome-bridge; do cp "$BIN/$b-$TRIPLE.exe" "$T/$b.exe"; done
             (cd "$T" && ./llama-server.exe --version) 2>&1 | tail -5
             (cd "$T" && ./tesseract.exe --version) | head -1
             for b in whisper-cli sd-cli; do
@@ -191,7 +191,7 @@ jobs:
             done
             EXE=$(ls "$BUNDLE"/nsis/*-setup.exe)
             LIST=$(7z l -ba "$EXE")
-            for f in bhai.exe llama-server.exe bhai-control.exe ggml-base.dll ggml-vulkan.dll vulkan-1.dll vcruntime140.dll ben.traineddata eng.traineddata manifest.json; do
+            for f in phdeskai.exe llama-server.exe phdeskai-control.exe ggml-base.dll ggml-vulkan.dll vulkan-1.dll vcruntime140.dll ben.traineddata eng.traineddata manifest.json; do
               grep -qiF "$f" <<<"$LIST" || { echo "::error::installer lacks $f"; exit 1; }
             done
           else
@@ -205,10 +205,10 @@ jobs:
             A="$RUNNER_TEMP/appx"; rm -rf "${A:?}"; mkdir -p "$A"
             (cd "$A" && "$APPIMG" --appimage-extract >/dev/null)
             for R in "$X" "$A/squashfs-root"; do
-              ENG="$R/usr/lib/BHAI/engines/llama"
+              ENG="$R/usr/lib/PhDeskAI/engines/llama"
               ls "$ENG"/libggml-base.so* "$ENG"/libggml-vulkan.so >/dev/null
-              for b in bhai llama-server whisper-cli whisper-quantize sd-cli tesseract bhai-chrome-bridge bhai-control; do
-                [ -x "$R/usr/bin/$b" ] || { [ "$b" = bhai ] && [ -x "$R/usr/bin/BHAI" ]; } || { echo "::error::$R lacks usr/bin/$b"; exit 1; }
+              for b in phdeskai llama-server whisper-cli whisper-quantize sd-cli tesseract phdeskai-chrome-bridge phdeskai-control; do
+                [ -x "$R/usr/bin/$b" ] || { [ "$b" = phdeskai ] && [ -x "$R/usr/bin/PhDeskAI" ]; } || { echo "::error::$R lacks usr/bin/$b"; exit 1; }
               done
               MISSING=$(for b in llama-server whisper-cli whisper-quantize sd-cli tesseract; do ldd "$R/usr/bin/$b" | grep 'not found' || true; done)
               [ -z "$MISSING" ] || { echo "::error::missing libraries in $R:"; echo "$MISSING"; exit 1; }
@@ -216,9 +216,9 @@ jobs:
               (cd "$ENG" && "$R/usr/bin/llama-server" --version) 2>&1 | tail -5
               "$R/usr/bin/tesseract" --version | head -1
               for l in ben eng; do
-                [ -f "$R/usr/lib/BHAI/tessdata/$l.traineddata" ] || { echo "::error::$R lacks tessdata/$l.traineddata"; exit 1; }
+                [ -f "$R/usr/lib/PhDeskAI/tessdata/$l.traineddata" ] || { echo "::error::$R lacks tessdata/$l.traineddata"; exit 1; }
               done
-              [ -f "$R/usr/lib/BHAI/chrome-extension/manifest.json" ] || { echo "::error::$R lacks the Chrome extension"; exit 1; }
+              [ -f "$R/usr/lib/PhDeskAI/chrome-extension/manifest.json" ] || { echo "::error::$R lacks the Chrome extension"; exit 1; }
             done
           fi
 
@@ -235,10 +235,10 @@ jobs:
           one() { [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one file, got: $*" >&2; exit 1; }; echo "$1"; }
           rm -rf dist && mkdir dist
           if [ "$RUNNER_OS" = Windows ]; then
-            cp "$(one "$BUNDLE"/nsis/*-setup.exe)" "dist/BHAI-$VERSION-setup.exe"
+            cp "$(one "$BUNDLE"/nsis/*-setup.exe)" "dist/PhDeskAI-$VERSION-setup.exe"
           else
-            cp "$(one "$BUNDLE"/deb/*.deb)" "dist/bhai_${VERSION}_${DEB_ARCH}.deb"
-            cp "$(one "$BUNDLE"/appimage/*.AppImage)" "dist/BHAI-$VERSION-$APPIMAGE_ARCH.AppImage"
+            cp "$(one "$BUNDLE"/deb/*.deb)" "dist/phdeskai_${VERSION}_${DEB_ARCH}.deb"
+            cp "$(one "$BUNDLE"/appimage/*.AppImage)" "dist/PhDeskAI-$VERSION-$APPIMAGE_ARCH.AppImage"
           fi
           cd dist
           # (Git Bash's sha256sum may prefix a backslash; strip it so every OS writes the same format.)
@@ -250,7 +250,7 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bhai-${{ matrix.id }}
+          name: phdeskai-${{ matrix.id }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
@@ -264,7 +264,7 @@ jobs:
       - name: Download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bhai-*
+          pattern: phdeskai-*
           merge-multiple: true
           path: dist
       - name: Check and combine
@@ -273,8 +273,8 @@ jobs:
           cd dist
           cat SHA256SUMS-*.txt > ../SHA256SUMS
           sha256sum -c ../SHA256SUMS
-          V=$(sed -n 's/.*BHAI-\([0-9.]*\)-setup\.exe$/\1/p' ../SHA256SUMS)
-          EXPECT=$(printf '%s\n' "BHAI-$V-setup.exe" "BHAI-$V-x86_64.AppImage" "BHAI-$V-aarch64.AppImage" "bhai_${V}_amd64.deb" "bhai_${V}_arm64.deb" | sort)
+          V=$(sed -n 's/.*PhDeskAI-\([0-9.]*\)-setup\.exe$/\1/p' ../SHA256SUMS)
+          EXPECT=$(printf '%s\n' "PhDeskAI-$V-setup.exe" "PhDeskAI-$V-x86_64.AppImage" "PhDeskAI-$V-aarch64.AppImage" "phdeskai_${V}_amd64.deb" "phdeskai_${V}_arm64.deb" | sort)
           GOT=$(awk '{print $2}' ../SHA256SUMS | sort)
           [ "$EXPECT" = "$GOT" ] || { echo "::error::unexpected file set:"; echo "$GOT"; exit 1; }
           mv ../SHA256SUMS SHA256SUMS
@@ -282,7 +282,7 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bhai-sha256sums
+          name: phdeskai-sha256sums
           path: dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
@@ -298,7 +298,7 @@ jobs:
       - name: Download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bhai-*
+          pattern: phdeskai-*
           merge-multiple: true
           path: dist
       - name: Upload to the draft release
@@ -314,8 +314,8 @@ jobs:
           if DRAFT=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
             [ "$DRAFT" = true ] || { echo "::error::release $TAG is already published; CI does not touch published releases"; exit 1; }
           else
-            gh release create "$TAG" --draft --verify-tag --title "BHAI $TAG" \
-              --notes "Draft made by CI. The Windows and Linux files are not signed for BHAI's updater yet: run scripts/release-all.sh $TAG on the release Mac, add the macOS files, then publish by hand."
+            gh release create "$TAG" --draft --verify-tag --title "PhDeskAI $TAG" \
+              --notes "Draft made by CI. The Windows and Linux files are not signed for PhDeskAI's updater yet: run scripts/release-all.sh $TAG on the release Mac, add the macOS files, then publish by hand."
           fi
           # Check again right before uploading: only a draft is ever changed.
           [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = true ] || { echo "::error::$TAG is not a draft"; exit 1; }

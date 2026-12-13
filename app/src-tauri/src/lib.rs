@@ -1,9 +1,9 @@
-//! The Tauri shell for BHAI: owns the window, the data directory and the IPC commands. Every decision
-//! lives in `bhai-core`.
+//! The Tauri shell for PhDeskAI: owns the window, the data directory and the IPC commands. Every decision
+//! lives in `phdeskai-core`.
 //!
 //! Trust boundary: the webview is our own code, but everything it shows comes from a model that may have
 //! read hostile text. So the webview is never trusted with a path or a root: project roots come only from
-//! the native folder dialog here, every model path is confined by `bhai_core::paths`, and the API key never
+//! the native folder dialog here, every model path is confined by `phdeskai_core::paths`, and the API key never
 //! leaves Rust.
 
 use std::collections::HashMap;
@@ -18,13 +18,13 @@ mod engine_host;
 mod terminal;
 mod updater;
 
-use bhai_core::agent::{self, Approvals, Decision, Event, Host, RunCtx};
-use bhai_core::engine::{Engine, EngineStatus, LocalModel};
-use bhai_core::llm::{self, ModelInfo};
-use bhai_core::model::{Attachment, Chat, ChatMeta, Message, Mode, Project, Role, Settings, SettingsUpdate, SettingsView};
-use bhai_core::paths::ProjectRoot;
-use bhai_core::store::{self, Store};
-use bhai_core::{new_id, now_ms, tools};
+use phdeskai_core::agent::{self, Approvals, Decision, Event, Host, RunCtx};
+use phdeskai_core::engine::{Engine, EngineStatus, LocalModel};
+use phdeskai_core::llm::{self, ModelInfo};
+use phdeskai_core::model::{Attachment, Chat, ChatMeta, Message, Mode, Project, Role, Settings, SettingsUpdate, SettingsView};
+use phdeskai_core::paths::ProjectRoot;
+use phdeskai_core::store::{self, Store};
+use phdeskai_core::{new_id, now_ms, tools};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
@@ -43,29 +43,29 @@ struct RunHandle {
 
 struct AppState {
     /// Sites the user allowed for every chat ("Allow always" on a page-read card).
-    web_always: Arc<bhai_core::web::AlwaysSites>,
+    web_always: Arc<phdeskai_core::web::AlwaysSites>,
     /// Files outside the project that the user allowed per chat (None: no home folder known).
-    outside: Option<bhai_core::outside::Grants>,
+    outside: Option<phdeskai_core::outside::Grants>,
     store: Arc<Store>,
     settings: Mutex<Settings>,
     projects: Mutex<Vec<Project>>,
     runs: Arc<Mutex<HashMap<String, RunHandle>>>,
-    perms: Mutex<HashMap<String, Arc<bhai_core::agent::Perms>>>,
+    perms: Mutex<HashMap<String, Arc<phdeskai_core::agent::Perms>>>,
     /// The level the user picked in each chat's permission menu (edits, commands, bypass). `perms` can be
     /// higher: an approval card's "allow all edits in this chat" raises it. A rewind goes back to this.
     menu: Mutex<HashMap<String, (bool, bool, bool)>>,
-    /// Browser sites allowed per chat (while BHAI runs).
-    sites: Mutex<HashMap<String, bhai_core::browser::Sites>>,
+    /// Browser sites allowed per chat (while PhDeskAI runs).
+    sites: Mutex<HashMap<String, phdeskai_core::browser::Sites>>,
     /// The same for the user's Chrome (kept apart: Chrome has the user's sign-ins).
-    chrome_sites: Mutex<HashMap<String, bhai_core::browser::Sites>>,
+    chrome_sites: Mutex<HashMap<String, phdeskai_core::browser::Sites>>,
     /// The browser each chat used last (true = Chrome).
     last_browser: Mutex<HashMap<String, Arc<Mutex<Option<bool>>>>>,
-    client: bhai_core::reqwest::Client,
+    client: phdeskai_core::reqwest::Client,
     /// Public web (Hugging Face): uses the system proxy. `client` (model server) never does.
-    web: bhai_core::reqwest::Client,
+    web: phdeskai_core::reqwest::Client,
     engine: Arc<Engine>,
     models: PathBuf,
-    usage: Arc<bhai_core::usage::Ledger>,
+    usage: Arc<phdeskai_core::usage::Ledger>,
     /// Chats hold it shared while they run; drawing a picture holds it alone (the chat model is unloaded
     /// then: the two never fit in memory together).
     heavy: Arc<tokio::sync::RwLock<()>>,
@@ -79,20 +79,20 @@ struct AppState {
     bn_dl: Mutex<Option<CancellationToken>>,
     model_dl: Mutex<Option<CancellationToken>>,
     /// Long-running commands the AI started (Background tasks panel); all stopped on quit.
-    tasks: Arc<bhai_core::tasks::Tasks>,
+    tasks: Arc<phdeskai_core::tasks::Tasks>,
     /// Saved dev servers per project (browser Servers menu); their tasks live in `tasks`.
-    devservers: Arc<bhai_core::devservers::DevServers>,
+    devservers: Arc<phdeskai_core::devservers::DevServers>,
     /// Memory and skills (global + per project).
-    memory: Arc<bhai_core::memory::MemoryStore>,
+    memory: Arc<phdeskai_core::memory::MemoryStore>,
     /// The last import scan (skills or memory), with the scope it was made for. The window answers with numbers into it.
     import_scan: Mutex<Option<ImportScan>>,
-    servers: Arc<bhai_core::servers::Servers>,
-    mail: Arc<bhai_core::mail::Mail>,
-    mcp: Arc<bhai_core::mcp::Hub>,
+    servers: Arc<phdeskai_core::servers::Servers>,
+    mail: Arc<phdeskai_core::mail::Mail>,
+    mcp: Arc<phdeskai_core::mcp::Hub>,
     /// Held while side chats are listed+deleted with their main chat, or one is created.
     sides: std::sync::Mutex<()>,
     /// Mac app control per chat (allowed apps, last looks); cleared on Stop and when the chat is deleted.
-    mac: Mutex<HashMap<String, bhai_core::mac::Shared>>,
+    mac: Mutex<HashMap<String, phdeskai_core::mac::Shared>>,
 }
 
 /// Set once the app is built, so engine status changes can reach the window and the tray.
@@ -133,21 +133,21 @@ fn e2s<E: std::fmt::Display>(e: E) -> String {
 }
 
 fn data_root() -> PathBuf {
-    if let Ok(d) = std::env::var("BHAI_DATA_DIR") {
+    if let Ok(d) = std::env::var("PHDESKAI_DATA_DIR") {
         if !d.is_empty() {
             return PathBuf::from(d);
         }
     }
-    bhai_data_base().unwrap_or_else(|| PathBuf::from(".")).join(DATA_DIR_NAME)
+    phdeskai_data_base().unwrap_or_else(|| PathBuf::from(".")).join(DATA_DIR_NAME)
 }
 
-/// The data folder's name. Windows: not "BHAI", because the per-user installer puts the program itself in
-/// %LOCALAPPDATA%\BHAI; the bundle id is also the folder the uninstaller's "delete app data" box removes.
-pub(crate) const DATA_DIR_NAME: &str = if cfg!(windows) { "com.biswashost.bhai" } else { "BHAI" };
+/// The data folder's name. Windows: not "PhDeskAI", because the per-user installer puts the program itself in
+/// %LOCALAPPDATA%\PhDeskAI; the bundle id is also the folder the uninstaller's "delete app data" box removes.
+pub(crate) const DATA_DIR_NAME: &str = if cfg!(windows) { "io.github.jahidmunshi99.phdeskai" } else { "PhDeskAI" };
 
-/// Where BHAI's data folder lives: Application Support (macOS), ~/.local/share (Linux), and on Windows the LOCAL
+/// Where PhDeskAI's data folder lives: Application Support (macOS), ~/.local/share (Linux), and on Windows the LOCAL
 /// app data folder — never Roaming, which a domain profile copies at every sign-in (models are tens of GB).
-pub(crate) fn bhai_data_base() -> Option<PathBuf> {
+pub(crate) fn phdeskai_data_base() -> Option<PathBuf> {
     if cfg!(windows) {
         dirs::data_local_dir()
     } else {
@@ -158,7 +158,7 @@ pub(crate) fn bhai_data_base() -> Option<PathBuf> {
 struct ChannelHost {
     channel: Channel<Event>,
     store: Arc<Store>,
-    usage: Arc<bhai_core::usage::Ledger>,
+    usage: Arc<phdeskai_core::usage::Ledger>,
     /// Set when the model server reports a GPU/compute failure (see `engine::is_backend_failure`).
     backend_failed: Arc<AtomicBool>,
     /// The saved API connection answering this run: its answers count on that connection's Usage tab.
@@ -192,10 +192,10 @@ impl Host for ChannelHost {
             return;
         }
         if let Event::Error { text } = &e {
-            if bhai_core::engine::is_backend_failure(text) {
+            if phdeskai_core::engine::is_backend_failure(text) {
                 self.backend_failed.store(true, Ordering::SeqCst);
                 let _ = self.channel.send(Event::Error {
-                    text: format!("{text}\nThe model engine failed on the GPU (usually not enough free memory). BHAI restarts it on your next message; close other heavy apps if this keeps happening."),
+                    text: format!("{text}\nThe model engine failed on the GPU (usually not enough free memory). PhDeskAI restarts it on your next message; close other heavy apps if this keeps happening."),
                 });
                 return;
             }
@@ -208,7 +208,7 @@ impl Host for ChannelHost {
         }
         let _ = self.channel.send(e);
     }
-    fn save(&self, chat: &Chat) -> bhai_core::Result<()> {
+    fn save(&self, chat: &Chat) -> phdeskai_core::Result<()> {
         self.store.save_chat(chat)
     }
 }
@@ -227,12 +227,12 @@ fn app_info(state: State<'_, AppState>) -> AppInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
         data_dir: state.store.dir().display().to_string(),
-        // macOS screencapture, Windows xcap + BHAI's overlay, Linux portal / region tool (capture.rs).
+        // macOS screencapture, Windows xcap + PhDeskAI's overlay, Linux portal / region tool (capture.rs).
         can_capture: cfg!(any(target_os = "macos", windows, target_os = "linux")),
     }
 }
 
-/// Ctrl+Q on Windows and Linux (macOS has ⌘Q in its app menu): the same exit as the tray's "Quit BHAI".
+/// Ctrl+Q on Windows and Linux (macOS has ⌘Q in its app menu): the same exit as the tray's "Quit PhDeskAI".
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
@@ -253,7 +253,7 @@ fn save_settings(state: State<'_, AppState>, update: SettingsUpdate) -> CmdResul
     if !next.local_model.is_empty()
         && next.local_model != s.local_model
         && !state.picked_models.lock().unwrap().contains(&next.local_model)
-        && !bhai_core::engine::scan_models(&state.models).iter().any(|m| m.path.to_string_lossy() == next.local_model)
+        && !phdeskai_core::engine::scan_models(&state.models).iter().any(|m| m.path.to_string_lossy() == next.local_model)
     {
         return Err("Choose the model with “Add model file…”.".into());
     }
@@ -324,25 +324,25 @@ async fn unload_now(state: &AppState) -> CmdResult<bool> {
 #[derive(Serialize)]
 struct TuneView {
     running: bool,
-    /// Measured by an older BHAI: newer speed options were not tried (Settings offers "Measure again").
+    /// Measured by an older PhDeskAI: newer speed options were not tried (Settings offers "Measure again").
     outdated: bool,
-    tune: Option<bhai_core::engine::Tune>,
+    tune: Option<phdeskai_core::engine::Tune>,
 }
 
 #[tauri::command]
 fn tune_status(state: State<'_, AppState>) -> TuneView {
     let s = state.settings.lock().unwrap().clone();
     let tune = engine_host::tune_of(&s, &state.models, &state.tunes);
-    TuneView { running: state.tuning.lock().unwrap().is_some(), outdated: tune.as_ref().is_some_and(|t| t.version < bhai_core::engine::TUNE_VERSION), tune }
+    TuneView { running: state.tuning.lock().unwrap().is_some(), outdated: tune.as_ref().is_some_and(|t| t.version < phdeskai_core::engine::TUNE_VERSION), tune }
 }
 
 /// Measures the chosen model's setups and keeps the fastest. Refused while a chat is answering.
 #[tauri::command]
-async fn tune_model(state: State<'_, AppState>) -> CmdResult<bhai_core::engine::Tune> {
+async fn tune_model(state: State<'_, AppState>) -> CmdResult<phdeskai_core::engine::Tune> {
     run_tune(&state).await
 }
 
-async fn run_tune(state: &AppState) -> CmdResult<bhai_core::engine::Tune> {
+async fn run_tune(state: &AppState) -> CmdResult<phdeskai_core::engine::Tune> {
     let cancel = {
         let mut t = state.tuning.lock().unwrap();
         if t.is_some() {
@@ -389,13 +389,13 @@ struct VoiceView {
 #[tauri::command]
 fn voice_status(state: State<'_, AppState>) -> VoiceView {
     VoiceView {
-        ready: bhai_core::voice::model_ready(&data_root().join("voice")),
+        ready: phdeskai_core::voice::model_ready(&data_root().join("voice")),
         downloading: state.voice_dl.lock().unwrap().is_some(),
-        size: bhai_core::voice::MODEL_SIZE,
+        size: phdeskai_core::voice::MODEL_SIZE,
         lang: state.settings.lock().unwrap().voice_lang.clone(),
-        bn_ready: bhai_core::voice::bn_ready(&data_root().join("voice")),
+        bn_ready: phdeskai_core::voice::bn_ready(&data_root().join("voice")),
         bn_downloading: state.bn_dl.lock().unwrap().is_some(),
-        bn_size: bhai_core::voice::BN_DOWNLOAD,
+        bn_size: phdeskai_core::voice::BN_DOWNLOAD,
     }
 }
 
@@ -413,7 +413,7 @@ async fn download_bangla_model(state: State<'_, AppState>) -> CmdResult<()> {
         c
     };
     let last = Mutex::new((None, 0u64));
-    let r = bhai_core::voice::prepare_bangla(
+    let r = phdeskai_core::voice::prepare_bangla(
         &state.web,
         &data_root().join("voice"),
         &engine_host::sidecar("whisper-quantize"),
@@ -439,34 +439,34 @@ static LEARNED_LOCK: Mutex<()> = Mutex::new(());
 
 /// Learns from a voice transcript the user corrected before sending; returns the new or changed fixes.
 #[tauri::command]
-fn learn_voice(heard: String, sent: String) -> CmdResult<Vec<bhai_core::voice_learn::Fix>> {
+fn learn_voice(heard: String, sent: String) -> CmdResult<Vec<phdeskai_core::voice_learn::Fix>> {
     if heard.len() > 20_000 || sent.len() > 200_000 {
         return Ok(Vec::new());
     }
     let dir = data_root().join("voice");
     let _g = LEARNED_LOCK.lock().unwrap();
-    let mut l = bhai_core::voice_learn::load(&dir);
+    let mut l = phdeskai_core::voice_learn::load(&dir);
     let changed = l.learn(&heard, &sent);
     if !changed.is_empty() || !l.fixes.is_empty() {
-        bhai_core::voice_learn::save(&dir, &l).map_err(e2s)?;
+        phdeskai_core::voice_learn::save(&dir, &l).map_err(e2s)?;
     }
     Ok(changed)
 }
 
 #[tauri::command]
-fn voice_learned() -> Vec<bhai_core::voice_learn::Fix> {
-    bhai_core::voice_learn::load(&data_root().join("voice")).fixes
+fn voice_learned() -> Vec<phdeskai_core::voice_learn::Fix> {
+    phdeskai_core::voice_learn::load(&data_root().join("voice")).fixes
 }
 
 /// Saves the list as edited in Settings › Voice (cleaned: no blanks, no duplicates, capped).
 #[tauri::command]
-fn set_voice_learned(fixes: Vec<bhai_core::voice_learn::Fix>) -> CmdResult<Vec<bhai_core::voice_learn::Fix>> {
-    if fixes.len() > bhai_core::voice_learn::MAX_FIXES * 2 {
+fn set_voice_learned(fixes: Vec<phdeskai_core::voice_learn::Fix>) -> CmdResult<Vec<phdeskai_core::voice_learn::Fix>> {
+    if fixes.len() > phdeskai_core::voice_learn::MAX_FIXES * 2 {
         return Err("Too many entries.".into());
     }
     let _g = LEARNED_LOCK.lock().unwrap();
-    let l = bhai_core::voice_learn::Learned { fixes: bhai_core::voice_learn::clean(fixes) };
-    bhai_core::voice_learn::save(&data_root().join("voice"), &l).map_err(e2s)?;
+    let l = phdeskai_core::voice_learn::Learned { fixes: phdeskai_core::voice_learn::clean(fixes) };
+    phdeskai_core::voice_learn::save(&data_root().join("voice"), &l).map_err(e2s)?;
     Ok(l.fixes)
 }
 
@@ -491,7 +491,7 @@ async fn download_voice_model(state: State<'_, AppState>) -> CmdResult<()> {
         c
     };
     let last = std::sync::atomic::AtomicU64::new(0);
-    let r = bhai_core::voice::download_model(
+    let r = phdeskai_core::voice::download_model(
         &state.web,
         &data_root().join("voice"),
         |done, total| {
@@ -521,7 +521,7 @@ fn cancel_voice_download(state: State<'_, AppState>) {
 #[derive(serde::Serialize)]
 struct HubRepoView {
     #[serde(flatten)]
-    files: bhai_core::hub::RepoFiles,
+    files: phdeskai_core::hub::RepoFiles,
     /// Keys of the choices already in the models folder (every file there with its size).
     installed: Vec<String>,
     ram_bytes: u64,
@@ -529,17 +529,17 @@ struct HubRepoView {
 }
 
 #[tauri::command]
-async fn hub_search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<bhai_core::hub::HubModel>> {
-    bhai_core::hub::search(&state.web, &query).await.map_err(e2s)
+async fn hub_search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<phdeskai_core::hub::HubModel>> {
+    phdeskai_core::hub::search(&state.web, &query).await.map_err(e2s)
 }
 
 #[tauri::command]
 async fn hub_files(state: State<'_, AppState>, id: String) -> CmdResult<HubRepoView> {
-    let files = bhai_core::hub::files(&state.web, &id).await.map_err(e2s)?;
-    let _ = bhai_core::store::make_private_dir(&state.models);
-    let dir = bhai_core::hub::repo_dir(&state.models, &files.id).map_err(e2s)?;
+    let files = phdeskai_core::hub::files(&state.web, &id).await.map_err(e2s)?;
+    let _ = phdeskai_core::store::make_private_dir(&state.models);
+    let dir = phdeskai_core::hub::repo_dir(&state.models, &files.id).map_err(e2s)?;
     let installed = files.choices.iter().filter(|c| c.files.iter().all(|f| std::fs::metadata(dir.join(&f.save_as)).is_ok_and(|m| m.len() == f.size))).map(|c| c.key.clone()).collect();
-    Ok(HubRepoView { installed, files, ram_bytes: bhai_core::engine::total_ram_bytes(), free_disk_bytes: bhai_core::hub::free_disk_bytes(&state.models) })
+    Ok(HubRepoView { installed, files, ram_bytes: phdeskai_core::engine::total_ram_bytes(), free_disk_bytes: phdeskai_core::hub::free_disk_bytes(&state.models) })
 }
 
 /// Downloads one model (`choice`, by name) and optionally an image projector (`projector`, by path) from
@@ -557,7 +557,7 @@ async fn hub_download(state: State<'_, AppState>, id: String, choice: String, pr
         c
     };
     let r = async {
-        let repo = bhai_core::hub::files(&state.web, &id).await.map_err(e2s)?;
+        let repo = phdeskai_core::hub::files(&state.web, &id).await.map_err(e2s)?;
         let c = repo.choices.iter().find(|c| c.key == choice).ok_or("That model file is no longer offered.")?;
         let mut files = c.files.clone();
         if let Some(p) = projector {
@@ -569,7 +569,7 @@ async fn hub_download(state: State<'_, AppState>, id: String, choice: String, pr
                 let _ = app.emit("model-download", serde_json::json!({ "id": id, "file": file, "done": done, "total": total }));
             }
         };
-        bhai_core::hub::download(&state.web, &state.models, &id, &files, &progress, &cancel).await.map_err(e2s)
+        phdeskai_core::hub::download(&state.web, &state.models, &id, &files, &progress, &cancel).await.map_err(e2s)
     }
     .await;
     *state.model_dl.lock().unwrap() = None;
@@ -583,7 +583,7 @@ fn cancel_model_download(state: State<'_, AppState>) {
     }
 }
 
-/// Deletes a downloaded model (all its parts) from BHAI's models folder. The model is unloaded first;
+/// Deletes a downloaded model (all its parts) from PhDeskAI's models folder. The model is unloaded first;
 /// refused while a chat is answering or a picture is drawn.
 #[tauri::command]
 async fn delete_model(state: State<'_, AppState>, path: String) -> CmdResult<()> {
@@ -605,7 +605,7 @@ async fn delete_model(state: State<'_, AppState>, path: String) -> CmdResult<()>
     }
     let _free = Free(&state.model_dl);
     let _ = dl_guard;
-    let files = bhai_core::hub::model_files_for_delete(&state.models, std::path::Path::new(&path)).map_err(e2s)?;
+    let files = phdeskai_core::hub::model_files_for_delete(&state.models, std::path::Path::new(&path)).map_err(e2s)?;
     // Held while deleting: no chat can start the model meanwhile.
     let Ok(_alone) = state.heavy.try_write() else {
         return Err("Wait until chats and pictures finish, then delete.".into());
@@ -614,7 +614,7 @@ async fn delete_model(state: State<'_, AppState>, path: String) -> CmdResult<()>
         return Err("Tuning is running; delete when it is done.".into());
     }
     state.engine.unload(false).await.map_err(e2s)?;
-    bhai_core::hub::delete_files(&state.models, &files).map_err(e2s)?;
+    phdeskai_core::hub::delete_files(&state.models, &files).map_err(e2s)?;
     let chosen = state.settings.lock().unwrap().local_model.clone();
     if !chosen.is_empty() && files.iter().any(|f| dunce::canonicalize(&chosen).map_or(true, |c| &c == f)) {
         let next = {
@@ -637,25 +637,25 @@ async fn read_document(request: tauri::ipc::Request<'_>) -> CmdResult<String> {
     let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).map(|v| percent_decode(v)).unwrap_or_default();
     let is_zip = name.to_ascii_lowercase().ends_with(".zip");
     let Some(ext) = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())) else {
-        return Err("BHAI cannot read this kind of file.".into());
+        return Err("PhDeskAI cannot read this kind of file.".into());
     };
-    if !is_zip && bhai_core::docs::kind_of(&name).is_none() {
-        return Err("BHAI cannot read this kind of file.".into());
+    if !is_zip && phdeskai_core::docs::kind_of(&name).is_none() {
+        return Err("PhDeskAI cannot read this kind of file.".into());
     }
-    if bytes.len() as u64 > if is_zip { 256 << 20 } else { bhai_core::docs::MAX_BYTES } {
+    if bytes.len() as u64 > if is_zip { 256 << 20 } else { phdeskai_core::docs::MAX_BYTES } {
         return Err(format!("{name} is too large to attach."));
     }
     // On disk only while it is read (scanned PDF pages go through the picture-text reader, which needs a file).
     let tmp = data_root().join("tmp");
-    bhai_core::store::make_private_dir(&tmp).map_err(e2s)?;
-    let file = tmp.join(format!("doc-{}.{ext}", bhai_core::new_id()));
-    bhai_core::store::write_private(&file, bytes).map_err(e2s)?;
+    phdeskai_core::store::make_private_dir(&tmp).map_err(e2s)?;
+    let file = tmp.join(format!("doc-{}.{ext}", phdeskai_core::new_id()));
+    phdeskai_core::store::write_private(&file, bytes).map_err(e2s)?;
     let f2 = file.clone();
     let r = tokio::task::spawn_blocking(move || {
         if is_zip {
-            bhai_core::docs::zip_digest(&f2, MAX_ATTACH_CHARS - 2000)
+            phdeskai_core::docs::zip_digest(&f2, MAX_ATTACH_CHARS - 2000)
         } else {
-            bhai_core::docs::read_file_text(&f2).map(|t| t.chars().take(MAX_ATTACH_CHARS).collect())
+            phdeskai_core::docs::read_file_text(&f2).map(|t| t.chars().take(MAX_ATTACH_CHARS).collect())
         }
     })
     .await;
@@ -668,10 +668,10 @@ async fn read_document(request: tauri::ipc::Request<'_>) -> CmdResult<String> {
 }
 
 /// The bundled programs that read text in pictures (macOS text recognition + Tesseract for Bangla). Windows/Linux
-/// ship no `bhai-ocr`: there pictures are decoded in Rust and read by Tesseract alone (`Ocr::available`).
-fn picture_reader() -> bhai_core::ocr::Ocr {
-    bhai_core::ocr::Ocr {
-        helper: engine_host::sidecar("bhai-ocr"),
+/// ship no `phdeskai-ocr`: there pictures are decoded in Rust and read by Tesseract alone (`Ocr::available`).
+fn picture_reader() -> phdeskai_core::ocr::Ocr {
+    phdeskai_core::ocr::Ocr {
+        helper: engine_host::sidecar("phdeskai-ocr"),
         tmp: data_root().join("tmp"),
         tesseract: APP.get().and_then(|a| a.path().resource_dir().ok()).map(|r| (engine_host::sidecar("tesseract"), r.join("tessdata"))),
     }
@@ -684,10 +684,10 @@ fn made_root() -> PathBuf {
 
 /// A created file of a chat, checked: the chat id and the name come from the window.
 fn made_path(chat: &str, name: &str) -> CmdResult<PathBuf> {
-    if !bhai_core::store::valid_id(chat) {
+    if !phdeskai_core::store::valid_id(chat) {
         return Err("no such file".into());
     }
-    bhai_core::made::existing(&made_root().join(chat), name).map_err(e2s)
+    phdeskai_core::made::existing(&made_root().join(chat), name).map_err(e2s)
 }
 
 /// "Save as…": copies a created file to a place the user picks.
@@ -713,8 +713,8 @@ async fn made_save(app: tauri::AppHandle, chat: String, name: String) -> CmdResu
 fn made_open(app: tauri::AppHandle, chat: String, name: String) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let p = made_path(&chat, &name)?;
-    if !bhai_core::made::opens(&name) {
-        return Err("Save this file first; BHAI does not open code or web pages it made.".into());
+    if !phdeskai_core::made::opens(&name) {
+        return Err("Save this file first; PhDeskAI does not open code or web pages it made.".into());
     }
     app.opener().open_path(p.to_string_lossy(), None::<&str>).map_err(e2s)
 }
@@ -747,7 +747,7 @@ fn percent_decode(s: &str) -> String {
 
 /// Speech to text. The recording arrives as the raw request body (a 16 kHz mono WAV).
 #[tauri::command]
-async fn transcribe(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CmdResult<bhai_core::voice::Heard> {
+async fn transcribe(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CmdResult<phdeskai_core::voice::Heard> {
     let tauri::ipc::InvokeBody::Raw(wav) = request.body() else {
         return Err("Expected the recording as raw bytes.".into());
     };
@@ -758,24 +758,24 @@ async fn transcribe(state: State<'_, AppState>, request: tauri::ipc::Request<'_>
     };
     let voice = data_root().join("voice");
     let lang = state.settings.lock().unwrap().voice_lang.clone();
-    let general = bhai_core::voice::model_ready(&voice).then(|| bhai_core::voice::model_path(&voice));
-    let bangla = bhai_core::voice::bn_ready(&voice).then(|| bhai_core::voice::bn_path(&voice));
+    let general = phdeskai_core::voice::model_ready(&voice).then(|| phdeskai_core::voice::model_path(&voice));
+    let bangla = phdeskai_core::voice::bn_ready(&voice).then(|| phdeskai_core::voice::bn_path(&voice));
     if general.is_none() && !(lang == "bn" && bangla.is_some()) {
         return Err("Download the speech model first.".into());
     }
     let cancel = CancellationToken::new();
-    let learned = bhai_core::voice_learn::load(&voice);
-    bhai_core::voice::transcribe(&engine_host::whisper_binary(), general.as_deref(), bangla.as_deref(), &data_root().join("tmp"), wav, &lang, &learned, &cancel)
+    let learned = phdeskai_core::voice_learn::load(&voice);
+    phdeskai_core::voice::transcribe(&engine_host::whisper_binary(), general.as_deref(), bangla.as_deref(), &data_root().join("tmp"), wav, &lang, &learned, &cancel)
         .await
         .map_err(e2s)
 }
 
 #[tauri::command]
 fn list_local_models(state: State<'_, AppState>) -> Vec<LocalModel> {
-    let mut list = bhai_core::engine::scan_models(&state.models);
+    let mut list = phdeskai_core::engine::scan_models(&state.models);
     let chosen = state.settings.lock().unwrap().local_model.clone();
     if !chosen.is_empty() && !list.iter().any(|m| m.path.to_string_lossy() == chosen) {
-        if let Ok(m) = bhai_core::engine::describe_model(std::path::Path::new(&chosen)) {
+        if let Ok(m) = phdeskai_core::engine::describe_model(std::path::Path::new(&chosen)) {
             list.insert(0, m);
         }
     }
@@ -794,7 +794,7 @@ async fn pick_model_file(app: tauri::AppHandle, state: State<'_, AppState>) -> C
     let picked = app.dialog().file().set_title("Choose a GGUF model file").add_filter("GGUF model", &["gguf"]).blocking_pick_file();
     let Some(fp) = picked else { return Ok(None) };
     let path = dunce::canonicalize(fp.into_path().map_err(e2s)?).map_err(e2s)?;
-    let m = bhai_core::engine::describe_model(&path).map_err(e2s)?;
+    let m = phdeskai_core::engine::describe_model(&path).map_err(e2s)?;
     state.picked_models.lock().unwrap().insert(m.path.to_string_lossy().into_owned());
     Ok(Some(m))
 }
@@ -882,7 +882,7 @@ fn rename_project(state: State<'_, AppState>, id: String, name: String) -> CmdRe
     }
     let mut projects = state.projects.lock().unwrap();
     let mut next = projects.clone();
-    let p = next.iter_mut().find(|p| p.id == id).ok_or("That project is no longer in BHAI.")?;
+    let p = next.iter_mut().find(|p| p.id == id).ok_or("That project is no longer in PhDeskAI.")?;
     p.name = name;
     let out = p.clone();
     state.store.save_projects(&next).map_err(e2s)?;
@@ -892,11 +892,11 @@ fn rename_project(state: State<'_, AppState>, id: String, name: String) -> CmdRe
 
 /// Files panel: one folder of a project (inside it only).
 #[tauri::command]
-async fn files_list(state: State<'_, AppState>, project_id: String, path: String) -> CmdResult<Vec<bhai_core::tools::DirEntry>> {
+async fn files_list(state: State<'_, AppState>, project_id: String, path: String) -> CmdResult<Vec<phdeskai_core::tools::DirEntry>> {
     let p = project_by_id(&state, &Some(project_id))?.ok_or("No project.")?;
     tokio::task::spawn_blocking(move || {
         let root = ProjectRoot::new(&p.path).map_err(e2s)?;
-        bhai_core::tools::list_dir(&root, &path).map_err(e2s)
+        phdeskai_core::tools::list_dir(&root, &path).map_err(e2s)
     })
     .await
     .map_err(e2s)?
@@ -908,7 +908,7 @@ async fn files_read(state: State<'_, AppState>, project_id: String, path: String
     let p = project_by_id(&state, &Some(project_id))?.ok_or("No project.")?;
     tokio::task::spawn_blocking(move || {
         let root = ProjectRoot::new(&p.path).map_err(e2s)?;
-        bhai_core::tools::view_file(&root, &path).map_err(e2s)
+        phdeskai_core::tools::view_file(&root, &path).map_err(e2s)
     })
     .await
     .map_err(e2s)?
@@ -1006,11 +1006,11 @@ fn term_close(terms: State<'_, terminal::Terminals>, id: String) {
 /// "Run" on a code block: whether the command needs an extra "Run this?" before it goes to the terminal.
 #[tauri::command]
 fn command_is_risky(command: String) -> bool {
-    bhai_core::shell::risky(&command)
+    phdeskai_core::shell::risky(&command)
 }
 
-fn scope_of(s: &str) -> bhai_core::memory::Scope {
-    if s == "project" { bhai_core::memory::Scope::Project } else { bhai_core::memory::Scope::Global }
+fn scope_of(s: &str) -> phdeskai_core::memory::Scope {
+    if s == "project" { phdeskai_core::memory::Scope::Project } else { phdeskai_core::memory::Scope::Global }
 }
 
 /// The project id for project scope (checked to be a known project).
@@ -1023,8 +1023,8 @@ fn scope_project(state: &AppState, scope: &str, project_id: Option<String>) -> C
 
 #[derive(Serialize)]
 struct MemoryLists {
-    memories: Vec<bhai_core::memory::Memory>,
-    skills: Vec<bhai_core::memory::Skill>,
+    memories: Vec<phdeskai_core::memory::Memory>,
+    skills: Vec<phdeskai_core::memory::Skill>,
 }
 
 /// The project's "update the handoff note automatically" switch.
@@ -1098,8 +1098,8 @@ fn skill_delete(state: State<'_, AppState>, scope: String, project_id: Option<St
 
 /// Import skills from a folder the user picks (native dialog). Returns the names added ([] = cancelled).
 enum ImportFound {
-    Skills(Vec<bhai_core::import::FoundSkill>),
-    Memory(Vec<bhai_core::import::FoundMemory>),
+    Skills(Vec<phdeskai_core::import::FoundSkill>),
+    Memory(Vec<phdeskai_core::import::FoundMemory>),
 }
 
 struct ImportScan {
@@ -1110,7 +1110,7 @@ struct ImportScan {
     found: ImportFound,
 }
 
-/// "Import…" on Skills: pick a folder, then BHAI lists every skill up to 3 folders down (Claude keeps them in
+/// "Import…" on Skills: pick a folder, then PhDeskAI lists every skill up to 3 folders down (Claude keeps them in
 /// skills/synced/<id>/<skill>). Nothing is copied yet. None = the picker was cancelled.
 #[derive(Serialize)]
 struct Scanned<T> {
@@ -1119,7 +1119,7 @@ struct Scanned<T> {
 }
 
 #[tauri::command]
-async fn skill_import_scan(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Option<Scanned<bhai_core::import::FoundSkill>>> {
+async fn skill_import_scan(app: tauri::AppHandle, state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Option<Scanned<phdeskai_core::import::FoundSkill>>> {
     use tauri_plugin_dialog::DialogExt;
     let p = scope_project(&state, &scope, project_id)?;
     let mut d = app.dialog().file().set_title("Import skills: pick a skills folder (e.g. ~/.claude/skills or ~/.codex/skills)");
@@ -1129,26 +1129,26 @@ async fn skill_import_scan(app: tauri::AppHandle, state: State<'_, AppState>, sc
     }
     let Some(fp) = d.blocking_pick_folder() else { return Ok(None) };
     let path = fp.into_path().map_err(e2s)?;
-    let found = tokio::task::spawn_blocking(move || bhai_core::import::scan_skills(&path)).await.map_err(e2s)?;
+    let found = tokio::task::spawn_blocking(move || phdeskai_core::import::scan_skills(&path)).await.map_err(e2s)?;
     if found.is_empty() {
         return Err("No SKILL.md found in that folder or up to 3 folders below it.".into());
     }
-    let token = bhai_core::new_id();
+    let token = phdeskai_core::new_id();
     *state.import_scan.lock().unwrap() = Some(ImportScan { token: token.clone(), scope, project: p, found: ImportFound::Skills(found.clone()) });
     Ok(Some(Scanned { token, items: found }))
 }
 
 /// What Claude Code / Codex memory can be imported into this scope (fixed places in the home folder only).
 #[tauri::command]
-async fn memory_import_scan(state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Scanned<bhai_core::import::FoundMemory>> {
+async fn memory_import_scan(state: State<'_, AppState>, scope: String, project_id: Option<String>) -> CmdResult<Scanned<phdeskai_core::import::FoundMemory>> {
     let p = scope_project(&state, &scope, project_id.clone())?;
     let path = match &p {
         Some(_) => project_by_id(&state, &project_id)?.map(|x| x.path),
         None => None,
     };
     let home = dirs::home_dir().ok_or("No home folder.")?;
-    let found = tokio::task::spawn_blocking(move || bhai_core::import::scan_memory(&home, path.as_deref())).await.map_err(e2s)?;
-    let token = bhai_core::new_id();
+    let found = tokio::task::spawn_blocking(move || phdeskai_core::import::scan_memory(&home, path.as_deref())).await.map_err(e2s)?;
+    let token = phdeskai_core::new_id();
     *state.import_scan.lock().unwrap() = Some(ImportScan { token: token.clone(), scope, project: p, found: ImportFound::Memory(found.clone()) });
     Ok(Scanned { token, items: found })
 }
@@ -1188,8 +1188,8 @@ async fn import_pick(state: State<'_, AppState>, token: String, scope: String, p
 
 #[derive(Serialize)]
 struct ServersView {
-    servers: Vec<bhai_core::servers::Server>,
-    keys: Vec<bhai_core::servers::KeyInfo>,
+    servers: Vec<phdeskai_core::servers::Server>,
+    keys: Vec<phdeskai_core::servers::KeyInfo>,
 }
 
 /// Settings › Internet: the sites allowed for every chat.
@@ -1210,7 +1210,7 @@ fn servers_list(state: State<'_, AppState>) -> CmdResult<ServersView> {
 }
 
 #[tauri::command]
-fn server_save(state: State<'_, AppState>, server: bhai_core::servers::Server, old: Option<String>) -> CmdResult<bhai_core::servers::Server> {
+fn server_save(state: State<'_, AppState>, server: phdeskai_core::servers::Server, old: Option<String>) -> CmdResult<phdeskai_core::servers::Server> {
     state.servers.save(server, old.as_deref()).map_err(e2s)
 }
 
@@ -1220,7 +1220,7 @@ fn server_delete(state: State<'_, AppState>, name: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
-fn ssh_key_generate(state: State<'_, AppState>, name: String) -> CmdResult<bhai_core::servers::KeyInfo> {
+fn ssh_key_generate(state: State<'_, AppState>, name: String) -> CmdResult<phdeskai_core::servers::KeyInfo> {
     state.servers.generate_key(&name).map_err(e2s)
 }
 
@@ -1245,30 +1245,30 @@ async fn ssh_key_pick(app: tauri::AppHandle) -> CmdResult<Option<String>> {
 /// Settings › Other AIs: install + sign-in state (free checks, no messages) and the user's switches.
 #[derive(serde::Serialize)]
 struct AgentsView {
-    agents: Vec<bhai_core::agents::AgentStatus>,
+    agents: Vec<phdeskai_core::agents::AgentStatus>,
     hidden: Vec<String>,
 }
 
 #[tauri::command]
 async fn agents_status() -> CmdResult<AgentsView> {
-    let agents = tauri::async_runtime::spawn_blocking(bhai_core::agents::statuses).await.map_err(e2s)?;
-    Ok(AgentsView { agents, hidden: bhai_core::agents::AgentPrefs::load(&data_root()).hidden })
+    let agents = tauri::async_runtime::spawn_blocking(phdeskai_core::agents::statuses).await.map_err(e2s)?;
+    Ok(AgentsView { agents, hidden: phdeskai_core::agents::AgentPrefs::load(&data_root()).hidden })
 }
 
-/// The model menu: Claude Code / Codex (with model + thinking level) as this chat's model, or None = BHAI's own
+/// The model menu: Claude Code / Codex (with model + thinking level) as this chat's model, or None = PhDeskAI's own
 /// model. Between answers only. The same AI keeps its session (follow-ups continue); another AI starts fresh.
 #[tauri::command]
-fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<bhai_core::model::ChatAgent>) -> CmdResult<Chat> {
+fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<phdeskai_core::model::ChatAgent>) -> CmdResult<Chat> {
     let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
     let mut c = state.store.load_chat(&id).map_err(e2s)?;
     match agent {
         None => c.agent = None,
         Some(a) => {
-            let name = bhai_core::agents::name_of(&a.id).ok_or("Unknown AI.")?;
+            let name = phdeskai_core::agents::name_of(&a.id).ok_or("Unknown AI.")?;
             if c.project_id.is_none() {
                 return Err(format!("{name} works in a project folder: start a chat in a project (Code) to use it."));
             }
-            bhai_core::agents::find(&a.id).ok_or_else(|| format!("{name} is not installed."))?;
+            phdeskai_core::agents::find(&a.id).ok_or_else(|| format!("{name} is not installed."))?;
             let ok_text = |s: &str| s.len() <= 64 && s.chars().all(|ch| ch.is_ascii_alphanumeric() || "-._:/[]".contains(ch));
             if !ok_text(&a.model) || a.effort.as_deref().is_some_and(|e| !ok_text(e) || e.is_empty()) {
                 return Err("That model name is not valid.".into());
@@ -1276,7 +1276,7 @@ fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<bhai_cor
             // The session and what it has seen come only from the saved chat, never from the window.
             let same = c.agent.as_ref().filter(|o| o.id == a.id);
             let (session, upto) = (same.and_then(|o| o.session.clone()), same.and_then(|o| o.upto));
-            c.agent = Some(bhai_core::model::ChatAgent { id: a.id, model: a.model, effort: a.effort, fast: a.fast, session, upto });
+            c.agent = Some(phdeskai_core::model::ChatAgent { id: a.id, model: a.model, effort: a.effort, fast: a.fast, session, upto });
             c.image_mode = false;
             c.api = None;
         }
@@ -1285,18 +1285,18 @@ fn set_chat_agent(state: State<'_, AppState>, id: String, agent: Option<bhai_cor
     Ok(c)
 }
 
-fn connection_views(s: &bhai_core::model::Settings) -> Vec<bhai_core::model::ConnectionView> {
+fn connection_views(s: &phdeskai_core::model::Settings) -> Vec<phdeskai_core::model::ConnectionView> {
     s.connections.iter().map(|c| c.view()).collect()
 }
 
 /// Settings › API connections.
 #[tauri::command]
-fn list_connections(state: State<'_, AppState>) -> Vec<bhai_core::model::ConnectionView> {
+fn list_connections(state: State<'_, AppState>) -> Vec<phdeskai_core::model::ConnectionView> {
     connection_views(&state.settings.lock().unwrap())
 }
 
 #[tauri::command]
-fn save_connection(state: State<'_, AppState>, update: bhai_core::model::ConnectionUpdate) -> CmdResult<Vec<bhai_core::model::ConnectionView>> {
+fn save_connection(state: State<'_, AppState>, update: phdeskai_core::model::ConnectionUpdate) -> CmdResult<Vec<phdeskai_core::model::ConnectionView>> {
     let mut s = state.settings.lock().unwrap();
     let mut next = s.clone();
     next.apply_connection(update).map_err(e2s)?;
@@ -1306,7 +1306,7 @@ fn save_connection(state: State<'_, AppState>, update: bhai_core::model::Connect
 }
 
 #[tauri::command]
-fn delete_connection(state: State<'_, AppState>, id: String) -> CmdResult<Vec<bhai_core::model::ConnectionView>> {
+fn delete_connection(state: State<'_, AppState>, id: String) -> CmdResult<Vec<phdeskai_core::model::ConnectionView>> {
     let mut s = state.settings.lock().unwrap();
     let mut next = s.clone();
     next.remove_connection(&id);
@@ -1353,7 +1353,7 @@ fn set_picker_only(state: State<'_, AppState>, provider: String, ids: Option<Vec
 /// The model menu: a saved API connection (and its model) answers this chat, or None = the built-in model.
 /// Between answers only. Remembered as what new chats start with.
 #[tauri::command]
-fn set_chat_api(state: State<'_, AppState>, id: String, api: Option<bhai_core::model::ChatApi>) -> CmdResult<Chat> {
+fn set_chat_api(state: State<'_, AppState>, id: String, api: Option<phdeskai_core::model::ChatApi>) -> CmdResult<Chat> {
     let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
     let mut c = state.store.load_chat(&id).map_err(e2s)?;
     if let Some(a) = &api {
@@ -1382,20 +1382,20 @@ fn set_chat_api(state: State<'_, AppState>, id: String, api: Option<bhai_core::m
 
 /// Usage › the paid AIs' tabs.
 #[tauri::command]
-fn agents_usage(state: State<'_, AppState>) -> Vec<bhai_core::usage::AgentSummary> {
+fn agents_usage(state: State<'_, AppState>) -> Vec<phdeskai_core::usage::AgentSummary> {
     state.usage.agent_summaries(now_ms())
 }
 
 #[tauri::command]
 fn agent_set_shown(id: String, shown: bool) -> CmdResult<Vec<String>> {
-    bhai_core::agents::AgentPrefs::set_shown(&data_root(), &id, shown).map(|p| p.hidden).map_err(e2s)
+    phdeskai_core::agents::AgentPrefs::set_shown(&data_root(), &id, shown).map(|p| p.hidden).map_err(e2s)
 }
 
 /// "Sign in…": a new terminal (home folder) running that AI's own login command. The user signs in there;
-/// BHAI never sees a password.
+/// PhDeskAI never sees a password.
 #[tauri::command]
 fn agent_sign_in(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, id: String) -> CmdResult<String> {
-    let a = bhai_core::agents::find(&id).ok_or("That AI is not installed.")?;
+    let a = phdeskai_core::agents::find(&id).ok_or("That AI is not installed.")?;
     let q = format!("'{}'", a.path.to_string_lossy().replace('\'', "'\\''"));
     let cmd = if id == "codex" { format!("{q} login") } else { q };
     let home = dirs::home_dir().ok_or("No home folder.")?;
@@ -1405,10 +1405,10 @@ fn agent_sign_in(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, i
 }
 
 /// "Install": a new terminal (home folder) running that AI's official installer, then its sign-in. The user sees
-/// every line and can stop it; BHAI never sees a password.
+/// every line and can stop it; PhDeskAI never sees a password.
 #[tauri::command]
 fn agent_install(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, id: String) -> CmdResult<String> {
-    let line = bhai_core::agents::install_line(&id).ok_or("BHAI does not know how to install that AI.")?;
+    let line = phdeskai_core::agents::install_line(&id).ok_or("PhDeskAI does not know how to install that AI.")?;
     let home = dirs::home_dir().ok_or("No home folder.")?;
     let tid = terms.open(&app, &home, 80, 24)?;
     terms.write(&tid, &format!("{line}\r"))?;
@@ -1419,24 +1419,24 @@ fn agent_install(app: tauri::AppHandle, terms: State<'_, terminal::Terminals>, i
 
 /// "Back up…": asks where to save, then writes one password-locked file (everything but downloaded models).
 #[tauri::command]
-async fn backup_create(app: tauri::AppHandle, password: String) -> CmdResult<Option<(String, bhai_core::backup::Summary)>> {
+async fn backup_create(app: tauri::AppHandle, password: String) -> CmdResult<Option<(String, phdeskai_core::backup::Summary)>> {
     use tauri_plugin_dialog::DialogExt;
     let day = {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let (y, m, d) = civil(t / 86_400);
         format!("{y:04}-{m:02}-{d:02}")
     };
-    let mut dlg = app.dialog().file().set_title("Save BHAI backup").set_file_name(format!("BHAI-backup-{day}.{}", bhai_core::backup::EXTENSION)).add_filter("BHAI backup", &[bhai_core::backup::EXTENSION]);
+    let mut dlg = app.dialog().file().set_title("Save PhDeskAI backup").set_file_name(format!("PhDeskAI-backup-{day}.{}", phdeskai_core::backup::EXTENSION)).add_filter("PhDeskAI backup", &[phdeskai_core::backup::EXTENSION]);
     if let Some(d) = dirs::document_dir() {
         dlg = dlg.set_directory(d);
     }
     let Some(fp) = dlg.blocking_save_file() else { return Ok(None) };
     let mut dest = fp.into_path().map_err(e2s)?;
-    if dest.extension().is_none_or(|e| e != bhai_core::backup::EXTENSION) {
-        dest.set_extension(bhai_core::backup::EXTENSION);
+    if dest.extension().is_none_or(|e| e != phdeskai_core::backup::EXTENSION) {
+        dest.set_extension(phdeskai_core::backup::EXTENSION);
     }
     let d2 = dest.clone();
-    let sum = tokio::task::spawn_blocking(move || bhai_core::backup::create(&data_root(), &d2, &password, env!("CARGO_PKG_VERSION"))).await.map_err(e2s)?.map_err(e2s)?;
+    let sum = tokio::task::spawn_blocking(move || phdeskai_core::backup::create(&data_root(), &d2, &password, env!("CARGO_PKG_VERSION"))).await.map_err(e2s)?.map_err(e2s)?;
     Ok(Some((dest.to_string_lossy().to_string(), sum)))
 }
 
@@ -1454,20 +1454,20 @@ fn civil(z: i64) -> (i64, u32, u32) {
 }
 
 /// "Restore…": pick a backup, check the password and every file, unpack it beside the current data.
-/// Nothing in use changes until BHAI starts again (`app_restart`). None = cancelled.
+/// Nothing in use changes until PhDeskAI starts again (`app_restart`). None = cancelled.
 #[tauri::command]
-async fn backup_stage(app: tauri::AppHandle, password: String) -> CmdResult<Option<bhai_core::backup::Summary>> {
+async fn backup_stage(app: tauri::AppHandle, password: String) -> CmdResult<Option<phdeskai_core::backup::Summary>> {
     use tauri_plugin_dialog::DialogExt;
-    let mut dlg = app.dialog().file().set_title("Restore BHAI backup").add_filter("BHAI backup", &[bhai_core::backup::EXTENSION]);
+    let mut dlg = app.dialog().file().set_title("Restore PhDeskAI backup").add_filter("PhDeskAI backup", &[phdeskai_core::backup::EXTENSION]);
     if let Some(d) = dirs::document_dir() {
         dlg = dlg.set_directory(d);
     }
     let Some(fp) = dlg.blocking_pick_file() else { return Ok(None) };
     let src = fp.into_path().map_err(e2s)?;
-    tokio::task::spawn_blocking(move || bhai_core::backup::stage(&data_root(), &src, &password)).await.map_err(e2s)?.map_err(e2s).map(Some)
+    tokio::task::spawn_blocking(move || phdeskai_core::backup::stage(&data_root(), &src, &password)).await.map_err(e2s)?.map_err(e2s).map(Some)
 }
 
-/// Quits BHAI (the normal way: the model is unloaded) and starts it again once this process is gone.
+/// Quits PhDeskAI (the normal way: the model is unloaded) and starts it again once this process is gone.
 #[tauri::command]
 fn app_restart(app: tauri::AppHandle) -> CmdResult<()> {
     let exe = std::env::current_exe().map_err(e2s)?;
@@ -1481,7 +1481,7 @@ fn app_restart(app: tauri::AppHandle) -> CmdResult<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(e2s)?;
-    // Windows/Linux: the new BHAI itself waits until this one is gone (`wait_for_previous`), then starts as
+    // Windows/Linux: the new PhDeskAI itself waits until this one is gone (`wait_for_previous`), then starts as
     // usual (instance lock, single-instance check). No shell.
     #[cfg(not(target_os = "macos"))]
     std::process::Command::new(&exe)
@@ -1496,7 +1496,7 @@ fn app_restart(app: tauri::AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
-/// `bhai --after-exit <pid>`: started by `app_restart`; waits (up to a minute) for the BHAI that started it.
+/// `phdeskai --after-exit <pid>`: started by `app_restart`; waits (up to a minute) for the PhDeskAI that started it.
 #[cfg(not(target_os = "macos"))]
 const RELAUNCH_ARG: &str = "--after-exit";
 
@@ -1532,13 +1532,13 @@ async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<Stri
     let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     // ssh is started directly (Windows: ssh.exe; no shell line anywhere).
     let out = tokio::task::spawn_blocking(move || {
-        bhai_core::servers::Servers::run(&srv, "echo BHAI-OK; uname -sr", &cwd, std::time::Duration::from_secs(25), &CancellationToken::new())
+        phdeskai_core::servers::Servers::run(&srv, "echo PhDeskAI-OK; uname -sr", &cwd, std::time::Duration::from_secs(25), &CancellationToken::new())
     })
     .await
     .map_err(e2s)?
     .map_err(e2s)?;
-    if out.output.contains("BHAI-OK") && out.exit_code == Some(0) {
-        Ok(out.output.lines().filter(|l| !l.contains("BHAI-OK") && !l.trim().is_empty()).last().unwrap_or("").trim().to_string())
+    if out.output.contains("PhDeskAI-OK") && out.exit_code == Some(0) {
+        Ok(out.output.lines().filter(|l| !l.contains("PhDeskAI-OK") && !l.trim().is_empty()).last().unwrap_or("").trim().to_string())
     } else if out.timed_out {
         Err("No answer within 25 seconds (host, port or firewall?)".into())
     } else {
@@ -1550,13 +1550,13 @@ async fn server_test(state: State<'_, AppState>, name: String) -> CmdResult<Stri
 
 /// Settings › Connectors: every connector, with its tools once it ran (never env/header values).
 #[tauri::command]
-async fn mcp_list(state: State<'_, AppState>) -> CmdResult<Vec<bhai_core::mcp::ServerView>> {
+async fn mcp_list(state: State<'_, AppState>) -> CmdResult<Vec<phdeskai_core::mcp::ServerView>> {
     Ok(state.mcp.views().await)
 }
 
 /// Adds or changes a connector; a running one is stopped so the change counts at its next use.
 #[tauri::command]
-async fn mcp_save(state: State<'_, AppState>, form: bhai_core::mcp::ServerForm) -> CmdResult<String> {
+async fn mcp_save(state: State<'_, AppState>, form: phdeskai_core::mcp::ServerForm) -> CmdResult<String> {
     let c = state.mcp.store.save(form).map_err(e2s)?;
     state.mcp.stop(&c.id).await;
     Ok(c.id)
@@ -1609,12 +1609,12 @@ async fn mcp_sign_out(state: State<'_, AppState>, id: String) -> CmdResult<()> {
 }
 
 /// The last import scan of Claude Code's connectors: the window answers with numbers into it.
-static MCP_SCAN: Mutex<Option<(String, Vec<bhai_core::mcp::Found>)>> = Mutex::new(None);
+static MCP_SCAN: Mutex<Option<(String, Vec<phdeskai_core::mcp::Found>)>> = Mutex::new(None);
 
 #[derive(Serialize)]
 struct McpScanView {
     token: String,
-    found: Vec<bhai_core::mcp::Found>,
+    found: Vec<phdeskai_core::mcp::Found>,
 }
 
 /// Connectors in Claude Code's settings (user list, and this project's when a project is given). Offered unticked.
@@ -1622,7 +1622,7 @@ struct McpScanView {
 fn mcp_import_scan(state: State<'_, AppState>, project_id: Option<String>) -> CmdResult<McpScanView> {
     let project = project_by_id(&state, &project_id)?.map(|p| std::path::PathBuf::from(p.path));
     let home = dirs::home_dir().ok_or("No home folder.")?;
-    let found = bhai_core::mcp::scan_claude(&home, project.as_deref());
+    let found = phdeskai_core::mcp::scan_claude(&home, project.as_deref());
     let token = new_id();
     *MCP_SCAN.lock().unwrap() = Some((token.clone(), found.clone()));
     Ok(McpScanView { token, found })
@@ -1654,27 +1654,27 @@ async fn mcp_import_pick(state: State<'_, AppState>, token: String, ids: Vec<usi
 // ------------------------------------------------------------ plugins
 
 /// The last plugin scan: the window answers with numbers into it.
-static PLUGIN_SCAN: Mutex<Option<(String, Vec<bhai_core::plugins::Found>)>> = Mutex::new(None);
+static PLUGIN_SCAN: Mutex<Option<(String, Vec<phdeskai_core::plugins::Found>)>> = Mutex::new(None);
 
 #[derive(Serialize)]
 struct PluginScanView {
     token: String,
-    found: Vec<bhai_core::plugins::Found>,
+    found: Vec<phdeskai_core::plugins::Found>,
 }
 
-fn plugin_scan_view(found: Vec<bhai_core::plugins::Found>) -> PluginScanView {
+fn plugin_scan_view(found: Vec<phdeskai_core::plugins::Found>) -> PluginScanView {
     let token = new_id();
     *PLUGIN_SCAN.lock().unwrap() = Some((token.clone(), found.clone()));
     PluginScanView { token, found }
 }
 
 #[tauri::command]
-fn plugins_list() -> Vec<bhai_core::plugins::Installed> {
-    bhai_core::plugins::Plugins::new(&data_root()).list()
+fn plugins_list() -> Vec<phdeskai_core::plugins::Installed> {
+    phdeskai_core::plugins::Plugins::new(&data_root()).list()
 }
 
 /// Lists plugins: `from` = "claude" (Claude Code's plugin folder), "folder" (the user picks one) or "zip" (the user
-/// picks a .zip: unpacked zip-slip safe, with size caps, into BHAI's plugin folder). Nothing is imported yet.
+/// picks a .zip: unpacked zip-slip safe, with size caps, into PhDeskAI's plugin folder). Nothing is imported yet.
 /// None = the picker was cancelled. The window never sends a path.
 #[tauri::command]
 async fn plugins_scan(app: tauri::AppHandle, from: String) -> CmdResult<Option<PluginScanView>> {
@@ -1684,17 +1684,17 @@ async fn plugins_scan(app: tauri::AppHandle, from: String) -> CmdResult<Option<P
         "claude" => {
             // Installed ones only (`cache/` and `synced/`), not every plugin of the marketplace catalogues.
             let dir = home.join(".claude").join("plugins");
-            tokio::task::spawn_blocking(move || bhai_core::plugins::scan_installed_claude(&dir)).await.map_err(e2s)?
+            tokio::task::spawn_blocking(move || phdeskai_core::plugins::scan_installed_claude(&dir)).await.map_err(e2s)?
         }
         "folder" => {
             let Some(fp) = app.dialog().file().set_title("Install a plugin: pick its folder").set_directory(&home).blocking_pick_folder() else { return Ok(None) };
             let dir = fp.into_path().map_err(e2s)?;
-            tokio::task::spawn_blocking(move || bhai_core::plugins::scan(&dir)).await.map_err(e2s)?
+            tokio::task::spawn_blocking(move || phdeskai_core::plugins::scan(&dir)).await.map_err(e2s)?
         }
         "zip" => {
             let Some(fp) = app.dialog().file().set_title("Install a plugin: pick its .zip").add_filter("Plugin", &["zip"]).set_directory(&home).blocking_pick_file() else { return Ok(None) };
             let zip = fp.into_path().map_err(e2s)?;
-            tokio::task::spawn_blocking(move || bhai_core::plugins::Plugins::new(&data_root()).unpack(&zip)).await.map_err(e2s)?.map_err(e2s)?
+            tokio::task::spawn_blocking(move || phdeskai_core::plugins::Plugins::new(&data_root()).unpack(&zip)).await.map_err(e2s)?.map_err(e2s)?
         }
         _ => return Err("Unknown place.".into()),
     };
@@ -1706,7 +1706,7 @@ async fn plugins_scan(app: tauri::AppHandle, from: String) -> CmdResult<Option<P
 
 /// Adds the ticked parts of one scanned plugin: skills (and commands as skills) into `scope`, connectors off.
 #[tauri::command]
-async fn plugins_install(state: State<'_, AppState>, token: String, plugin: usize, ids: Vec<usize>, scope: String, project_id: Option<String>) -> CmdResult<bhai_core::plugins::Installed> {
+async fn plugins_install(state: State<'_, AppState>, token: String, plugin: usize, ids: Vec<usize>, scope: String, project_id: Option<String>) -> CmdResult<phdeskai_core::plugins::Installed> {
     let p = scope_project(&state, &scope, project_id)?;
     let f = {
         let g = PLUGIN_SCAN.lock().unwrap();
@@ -1715,7 +1715,7 @@ async fn plugins_install(state: State<'_, AppState>, token: String, plugin: usiz
         found.get(plugin).cloned().ok_or("That plugin is not in the list.")?
     };
     let (mem, hub, sc) = (state.memory.clone(), state.mcp.clone(), scope_of(&scope));
-    tokio::task::spawn_blocking(move || bhai_core::plugins::Plugins::new(&data_root()).install(&f, &ids, &mem, &sc, p.as_deref(), &hub.store, &data_root().join("tmp")))
+    tokio::task::spawn_blocking(move || phdeskai_core::plugins::Plugins::new(&data_root()).install(&f, &ids, &mem, &sc, p.as_deref(), &hub.store, &data_root().join("tmp")))
         .await
         .map_err(e2s)?
         .map_err(e2s)
@@ -1726,7 +1726,7 @@ async fn plugins_install(state: State<'_, AppState>, token: String, plugin: usiz
 async fn plugins_remove(state: State<'_, AppState>, name: String) -> CmdResult<()> {
     let (mem, hub) = (state.memory.clone(), state.mcp.clone());
     let store_hub = hub.clone();
-    let stopped = tokio::task::spawn_blocking(move || bhai_core::plugins::Plugins::new(&data_root()).remove(&name, &mem, &store_hub.store)).await.map_err(e2s)?.map_err(e2s)?;
+    let stopped = tokio::task::spawn_blocking(move || phdeskai_core::plugins::Plugins::new(&data_root()).remove(&name, &mem, &store_hub.store)).await.map_err(e2s)?.map_err(e2s)?;
     for id in stopped {
         hub.stop(&id).await;
     }
@@ -1737,13 +1737,13 @@ async fn plugins_remove(state: State<'_, AppState>, name: String) -> CmdResult<(
 
 /// Accounts for Settings › Mail: never the passwords.
 #[tauri::command]
-fn mail_accounts(state: State<'_, AppState>) -> Vec<bhai_core::mail::AccountView> {
+fn mail_accounts(state: State<'_, AppState>) -> Vec<phdeskai_core::mail::AccountView> {
     state.mail.list()
 }
 
 /// Adds or changes an account. An empty password keeps the saved one (unless the server or user changed).
 #[tauri::command]
-fn mail_save(state: State<'_, AppState>, account: bhai_core::mail::MailAccount) -> CmdResult<bhai_core::mail::AccountView> {
+fn mail_save(state: State<'_, AppState>, account: phdeskai_core::mail::MailAccount) -> CmdResult<phdeskai_core::mail::AccountView> {
     state.mail.save(account).map_err(e2s)
 }
 
@@ -1756,14 +1756,14 @@ fn mail_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
 #[tauri::command]
 async fn mail_test(state: State<'_, AppState>, id: String) -> CmdResult<String> {
     let a = state.mail.find(Some(&id)).map_err(e2s)?;
-    let n = bhai_core::mail::test(&a).await.map_err(e2s)?;
+    let n = phdeskai_core::mail::test(&a).await.map_err(e2s)?;
     Ok(format!("Connected: {n} folders"))
 }
 
 /// The IMAP server usually used for an address's domain (Gmail, Yahoo, iCloud…), if known.
 #[tauri::command]
 fn mail_guess_host(email: String) -> Option<String> {
-    bhai_core::mail::guess_host(&email).map(Into::into)
+    phdeskai_core::mail::guess_host(&email).map(Into::into)
 }
 
 /// Export a skill as <folder>/<name>/SKILL.md (native folder dialog). Returns the file written, or None.
@@ -1777,20 +1777,20 @@ async fn skill_export(app: tauri::AppHandle, state: State<'_, AppState>, scope: 
 }
 
 /// A project's folder, checked (the window sends only the project id).
-fn project_root(state: &AppState, project_id: &str) -> CmdResult<bhai_core::paths::ProjectRoot> {
+fn project_root(state: &AppState, project_id: &str) -> CmdResult<phdeskai_core::paths::ProjectRoot> {
     let p = project_by_id(state, &Some(project_id.to_string()))?.ok_or("No project.")?;
-    bhai_core::paths::ProjectRoot::new(&p.path).map_err(e2s)
+    phdeskai_core::paths::ProjectRoot::new(&p.path).map_err(e2s)
 }
 
 #[tauri::command]
-async fn devservers_list(state: State<'_, AppState>, project_id: String) -> CmdResult<Vec<bhai_core::devservers::ServerView>> {
+async fn devservers_list(state: State<'_, AppState>, project_id: String) -> CmdResult<Vec<phdeskai_core::devservers::ServerView>> {
     let root = project_root(&state, &project_id)?;
     let ds = state.devservers.clone();
     tauri::async_runtime::spawn_blocking(move || ds.list(&project_id, root.path())).await.map_err(e2s)
 }
 
 #[tauri::command]
-fn devservers_save(state: State<'_, AppState>, project_id: String, form: bhai_core::devservers::ServerForm) -> CmdResult<String> {
+fn devservers_save(state: State<'_, AppState>, project_id: String, form: phdeskai_core::devservers::ServerForm) -> CmdResult<String> {
     let root = project_root(&state, &project_id)?;
     let f = form.folder.trim();
     if !f.is_empty() {
@@ -1818,7 +1818,7 @@ async fn devservers_start(app: tauri::AppHandle, state: State<'_, AppState>, pro
     let _ = app.emit("tasks-changed", ());
     match r {
         Ok(t) => Ok(serde_json::json!({ "task_id": t.id })),
-        Err(e) => match e.to_string().strip_prefix(bhai_core::devservers::NEEDS_OK) {
+        Err(e) => match e.to_string().strip_prefix(phdeskai_core::devservers::NEEDS_OK) {
             Some(rest) => {
                 let mut p = rest.splitn(3, '\n');
                 let (key, folder, cmd) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
@@ -1841,7 +1841,7 @@ fn devservers_stop(app: tauri::AppHandle, state: State<'_, AppState>, project_id
 }
 
 #[tauri::command]
-fn tasks_list(state: State<'_, AppState>) -> Vec<bhai_core::tasks::TaskView> {
+fn tasks_list(state: State<'_, AppState>) -> Vec<phdeskai_core::tasks::TaskView> {
     state.tasks.list()
 }
 
@@ -1873,7 +1873,7 @@ fn remove_project(state: State<'_, AppState>, id: String) -> CmdResult<()> {
 fn project_by_id(state: &AppState, id: &Option<String>) -> CmdResult<Option<Project>> {
     match id {
         None => Ok(None),
-        Some(id) => state.projects.lock().unwrap().iter().find(|p| &p.id == id).cloned().map(Some).ok_or_else(|| "That project is no longer in BHAI.".to_string()),
+        Some(id) => state.projects.lock().unwrap().iter().find(|p| &p.id == id).cloned().map(Some).ok_or_else(|| "That project is no longer in PhDeskAI.".to_string()),
     }
 }
 
@@ -1890,7 +1890,7 @@ fn get_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
 #[tauri::command]
 fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option<Mode>, side_of: Option<String>) -> CmdResult<Chat> {
     let project = project_by_id(&state, &project_id)?;
-    let side_of = side_of.filter(|s| bhai_core::store::valid_id(s));
+    let side_of = side_of.filter(|s| phdeskai_core::store::valid_id(s));
     // A side chat is made only for a main chat that exists (or the start page), never during its deletion.
     let _sides = state.sides.lock().unwrap();
     if let Some(o) = &side_of {
@@ -1930,7 +1930,7 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
 
 /// The text on a drawn picture: changed in the picture's text editor (None = no text on it).
 #[tauri::command]
-fn set_image_overlay(state: State<'_, AppState>, chat_id: String, message_id: String, overlay: Option<bhai_core::model::TextOverlay>) -> CmdResult<Chat> {
+fn set_image_overlay(state: State<'_, AppState>, chat_id: String, message_id: String, overlay: Option<phdeskai_core::model::TextOverlay>) -> CmdResult<Chat> {
     let _slot = reserve(&state, &chat_id, "Wait for the answer to finish (or press Stop) first.")?;
     if let Some(o) = &overlay {
         o.check()?;
@@ -1938,7 +1938,7 @@ fn set_image_overlay(state: State<'_, AppState>, chat_id: String, message_id: St
     let mut c = state.store.load_chat(&chat_id).map_err(e2s)?;
     let m = c.messages.iter_mut().find(|m| m.id == message_id && m.role == Role::Assistant && !m.images.is_empty()).ok_or("That picture is gone.")?;
     // The chat model reads the message text: keep its note about the words in step with the picture.
-    // Only BHAI's own note is cut: the last one, and only when it added one (a description may say anything).
+    // Only PhDeskAI's own note is cut: the last one, and only when it added one (a description may say anything).
     const NOTE: &str = "\n\nText on the picture: ";
     let base = match (m.overlay.is_some(), m.content.rfind(NOTE)) {
         (true, Some(i)) => m.content[..i].to_string(),
@@ -2008,7 +2008,7 @@ fn move_chat(state: State<'_, AppState>, id: String, project_id: Option<String>)
 async fn export_chat(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<bool> {
     use tauri_plugin_dialog::DialogExt;
     let c = state.store.load_chat(&id).map_err(e2s)?;
-    let md = bhai_core::model::chat_markdown(&c);
+    let md = phdeskai_core::model::chat_markdown(&c);
     let safe: String = c.title.chars().map(|ch| if ch.is_alphanumeric() || ch == ' ' || ch == '-' || ch == '_' { ch } else { '-' }).take(60).collect();
     let name = format!("{}.md", if safe.trim().is_empty() { "chat" } else { safe.trim() });
     let mut dlg = app.dialog().file().set_title("Export chat").set_file_name(&name).add_filter("Markdown", &["md"]);
@@ -2022,7 +2022,7 @@ async fn export_chat(app: tauri::AppHandle, state: State<'_, AppState>, id: Stri
     Ok(true)
 }
 
-/// The prompt caches of versions before the 8-bit cache (agreed with him 2026-12-10): only BHAI's own cache files
+/// The prompt caches of versions before the 8-bit cache (agreed with him 2026-12-10): only PhDeskAI's own cache files
 /// (`<hex>-<chat id>.bin`, regular files, not links) go, one by one; the folder only if that left it empty.
 fn remove_old_kv_cache(dir: &std::path::Path) {
     let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
@@ -2072,26 +2072,26 @@ struct ChromeSetup {
     browsers: Vec<String>,
     extension_dir: String,
     extension_id: &'static str,
-    /// Linux: Flatpak/Snap browsers found, which cannot use BHAI's helper (empty elsewhere).
+    /// Linux: Flatpak/Snap browsers found, which cannot use PhDeskAI's helper (empty elsewhere).
     sandboxed: Vec<String>,
     /// What to tell the user about them (`chrome_link::SANDBOXED_ONLY`).
     sandboxed_note: &'static str,
 }
 
-/// Registers BHAI's helper with the installed Chromium browsers and shows the extension folder in Finder
+/// Registers PhDeskAI's helper with the installed Chromium browsers and shows the extension folder in Finder
 /// (Explorer, the file manager),
 /// for "Load unpacked". Only on the user's click.
 #[tauri::command]
 fn chrome_setup(app: tauri::AppHandle) -> CmdResult<ChromeSetup> {
     use tauri_plugin_opener::OpenerExt;
-    let bridge = engine_host::sidecar("bhai-chrome-bridge");
+    let bridge = engine_host::sidecar("phdeskai-chrome-bridge");
     let browsers = chrome_link::install_host(&bridge).map_err(e2s)?;
     let src = app.path().resource_dir().map_err(e2s)?.join("chrome-extension");
     if !src.join("manifest.json").is_file() {
-        return Err("The extension is missing from BHAI.".into());
+        return Err("The extension is missing from PhDeskAI.".into());
     }
     // Chrome's folder picker cannot open a folder inside an app bundle: copy it to a plain folder
-    // (refreshed on every setup, so an updated BHAI brings an updated extension).
+    // (refreshed on every setup, so an updated PhDeskAI brings an updated extension).
     let dir = chrome_link::link_dir().join("chrome-extension");
     copy_dir(&src, &dir).map_err(e2s)?;
     // Finder / Explorer / the file manager, with manifest.json selected (no shell involved).
@@ -2164,10 +2164,10 @@ struct ImageModelInfo {
 const NO_PICTURES: &str = "Nothing can make pictures yet: download the image model (Settings › Models › Pictures) or add an API connection that has an image model (OpenAI, Gemini).";
 
 /// Where pictures are made now (Settings › Pictures), or None when nothing can make them.
-fn picture_source(state: &AppState) -> Option<bhai_core::image::Source> {
-    let local = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
+fn picture_source(state: &AppState) -> Option<phdeskai_core::image::Source> {
+    let local = phdeskai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
     let s = state.settings.lock().unwrap();
-    bhai_core::image::resolve(&s.picture_source, local, &s.connections)
+    phdeskai_core::image::resolve(&s.picture_source, local, &s.connections)
 }
 
 #[derive(Serialize)]
@@ -2181,12 +2181,12 @@ struct PictureChoice {
 /// The choices for Settings › Pictures › "Make pictures with", the saved one, and what it resolves to now.
 #[tauri::command]
 fn picture_sources(state: State<'_, AppState>) -> serde_json::Value {
-    let local = bhai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
+    let local = phdeskai_core::image::find_model(&engine_host::image_models_dir(&data_root()));
     let (current, conns) = {
         let s = state.settings.lock().unwrap();
         (s.picture_source.clone(), s.connections.clone())
     };
-    let now = bhai_core::image::resolve(&current, local.clone(), &conns);
+    let now = phdeskai_core::image::resolve(&current, local.clone(), &conns);
     let mut v = vec![
         PictureChoice { value: "auto".into(), label: "Auto".into(), detail: "This Mac's image model when it is downloaded, else the first API connection with an image model".into(), available: true },
         PictureChoice {
@@ -2197,7 +2197,7 @@ fn picture_sources(state: State<'_, AppState>) -> serde_json::Value {
         },
     ];
     for c in conns.iter() {
-        for m in bhai_core::image::image_models(&c.models) {
+        for m in phdeskai_core::image::image_models(&c.models) {
             v.push(PictureChoice {
                 value: format!("api:{}:{m}", c.id),
                 label: format!("{} · {m}", c.name),
@@ -2212,7 +2212,7 @@ fn picture_sources(state: State<'_, AppState>) -> serde_json::Value {
 #[tauri::command]
 fn set_picture_source(state: State<'_, AppState>, value: String) -> CmdResult<()> {
     let ok = value == "auto" || value == "local" || value.strip_prefix("api:").and_then(|r| r.split_once(':')).is_some_and(|(id, m)| {
-        state.settings.lock().unwrap().connections.iter().any(|c| c.id == id && bhai_core::image::image_models(&c.models).iter().any(|x| x == m))
+        state.settings.lock().unwrap().connections.iter().any(|c| c.id == id && phdeskai_core::image::image_models(&c.models).iter().any(|x| x == m))
     });
     if !ok {
         return Err("That picture maker is not available.".into());
@@ -2226,7 +2226,7 @@ fn set_picture_source(state: State<'_, AppState>, value: String) -> CmdResult<()
 #[tauri::command]
 fn image_model(state: State<'_, AppState>) -> Option<ImageModelInfo> {
     match picture_source(&state)? {
-        bhai_core::image::Source::Local(m) => {
+        phdeskai_core::image::Source::Local(m) => {
             let size_bytes = [&m.diffusion, &m.text_encoder, &m.vae].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|x| x.len()).sum();
             Some(ImageModelInfo { name: m.name, size_bytes, online: false })
         }
@@ -2241,7 +2241,7 @@ fn set_chat_image(state: State<'_, AppState>, id: String, on: bool, size: String
     if on && picture_source(&state).is_none() {
         return Err(NO_PICTURES.into());
     }
-    bhai_core::image::size_of(&size).map_err(e2s)?;
+    phdeskai_core::image::size_of(&size).map_err(e2s)?;
     let mut c = state.store.load_chat(&id).map_err(e2s)?;
     c.image_mode = on;
     c.image_size = size;
@@ -2274,13 +2274,13 @@ fn delete_chat(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     }
     state.engine.forget_chat(&id);
     state.store.delete_chat(&id).map_err(e2s)?;
-    bhai_core::made::remove_chat(&made_root().join(&id));
+    phdeskai_core::made::remove_chat(&made_root().join(&id));
     remove_scratch(&id);
     drop_chat_grants(&state.grant_stores(), &id);
     for s in &sides {
         state.engine.forget_chat(s);
         let _ = state.store.delete_chat(s);
-        bhai_core::made::remove_chat(&made_root().join(s));
+        phdeskai_core::made::remove_chat(&made_root().join(s));
         remove_scratch(s);
         drop_chat_grants(&state.grant_stores(), s);
     }
@@ -2288,17 +2288,17 @@ fn delete_chat(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     Ok(())
 }
 
-/// A chat's scratch folder in BHAI's data (where Claude Code, Codex and Gemini put working files); None for an
-/// id that is not one of BHAI's own.
+/// A chat's scratch folder in PhDeskAI's data (where Claude Code, Codex and Gemini put working files); None for an
+/// id that is not one of PhDeskAI's own.
 fn scratch_dir(chat_id: &str) -> Option<PathBuf> {
-    bhai_core::store::valid_id(chat_id).then(|| data_root().join("scratch").join(chat_id))
+    phdeskai_core::store::valid_id(chat_id).then(|| data_root().join("scratch").join(chat_id))
 }
 
 /// Deletes one chat's scratch folder: only what is inside it, links removed as links (never followed).
 fn remove_scratch(chat_id: &str) {
     if let Some(dir) = scratch_dir(chat_id) {
-        if let Err(e) = bhai_core::tools::remove_tree_no_follow(&dir) {
-            eprintln!("bhai: could not remove the scratch folder of chat {chat_id}: {e}");
+        if let Err(e) = phdeskai_core::tools::remove_tree_no_follow(&dir) {
+            eprintln!("phdeskai: could not remove the scratch folder of chat {chat_id}: {e}");
         }
     }
 }
@@ -2308,7 +2308,7 @@ fn remove_scratch(chat_id: &str) {
 #[tauri::command]
 async fn step_picture(state: State<'_, AppState>, chat: String, path: String) -> CmdResult<String> {
     use base64::Engine as _;
-    if !bhai_core::store::valid_id(&chat) {
+    if !phdeskai_core::store::valid_id(&chat) {
         return Err("Unknown chat.".into());
     }
     let c = state.store.load_chat(&chat).map_err(e2s)?;
@@ -2318,7 +2318,7 @@ async fn step_picture(state: State<'_, AppState>, chat: String, path: String) ->
     roots.extend(scratch_dir(&c.id));
     let (bytes, mime) = tauri::async_runtime::spawn_blocking(move || {
         let r: Vec<&std::path::Path> = roots.iter().map(|p| p.as_path()).collect();
-        bhai_core::tools::step_picture(&path, &r)
+        phdeskai_core::tools::step_picture(&path, &r)
     })
     .await
     .map_err(e2s)?
@@ -2354,8 +2354,8 @@ async fn save_image(app: tauri::AppHandle, url: String) -> CmdResult<bool> {
         return Err("The picture is too large.".into());
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "The picture is damaged.")?;
-    let (y, mo, d) = bhai_core::usage::local_day(now_ms());
-    let name = format!("BHAI picture {y:04}-{mo:02}-{d:02} {}.{ext}", &new_id()[..6]);
+    let (y, mo, d) = phdeskai_core::usage::local_day(now_ms());
+    let name = format!("PhDeskAI picture {y:04}-{mo:02}-{d:02} {}.{ext}", &new_id()[..6]);
     save_with_dialog(&app, "Save picture", &name, ext, bytes).await
 }
 
@@ -2380,8 +2380,8 @@ async fn browser_save_screenshot(app: tauri::AppHandle) -> CmdResult<bool> {
     let png = host.snapshot().await.map_err(e2s)?;
     let site = host.active_url().and_then(|u| tauri::Url::parse(&u).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "page".into());
     let site: String = site.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').take(60).collect();
-    let (y, mo, d) = bhai_core::usage::local_day(now_ms());
-    let name = format!("BHAI browser {site} {y:04}-{mo:02}-{d:02} {}.png", &new_id()[..6]);
+    let (y, mo, d) = phdeskai_core::usage::local_day(now_ms());
+    let name = format!("PhDeskAI browser {site} {y:04}-{mo:02}-{d:02} {}.png", &new_id()[..6]);
     save_with_dialog(&app, "Save screenshot", &name, "png", png).await
 }
 
@@ -2442,7 +2442,7 @@ fn reserve(state: &AppState, id: &str, busy: &str) -> CmdResult<Slot> {
 /// Start the agent on a chat whose slot is held. `restore`: the chat as it was before a rewind (edit,
 /// retry, regenerate), put back whole if the run ends with no new answer: a dead server or an early
 /// Stop must never lose the old answer, the later messages or the message's own text.
-fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Project>, channel: Channel<Event>, restore: Option<Chat>, direct_image: Option<bhai_core::image::ImageRequest>) {
+fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Project>, channel: Channel<Event>, restore: Option<Chat>, direct_image: Option<phdeskai_core::image::ImageRequest>) {
     let image_model = picture_source(state);
     let image_slot = image_model.as_ref().map(|_| Arc::new(Mutex::new(direct_image)));
     let run_perms = state.perms.lock().unwrap().entry(chat.id.clone()).or_default().clone();
@@ -2454,13 +2454,13 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
     };
     let rc = RunCtx {
         image: image_slot.clone(),
-        image_online: image_model.as_ref().filter(|m| matches!(m, bhai_core::image::Source::Online { .. })).map(|m| m.label()),
+        image_online: image_model.as_ref().filter(|m| matches!(m, phdeskai_core::image::Source::Online { .. })).map(|m| m.label()),
         cancel: slot.cancel.clone(),
         approvals: slot.approvals.clone(),
         perms: run_perms.clone(),
         // Both browsers: the model picks one from the user's words; Settings › AI browser is the default.
-        browser: APP.get().and_then(|a| a.try_state::<Arc<browser_host::BrowserHost>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>),
-        chrome: APP.get().and_then(|a| a.try_state::<Arc<chrome_link::ChromeLink>>()).map(|b| b.inner().clone() as Arc<dyn bhai_core::browser::Browser>),
+        browser: APP.get().and_then(|a| a.try_state::<Arc<browser_host::BrowserHost>>()).map(|b| b.inner().clone() as Arc<dyn phdeskai_core::browser::Browser>),
+        chrome: APP.get().and_then(|a| a.try_state::<Arc<chrome_link::ChromeLink>>()).map(|b| b.inner().clone() as Arc<dyn phdeskai_core::browser::Browser>),
         chrome_default,
         sites: state.sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         chrome_sites: state.chrome_sites.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
@@ -2477,13 +2477,13 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         agent_compact,
         suggest,
         outside: state.outside.clone(),
-        scratch: bhai_core::store::valid_id(&chat.id).then(|| data_root().join("scratch").join(&chat.id)),
+        scratch: phdeskai_core::store::valid_id(&chat.id).then(|| data_root().join("scratch").join(&chat.id)),
         render_tmp: Some(data_root().join("tmp").join("render")),
         web_always: Some(state.web_always.clone()),
-        // bhai-pdf (TextKit) is macOS-only; Windows/Linux make PDFs with Chrome/Edge (`made::make`).
-        made: Some((made_root(), cfg!(target_os = "macos").then(|| engine_host::sidecar("bhai-pdf")))),
-        mac: Some(bhai_core::mac::Mac {
-            helper: engine_host::sidecar(bhai_core::control::HELPER),
+        // phdeskai-pdf (TextKit) is macOS-only; Windows/Linux make PDFs with Chrome/Edge (`made::make`).
+        made: Some((made_root(), cfg!(target_os = "macos").then(|| engine_host::sidecar("phdeskai-pdf")))),
+        mac: Some(phdeskai_core::mac::Mac {
+            helper: engine_host::sidecar(phdeskai_core::control::HELPER),
             tmp: data_root().join("tmp"),
             state: state.mac.lock().unwrap().entry(chat.id.clone()).or_default().clone(),
         }),
@@ -2515,18 +2515,18 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
             _ = rc.cancel.cancelled() => None,
         };
         // "/codex …": the other AI runs without the chat model (nothing is loaded for it).
-        let slash_agent = !image_only && chat.messages.last().is_some_and(|m| m.role == Role::User && bhai_core::agents::slash(&m.content).is_some());
+        let slash_agent = !image_only && chat.messages.last().is_some_and(|m| m.role == Role::User && phdeskai_core::agents::slash(&m.content).is_some());
         let mut done = if image_only || shared.is_none() {
             chat
         } else if slash_agent {
             agent::run_slash_agent(host, chat, project, rc).await
         } else if chat.agent.is_some() && !chat.image_mode {
             // Claude Code / Codex is this chat's model: nothing local is loaded.
-            bhai_core::chat_agent::run(host, chat, project, rc, usage.clone()).await
+            phdeskai_core::chat_agent::run(host, chat, project, rc, usage.clone()).await
         } else if let Some(api) = chat.api.clone() {
             // A saved API connection answers: nothing local is loaded. Checked against the settings as they are
             // NOW (this run may have waited): a connection switched off or removed meanwhile never gets the prompt.
-            let fresh = APP.get().map(|a| a.state::<AppState>().settings.lock().unwrap().clone()).ok_or_else(|| bhai_core::Error::msg("BHAI is shutting down"));
+            let fresh = APP.get().map(|a| a.state::<AppState>().settings.lock().unwrap().clone()).ok_or_else(|| phdeskai_core::Error::msg("PhDeskAI is shutting down"));
             match fresh.and_then(|s| s.for_api(&api)) {
                 Ok(run_settings) => agent::run(host, client, run_settings, chat, project, rc).await,
                 Err(e) => {
@@ -2620,14 +2620,14 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
 
 /// Makes the picture where Settings › Pictures says: on this computer (`draw_image`) or online.
 #[allow(clippy::too_many_arguments)]
-async fn draw_picture(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bhai_core::usage::Ledger, host: &dyn Host, chat: &mut Chat, src: &bhai_core::image::Source, req: &bhai_core::image::ImageRequest, cancel: &CancellationToken) -> bool {
+async fn draw_picture(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &phdeskai_core::usage::Ledger, host: &dyn Host, chat: &mut Chat, src: &phdeskai_core::image::Source, req: &phdeskai_core::image::ImageRequest, cancel: &CancellationToken) -> bool {
     let (connection, base_url, api_key, model) = match src {
-        bhai_core::image::Source::Local(m) => return draw_image(heavy, engine, usage, host, chat, m, req, cancel).await,
-        bhai_core::image::Source::Online { connection, base_url, api_key, model } => (connection, base_url, api_key, model),
+        phdeskai_core::image::Source::Local(m) => return draw_image(heavy, engine, usage, host, chat, m, req, cancel).await,
+        phdeskai_core::image::Source::Online { connection, base_url, api_key, model } => (connection, base_url, api_key, model),
     };
     host.emit(Event::Progress { text: format!("Making the picture with {connection} ({model})…") });
     let t0 = std::time::Instant::now();
-    let r = bhai_core::image::generate_online(base_url, api_key, model, req, cancel).await;
+    let r = phdeskai_core::image::generate_online(base_url, api_key, model, req, cancel).await;
     host.emit(Event::Progress { text: String::new() });
     let (bytes, mime) = match r {
         Ok(x) => x,
@@ -2640,11 +2640,11 @@ async fn draw_picture(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &
     };
     use base64::Engine as _;
     let mut msg = Message::new(Role::Assistant);
-    let dims = bhai_core::image::dimensions(&bytes).map(|(w, h)| format!("{w}×{h}, ")).unwrap_or_default();
+    let dims = phdeskai_core::image::dimensions(&bytes).map(|(w, h)| format!("{w}×{h}, ")).unwrap_or_default();
     msg.content = format!("**Picture** ({dims}made by {connection} · {model}, {:.0}s): {}", t0.elapsed().as_secs_f64(), req.prompt.trim());
     if !req.text.trim().is_empty() {
         msg.content.push_str(&format!("\n\nText on the picture: “{}”", req.text.trim()));
-        msg.overlay = Some(bhai_core::model::TextOverlay::new(&req.text));
+        msg.overlay = Some(phdeskai_core::model::TextOverlay::new(&req.text));
     }
     msg.images = vec![format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))];
     chat.messages.push(msg.clone());
@@ -2661,7 +2661,7 @@ async fn draw_picture(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &
 /// picture to the chat as an assistant message.
 #[allow(clippy::too_many_arguments)]
 /// Returns whether the picture was added.
-async fn draw_image(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bhai_core::usage::Ledger, host: &dyn Host, chat: &mut Chat, model: &bhai_core::image::ImageModel, req: &bhai_core::image::ImageRequest, cancel: &CancellationToken) -> bool {
+async fn draw_image(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &phdeskai_core::usage::Ledger, host: &dyn Host, chat: &mut Chat, model: &phdeskai_core::image::ImageModel, req: &phdeskai_core::image::ImageRequest, cancel: &CancellationToken) -> bool {
     let progress = |t: &str| host.emit(Event::Progress { text: t.to_string() });
     progress("Waiting for other chats to finish…");
     let _alone = tokio::select! {
@@ -2675,7 +2675,7 @@ async fn draw_image(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bh
     let out = dir.join(format!("img-{}.png", new_id()));
     progress("Loading the image model…");
     let t0 = std::time::Instant::now();
-    let r = bhai_core::image::generate(&engine_host::sd_binary(), model, req, &out, cancel, |st| {
+    let r = phdeskai_core::image::generate(&engine_host::sd_binary(), model, req, &out, cancel, |st| {
         host.emit(Event::Progress { text: st.to_string() });
     })
     .await;
@@ -2693,12 +2693,12 @@ async fn draw_image(heavy: &tokio::sync::RwLock<()>, engine: &Engine, usage: &bh
     let _ = std::fs::remove_file(&out);
     use base64::Engine as _;
     let mut msg = Message::new(Role::Assistant);
-    let (w, h) = bhai_core::image::size_of(&req.size).unwrap_or((1024, 1024));
+    let (w, h) = phdeskai_core::image::size_of(&req.size).unwrap_or((1024, 1024));
     msg.content = format!("**Picture** ({w}×{h}, {}, {:.0}s): {}", model.name, t0.elapsed().as_secs_f64(), req.prompt.trim());
     if !req.text.trim().is_empty() {
         // The words go on top with a real font (the model drew none); the user can move, resize and recolour them.
         msg.content.push_str(&format!("\n\nText on the picture: “{}”", req.text.trim()));
-        msg.overlay = Some(bhai_core::model::TextOverlay::new(&req.text));
+        msg.overlay = Some(phdeskai_core::model::TextOverlay::new(&req.text));
     }
     msg.images = vec![format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))];
     chat.messages.push(msg.clone());
@@ -2759,21 +2759,21 @@ fn put_back(mut before: Chat, done: &Chat) -> Chat {
 
 /// What approval cards granted in one browser of a chat: forgotten. `written` stays: it is a limit, not a
 /// grant (running a file the chat wrote itself asks, even in Auto), and those files are still on disk.
-fn clear_site_grants(s: &mut bhai_core::browser::SiteState) {
+fn clear_site_grants(s: &mut phdeskai_core::browser::SiteState) {
     let written = std::mem::take(&mut s.written);
-    *s = bhai_core::browser::SiteState { written, ..Default::default() };
+    *s = phdeskai_core::browser::SiteState { written, ..Default::default() };
 }
 
 /// Every per-chat store a run reads its standing approvals from (`start_run` hands each to the agent).
 /// A new store of that kind belongs here too, or a rewind will not forget it.
 struct GrantStores<'a> {
-    perms: &'a Mutex<HashMap<String, Arc<bhai_core::agent::Perms>>>,
+    perms: &'a Mutex<HashMap<String, Arc<phdeskai_core::agent::Perms>>>,
     menu: &'a Mutex<HashMap<String, (bool, bool, bool)>>,
-    /// BHAI's own browser and the user's Chrome (each also holds the allowed servers and web_fetch sites).
-    sites: [&'a Mutex<HashMap<String, bhai_core::browser::Sites>>; 2],
+    /// PhDeskAI's own browser and the user's Chrome (each also holds the allowed servers and web_fetch sites).
+    sites: [&'a Mutex<HashMap<String, phdeskai_core::browser::Sites>>; 2],
     last_browser: &'a Mutex<HashMap<String, Arc<Mutex<Option<bool>>>>>,
-    outside: Option<&'a bhai_core::outside::Grants>,
-    mac: &'a Mutex<HashMap<String, bhai_core::mac::Shared>>,
+    outside: Option<&'a phdeskai_core::outside::Grants>,
+    mac: &'a Mutex<HashMap<String, phdeskai_core::mac::Shared>>,
 }
 
 impl AppState {
@@ -2808,7 +2808,7 @@ fn forget_card_grants(g: &GrantStores, chat_id: &str) {
 }
 
 /// A deleted chat's entries leave every per-chat grant store (nothing can reach them again, but they would
-/// stay in memory until BHAI quits).
+/// stay in memory until PhDeskAI quits).
 fn drop_chat_grants(g: &GrantStores, chat_id: &str) {
     g.perms.lock().unwrap().remove(chat_id);
     g.menu.lock().unwrap().remove(chat_id);
@@ -2834,29 +2834,29 @@ fn skill_attachment(state: &AppState, project: Option<&Project>, content: &str) 
 /// model, not to the drawer.
 fn image_prompt<'a>(chat: &Chat, content: &'a str) -> Option<&'a str> {
     let slash = content.strip_prefix("/image").filter(|r| r.starts_with(char::is_whitespace));
-    if chat.image_mode && !bhai_core::image::is_question(content) { Some(slash.unwrap_or(content)) } else { slash }
+    if chat.image_mode && !phdeskai_core::image::is_question(content) { Some(slash.unwrap_or(content)) } else { slash }
 }
 
 /// What a user message asks for besides a plain answer, refused here when it cannot be done: a picture
 /// to draw right away (returned), or "/claude <task>", "/codex <task>" (that AI works in the project folder).
-fn direct_request(state: &AppState, chat: &Chat, project: Option<&Project>, content: &str) -> CmdResult<Option<bhai_core::image::ImageRequest>> {
-    let direct = image_prompt(chat, content).map(|r| bhai_core::image::from_user(r, &chat.image_size));
+fn direct_request(state: &AppState, chat: &Chat, project: Option<&Project>, content: &str) -> CmdResult<Option<phdeskai_core::image::ImageRequest>> {
+    let direct = image_prompt(chat, content).map(|r| phdeskai_core::image::from_user(r, &chat.image_size));
     if let Some(d) = &direct {
         if picture_source(state).is_none() {
             return Err(NO_PICTURES.into());
         }
-        bhai_core::image::check(d).map_err(e2s)?;
+        phdeskai_core::image::check(d).map_err(e2s)?;
     }
     if direct.is_none() {
-        if let Some((id, task)) = bhai_core::agents::slash(content) {
-            let name = bhai_core::agents::name_of(id).unwrap_or(id);
+        if let Some((id, task)) = phdeskai_core::agents::slash(content) {
+            let name = phdeskai_core::agents::name_of(id).unwrap_or(id);
             if project.is_none() {
                 return Err(format!("{name} works in a project folder: open this chat in a project first (Code, or Projects › +)."));
             }
             if task.is_empty() {
                 return Err(format!("Say what {name} should do, e.g. /{id} review the changes in src for bugs"));
             }
-            if bhai_core::agents::find(id).is_none() {
+            if phdeskai_core::agents::find(id).is_none() {
                 return Err(format!("{name} is not installed on this computer (or not on your Terminal PATH)."));
             }
         }
@@ -2944,7 +2944,7 @@ async fn regenerate(state: State<'_, AppState>, chat_id: String, on_event: Chann
     let project = project_by_id(&state, &chat.project_id)?;
     // Image mode: draw the last request again (a new seed gives a new picture).
     let direct = if chat.image_mode {
-        chat.messages.last().and_then(|m| image_prompt(&chat, &m.content)).map(|r| bhai_core::image::from_user(r, &chat.image_size)).filter(|r| bhai_core::image::check(r).is_ok())
+        chat.messages.last().and_then(|m| image_prompt(&chat, &m.content)).map(|r| phdeskai_core::image::from_user(r, &chat.image_size)).filter(|r| phdeskai_core::image::check(r).is_ok())
     } else {
         None
     };
@@ -3049,7 +3049,7 @@ fn answer_approval(state: State<'_, AppState>, chat_id: String, approval_id: Str
     }
 }
 
-/// BHAI's commands answer only BHAI's own page. Web pages in the browser panel (or any other web view)
+/// PhDeskAI's commands answer only PhDeskAI's own page. Web pages in the browser panel (or any other web view)
 /// are refused before any command code runs.
 fn only_main<F>(inner: F) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
 where
@@ -3064,7 +3064,7 @@ where
     }
 }
 
-// ---------- browser panel (the user's own controls; the AI goes through bhai-core::browser) ----------
+// ---------- browser panel (the user's own controls; the AI goes through phdeskai-core::browser) ----------
 
 #[tauri::command]
 fn browser_layout(app: tauri::AppHandle, rect: Option<browser_host::Rect>) {
@@ -3082,14 +3082,14 @@ fn browser_nav(app: tauri::AppHandle, action: String) -> CmdResult<()> {
     app.state::<Arc<browser_host::BrowserHost>>().nav(&action).map_err(e2s)
 }
 
-/// The paid AIs' subscription limits. Claude Code's comes from its last run in BHAI (it reports it only then);
+/// The paid AIs' subscription limits. Claude Code's comes from its last run in PhDeskAI (it reports it only then);
 /// Codex's and Gemini's are read fresh when `refresh` is set (free: no model is called), else from the last read.
 #[tauri::command]
-async fn agent_limits(state: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<bhai_core::limits::Limit>> {
-    use bhai_core::limits;
+async fn agent_limits(state: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<phdeskai_core::limits::Limit>> {
+    use phdeskai_core::limits;
     let store = limits::Store::in_dir(&data_root());
     if refresh {
-        let fresh = tauri::async_runtime::spawn_blocking(|| bhai_core::agents::read_limits(now_ms())).await.map_err(e2s)?;
+        let fresh = tauri::async_runtime::spawn_blocking(|| phdeskai_core::agents::read_limits(now_ms())).await.map_err(e2s)?;
         for l in fresh {
             let _ = store.put(l);
         }
@@ -3109,7 +3109,7 @@ async fn agent_limits(state: State<'_, AppState>, refresh: bool) -> CmdResult<Ve
 }
 
 #[tauri::command]
-fn usage_summary(state: State<'_, AppState>) -> bhai_core::usage::Summary {
+fn usage_summary(state: State<'_, AppState>) -> phdeskai_core::usage::Summary {
     state.usage.summary(now_ms())
 }
 
@@ -3133,9 +3133,9 @@ fn browser_open_external(app: tauri::AppHandle) -> CmdResult<()> {
 
 /// The user's pick in the browser menu: page size and light/dark (sizes are checked like the AI's).
 #[tauri::command]
-fn browser_set_view(app: tauri::AppHandle, view: bhai_core::browser::View) -> CmdResult<()> {
+fn browser_set_view(app: tauri::AppHandle, view: phdeskai_core::browser::View) -> CmdResult<()> {
     let args = serde_json::json!({ "width": view.width, "height": view.height, "color_scheme": view.scheme });
-    let v = bhai_core::browser::View::from_args(&args).map_err(e2s)?;
+    let v = phdeskai_core::browser::View::from_args(&args).map_err(e2s)?;
     app.state::<Arc<browser_host::BrowserHost>>().set_user_view(v);
     Ok(())
 }
@@ -3185,7 +3185,7 @@ fn set_permission(state: State<'_, AppState>, chat_id: String, edits: bool, comm
 #[tauri::command]
 fn permission_state(state: State<'_, AppState>, chat_id: String) -> PermsView {
     let p = state.perms.lock().unwrap().get(&chat_id).cloned();
-    let get = |f: fn(&bhai_core::agent::Perms) -> &AtomicBool| p.as_deref().is_some_and(|p| f(p).load(Ordering::SeqCst));
+    let get = |f: fn(&phdeskai_core::agent::Perms) -> &AtomicBool| p.as_deref().is_some_and(|p| f(p).load(Ordering::SeqCst));
     PermsView { edits: get(|p| &p.edits), commands: get(|p| &p.commands), bypass: get(|p| &p.bypass) }
 }
 
@@ -3228,7 +3228,7 @@ async fn find_files(state: State<'_, AppState>, project_id: String, query: Strin
     .map_err(e2s)?
 }
 
-/// What "Take a screenshot" got. `pick`: the picture is the whole screen and BHAI's window now covers that
+/// What "Take a screenshot" got. `pick`: the picture is the whole screen and PhDeskAI's window now covers that
 /// screen (Windows): the window lets the user drag the region, crops it, then calls `capture_restore`.
 #[derive(Serialize)]
 struct Shot {
@@ -3242,7 +3242,7 @@ fn png_data_url(bytes: &[u8]) -> String {
 }
 
 /// macOS: interactive region capture (Space switches to window capture, Esc cancels).
-/// Windows: the screen BHAI's window is on, then BHAI's own region overlay (see `capture.rs`).
+/// Windows: the screen PhDeskAI's window is on, then PhDeskAI's own region overlay (see `capture.rs`).
 /// Linux: the desktop's Screenshot portal (its own region picker), else an installed region tool.
 #[tauri::command]
 async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<Option<Shot>> {
@@ -3278,8 +3278,8 @@ async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -
     #[cfg(windows)]
     {
         let _ = &state;
-        let win = app.get_window("main").ok_or("BHAI's window is not open")?;
-        // The screen under the middle of BHAI's window (physical pixels, as the screen list counts them).
+        let win = app.get_window("main").ok_or("PhDeskAI's window is not open")?;
+        // The screen under the middle of PhDeskAI's window (physical pixels, as the screen list counts them).
         let (cx, cy) = match (win.outer_position(), win.outer_size()) {
             (Ok(p), Ok(s)) => (p.x + s.width as i32 / 2, p.y + s.height as i32 / 2),
             _ => (0, 0),
@@ -3287,7 +3287,7 @@ async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -
         let host = app.state::<Arc<browser_host::BrowserHost>>().inner().clone();
         host.hold_back(true);
         let _ = win.hide();
-        // Let the system draw what is behind BHAI before the picture is taken.
+        // Let the system draw what is behind PhDeskAI before the picture is taken.
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         let png = tauri::async_runtime::spawn_blocking(move || capture::screen_png(cx, cy)).await.map_err(e2s);
         let png = match png {
@@ -3299,7 +3299,7 @@ async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -
                 return Err(e);
             }
         };
-        // BHAI's window covers that screen and shows the picture; the user drags the region there.
+        // PhDeskAI's window covers that screen and shows the picture; the user drags the region there.
         let _ = win.set_fullscreen(true);
         let _ = win.set_always_on_top(true);
         let _ = win.show();
@@ -3332,7 +3332,7 @@ async fn capture_screenshot(app: tauri::AppHandle, state: State<'_, AppState>) -
     }
 }
 
-/// Windows: the region overlay is done (picked or cancelled): BHAI's window goes back to how it was.
+/// Windows: the region overlay is done (picked or cancelled): PhDeskAI's window goes back to how it was.
 #[tauri::command]
 fn capture_restore(app: tauri::AppHandle) {
     #[cfg(windows)]
@@ -3353,21 +3353,21 @@ fn open_url(app: tauri::AppHandle, url: String) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) || url.len() > 4000 || url.chars().any(|c| c.is_control()) {
-        return Err("Only web links (http/https) open from BHAI.".into());
+        return Err("Only web links (http/https) open from PhDeskAI.".into());
     }
     app.opener().open_url(url, None::<&str>).map_err(e2s)
 }
 
-/// Settings › Mac app control (App control on Windows/Linux): may BHAI read other apps (accessibility) and take
+/// Settings › Mac app control (App control on Windows/Linux): may PhDeskAI read other apps (accessibility) and take
 /// window pictures? Asked from the bundled helper, which never prompts. Windows/Linux also get the helper's
 /// os / session ("x11", "wayland", …) / note.
 #[tauri::command]
 async fn mac_control_status() -> CmdResult<serde_json::Value> {
-    let helper = engine_host::sidecar(bhai_core::control::HELPER);
-    if !bhai_core::mac::helper_present(&helper) {
+    let helper = engine_host::sidecar(phdeskai_core::control::HELPER);
+    if !phdeskai_core::mac::helper_present(&helper) {
         return Ok(serde_json::json!({"available": false, "accessibility": false, "screen": false}));
     }
-    let v = tauri::async_runtime::spawn_blocking(move || bhai_core::control::run_helper(&helper, &["status"], None, std::time::Duration::from_secs(10)))
+    let v = tauri::async_runtime::spawn_blocking(move || phdeskai_core::control::run_helper(&helper, &["status"], None, std::time::Duration::from_secs(10)))
         .await
         .map_err(e2s)?
         .map_err(e2s)?;
@@ -3398,13 +3398,13 @@ fn mac_control_open_pane(which: String) -> CmdResult<()> {
 }
 
 // ---------- menu-bar app (same pattern as BHCapture / BHChat) ----------
-// Closing the window only hides it: BHAI stays in the menu bar, and the Dock icon is shown only while
+// Closing the window only hides it: PhDeskAI stays in the menu bar, and the Dock icon is shown only while
 // the window is open. Windows/Linux: the same with the tray icon; a hidden window has no taskbar button,
 // so nothing else needs switching there (`set_dock` is macOS-only).
 
 #[cfg(target_os = "macos")]
 extern "C" {
-    fn bhai_refresh_menu_bar();
+    fn phdeskai_refresh_menu_bar();
 }
 
 #[cfg(target_os = "macos")]
@@ -3420,7 +3420,7 @@ fn set_dock(app: &tauri::AppHandle, show: bool) {
         let _ = app.set_activation_policy(if show { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory });
         if show {
             // Without this the app menus draw but do not open after the switch (macOS quirk).
-            let _ = app.run_on_main_thread(|| unsafe { bhai_refresh_menu_bar() });
+            let _ = app.run_on_main_thread(|| unsafe { phdeskai_refresh_menu_bar() });
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -3443,13 +3443,13 @@ fn hide_main(app: &tauri::AppHandle) {
     set_dock(app, false);
 }
 
-/// Stops everything BHAI started (background tasks, terminals, Claude/Codex/Gemini runs, the model engine), as
+/// Stops everything PhDeskAI started (background tasks, terminals, Claude/Codex/Gemini runs, the model engine), as
 /// quitting does. Windows: before the update installer replaces files these programs hold open.
 #[cfg(windows)]
 pub(crate) async fn stop_helpers(app: &tauri::AppHandle) {
     app.state::<AppState>().tasks.stop_all();
     app.state::<terminal::Terminals>().close_all();
-    bhai_core::agents::kill_all();
+    phdeskai_core::agents::kill_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), app.state::<AppState>().mcp.stop_all()).await;
     let engine = app.state::<AppState>().engine.clone();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(12), engine.unload(true)).await;
@@ -3459,9 +3459,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::TrayIconBuilder;
     use tauri::Emitter;
-    let open_i = MenuItem::with_id(app, "open", "Open BHAI", true, None::<&str>)?;
+    let open_i = MenuItem::with_id(app, "open", "Open PhDeskAI", true, None::<&str>)?;
     let new_i = MenuItem::with_id(app, "new-chat", "New Chat", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit BHAI", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit PhDeskAI", true, None::<&str>)?;
     let status_i = MenuItem::with_id(app, "model-status", "Model: not loaded", false, None::<&str>)?;
     let unload_i = MenuItem::with_id(app, "unload", "Unload Model", false, None::<&str>)?;
     let update_i = MenuItem::with_id(app, "update", "Check for Updates…", true, None::<&str>)?;
@@ -3472,12 +3472,12 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     app.manage(TrayItems { status: status_i, unload: unload_i, update: update_i });
     // macOS: a template image is recoloured with the menu bar; otherwise it vanishes in dark mode.
     #[cfg(target_os = "macos")]
-    let tray = TrayIconBuilder::with_id("bhai").icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?).show_menu_on_left_click(true);
+    let tray = TrayIconBuilder::with_id("phdeskai").icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?).show_menu_on_left_click(true);
     // Windows/Linux: no template images; the black template would vanish on a dark taskbar or panel, so the
-    // coloured app icon is used. Windows: left click opens BHAI, right click shows the menu (the usual
+    // coloured app icon is used. Windows: left click opens PhDeskAI, right click shows the menu (the usual
     // tray manners). Linux (AppIndicator): every click shows the menu.
     #[cfg(not(target_os = "macos"))]
-    let tray = TrayIconBuilder::with_id("bhai")
+    let tray = TrayIconBuilder::with_id("phdeskai")
         .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?)
         .show_menu_on_left_click(cfg!(not(windows)))
         .on_tray_icon_event(|tray, ev| {
@@ -3486,7 +3486,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         });
     let tray = tray
-        .tooltip("BHAI")
+        .tooltip("PhDeskAI")
         .menu(&menu)
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "open" => show_main(app),
@@ -3514,15 +3514,15 @@ pub fn run() {
     #[cfg(not(target_os = "macos"))]
     wait_for_previous();
     let context = tauri::generate_context!();
-    // One BHAI per data folder, by a lock file inside the private data folder (every system: std's file lock
+    // One PhDeskAI per data folder, by a lock file inside the private data folder (every system: std's file lock
     // is flock on macOS/Linux and LockFileEx on Windows). macOS: the single-instance plugin's socket lives in
-    // /tmp, where another account could hold the name and keep BHAI from starting, so the lock alone decides.
-    // Windows/Linux: the plugin (a per-session mutex / the session D-Bus) brings the first BHAI's window
+    // /tmp, where another account could hold the name and keep PhDeskAI from starting, so the lock alone decides.
+    // Windows/Linux: the plugin (a per-session mutex / the session D-Bus) brings the first PhDeskAI's window
     // forward. A second launch asks the first one to show its window and quits.
-    // Taken first: a restore (below) must never run in two BHAIs at once.
+    // Taken first: a restore (below) must never run in two PhDeskAIs at once.
     let _instance_lock = {
         let dir = data_root();
-        let _ = bhai_core::store::make_private_dir(&dir);
+        let _ = phdeskai_core::store::make_private_dir(&dir);
         let lock = {
             let mut o = std::fs::OpenOptions::new();
             o.read(true).write(true).create(true).truncate(false);
@@ -3531,17 +3531,17 @@ pub fn run() {
                 use std::os::unix::fs::OpenOptionsExt;
                 o.mode(0o600);
             }
-            o.open(dir.join("bhai.lock"))
+            o.open(dir.join("phdeskai.lock"))
         };
         match lock {
             Ok(f) => match f.try_lock() {
                 Ok(()) => Some(f),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("/usr/bin/open").args(["-b", "com.biswashost.bhai"]).status();
+                    let _ = std::process::Command::new("/usr/bin/open").args(["-b", "io.github.jahidmunshi99.phdeskai"]).status();
                     #[cfg(not(target_os = "macos"))]
-                    if std::env::var("BHAI_DATA_DIR").map(|v| v.is_empty()).unwrap_or(true) {
-                        // Only the plugin: during build() it finds the running BHAI, tells it to show its
+                    if std::env::var("PHDESKAI_DATA_DIR").map(|v| v.is_empty()).unwrap_or(true) {
+                        // Only the plugin: during build() it finds the running PhDeskAI, tells it to show its
                         // window and ends this process. Nothing here is loaded or written.
                         let _ = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|_, _, _| {})).build(context);
                     }
@@ -3553,22 +3553,22 @@ pub fn run() {
         }
     };
     // A backup the user chose to restore was checked and unpacked last time: swap it in before anything loads.
-    match bhai_core::backup::apply_pending(&data_root()) {
-        Ok(true) => eprintln!("BHAI: restored the backup (the data it replaced is in restore-old-*)"),
+    match phdeskai_core::backup::apply_pending(&data_root()) {
+        Ok(true) => eprintln!("PhDeskAI: restored the backup (the data it replaced is in restore-old-*)"),
         Ok(false) => {}
-        Err(e) => eprintln!("BHAI: restoring the backup failed, the current data was kept: {e}"),
+        Err(e) => eprintln!("PhDeskAI: restoring the backup failed, the current data was kept: {e}"),
     }
     let store = match Store::open(data_root()) {
         Ok(s) => Arc::new(s),
         Err(e) => {
-            let msg = format!("BHAI cannot open its data folder: {e}");
+            let msg = format!("PhDeskAI cannot open its data folder: {e}");
             eprintln!("{msg}");
             // Windows: a window app has no console, so the reason is shown in a message box.
             #[cfg(windows)]
             {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
                 let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-                let (text, title) = (w(&msg), w("BHAI"));
+                let (text, title) = (w(&msg), w("PhDeskAI"));
                 // SAFETY: both strings are NUL-terminated UTF-16 that live across the call.
                 unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
             }
@@ -3586,25 +3586,25 @@ pub fn run() {
     });
     let usage = {
         let s = store.clone();
-        Arc::new(bhai_core::usage::Ledger::open(data_root().join("usage.json"), move || {
+        Arc::new(phdeskai_core::usage::Ledger::open(data_root().join("usage.json"), move || {
             s.list_chats().unwrap_or_default().iter().filter_map(|m| s.load_chat(&m.id).ok()).collect()
         }))
     };
-    let tasks = bhai_core::tasks::Tasks::new();
+    let tasks = phdeskai_core::tasks::Tasks::new();
     let state = AppState {
-        web_always: Arc::new(bhai_core::web::AlwaysSites::load(data_root().join("web-sites.json"))),
+        web_always: Arc::new(phdeskai_core::web::AlwaysSites::load(data_root().join("web-sites.json"))),
         outside: home_dir()
-            .and_then(|h| bhai_core::outside::Policy::new(&h, &[data_root()]).ok())
-            .map(bhai_core::outside::Grants::new),
-        devservers: bhai_core::devservers::DevServers::open(&data_root(), tasks.clone()),
+            .and_then(|h| phdeskai_core::outside::Policy::new(&h, &[data_root()]).ok())
+            .map(phdeskai_core::outside::Grants::new),
+        devservers: phdeskai_core::devservers::DevServers::open(&data_root(), tasks.clone()),
         tasks,
-        memory: Arc::new(bhai_core::memory::MemoryStore::new(&data_root())),
+        memory: Arc::new(phdeskai_core::memory::MemoryStore::new(&data_root())),
         import_scan: Mutex::new(None),
         sides: Default::default(),
         mac: Default::default(),
-        servers: Arc::new(bhai_core::servers::Servers::new(&data_root())),
-        mail: Arc::new(bhai_core::mail::Mail::new(&data_root())),
-        mcp: Arc::new(bhai_core::mcp::Hub::new(&data_root())),
+        servers: Arc::new(phdeskai_core::servers::Servers::new(&data_root())),
+        mail: Arc::new(phdeskai_core::mail::Mail::new(&data_root())),
+        mcp: Arc::new(phdeskai_core::mcp::Hub::new(&data_root())),
         heavy: Arc::new(tokio::sync::RwLock::new(())),
         usage,
         store,
@@ -3623,7 +3623,7 @@ pub fn run() {
             e.set_kv_dir(data_root().join("kvcache-q8")); // 8-bit cache: never mix with old saves
             remove_old_kv_cache(&data_root().join("kvcache"));
             // Private copies of uploaded files left by an earlier run (Chrome reads them for up to an hour).
-            bhai_core::browser::sweep_uploads(&data_root().join("tmp").join("uploads"), std::time::Duration::ZERO);
+            phdeskai_core::browser::sweep_uploads(&data_root().join("tmp").join("uploads"), std::time::Duration::ZERO);
             e
         },
         models: engine_host::models_dir(&data_root()),
@@ -3639,7 +3639,7 @@ pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        if std::env::var("BHAI_DATA_DIR").map(|v| v.is_empty()).unwrap_or(true) {
+        if std::env::var("PHDESKAI_DATA_DIR").map(|v| v.is_empty()).unwrap_or(true) {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
         }
     }
@@ -3651,7 +3651,7 @@ pub fn run() {
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             // Scanned PDF pages are read by the same picture-text reader as screenshots.
-            let _ = bhai_core::docs::OCR.set(picture_reader());
+            let _ = phdeskai_core::docs::OCR.set(picture_reader());
             app.manage(browser_host::BrowserHost::new(app.handle().clone()));
             app.manage(chrome_link::ChromeLink::start(app.handle().clone()));
             build_tray(app)?;
@@ -3676,7 +3676,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // The red close button hides the window; BHAI keeps running in the menu bar.
+            // The red close button hides the window; PhDeskAI keeps running in the menu bar.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
@@ -3852,7 +3852,7 @@ pub fn run() {
             browser_state
         ]))
         .build(context)
-        .expect("error while building BHAI")
+        .expect("error while building PhDeskAI")
         .run(|app, event| {
             // Clicking the Dock icon (while it is shown) brings the window back.
             #[cfg(target_os = "macos")]
@@ -3863,12 +3863,12 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 app.state::<AppState>().tasks.stop_all();
                 app.state::<terminal::Terminals>().close_all();
-                // Claude Code / Codex runs end with BHAI: an "allow edits" run must not keep changing files.
-                bhai_core::agents::kill_all();
+                // Claude Code / Codex runs end with PhDeskAI: an "allow edits" run must not keep changing files.
+                phdeskai_core::agents::kill_all();
                 let engine = app.state::<AppState>().engine.clone();
                 let mcp = app.state::<AppState>().mcp.clone();
                 // Bounded: quitting never hangs on the engine. If this times out the guard still stops the
-                // server when BHAI's process ends (its pipe closes). Local connectors end too (stdin closes).
+                // server when PhDeskAI's process ends (its pipe closes). Local connectors end too (stdin closes).
                 tauri::async_runtime::block_on(async move {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), mcp.stop_all()).await;
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(12), engine.unload(true)).await;
@@ -3881,7 +3881,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bhai_core::model::{Summary, ToolCall};
+    use phdeskai_core::model::{Summary, ToolCall};
 
     fn said(role: Role, text: &str) -> Message {
         let mut m = Message::new(role);
@@ -3908,7 +3908,7 @@ mod tests {
     }
     /// The user messages the model would get, in order.
     fn sent_user_texts(c: &Chat) -> Vec<String> {
-        let b = bhai_core::context::build(c, "sys", 32768, 0, false);
+        let b = phdeskai_core::context::build(c, "sys", 32768, 0, false);
         b.messages.iter().filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
     }
 
@@ -3995,22 +3995,22 @@ mod tests {
 
     #[test]
     fn a_rewind_forgets_what_cards_granted_and_keeps_the_menu_level() {
-        use bhai_core::browser::Sites;
+        use phdeskai_core::browser::Sites;
         let (perms, menu) = (Mutex::new(HashMap::new()), Mutex::new(HashMap::new()));
         let (panel, chrome) = (Mutex::new(HashMap::<String, Sites>::new()), Mutex::new(HashMap::<String, Sites>::new()));
         let (last_browser, mac) = (Mutex::new(HashMap::new()), Mutex::new(HashMap::new()));
         // A file outside the project, in a home folder of its own.
-        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("bhai-grants-{}", new_id()));
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("phdeskai-grants-{}", new_id()));
         let home = base.join("home");
         std::fs::create_dir_all(home.join("Downloads")).unwrap();
         let file = home.join("Downloads").join("brief.txt");
         std::fs::write(&file, "x").unwrap();
-        let outside = bhai_core::outside::Grants::new(bhai_core::outside::Policy::new(&home, &[]).unwrap());
+        let outside = phdeskai_core::outside::Grants::new(phdeskai_core::outside::Policy::new(&home, &[]).unwrap());
         let stores = GrantStores { perms: &perms, menu: &menu, sites: [&panel, &chrome], last_browser: &last_browser, outside: Some(&outside), mac: &mac };
 
         // What approval cards granted in chats "a" and "b".
         for id in ["a", "b"] {
-            let p: Arc<bhai_core::agent::Perms> = Default::default();
+            let p: Arc<phdeskai_core::agent::Perms> = Default::default();
             p.edits.store(true, Ordering::SeqCst); // "Allow all edits in this chat"
             perms.lock().unwrap().insert(id.to_string(), p);
             for store in [&panel, &chrome] {
@@ -4028,7 +4028,7 @@ mod tests {
             }
             last_browser.lock().unwrap().insert(id.to_string(), Arc::new(Mutex::new(Some(true))));
             outside.grant(id, &file).unwrap();
-            let m: bhai_core::mac::Shared = Default::default();
+            let m: phdeskai_core::mac::Shared = Default::default();
             m.lock().unwrap().session.allow_app("com.apple.Notes");
             mac.lock().unwrap().insert(id.to_string(), m);
         }

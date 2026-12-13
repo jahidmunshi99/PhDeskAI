@@ -13,7 +13,7 @@ const STAGE: Record<Stage, string> = {
   shrink: "Shrinking it…",
   check: "Checking it…",
 };
-const NOT_NOW = "bhai.bnOfferNotNow";
+const NOT_NOW = "phdeskai.bnOfferNotNow";
 
 /** Microphone button: click to talk, click again to turn the speech into text in the message box. */
 export function VoiceButton({ onText, onError }: { onText: (t: string) => void; onError: (msg: string) => void }) {
@@ -82,7 +82,7 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
       rec.current = await startRecording();
       setPhase("recording");
     } catch (e) {
-      onError(/denied|not allowed|permission/i.test(errText(e)) ? "BHAI may not use the microphone. Allow it in System Settings › Privacy & Security › Microphone." : errText(e));
+      onError(/denied|not allowed|permission/i.test(errText(e)) ? "PhDeskAI may not use the microphone. Allow it in System Settings › Privacy & Security › Microphone." : errText(e));
     }
   }
 
@@ -155,7 +155,7 @@ export function VoiceButton({ onText, onError }: { onText: (t: string) => void; 
           ) : (
             <>
               <p className="small muted">
-                {bn.afterText ? "That sounded like Bangla. " : ""}A Bangla-trained speech model understands Bangla far better. BHAI downloads it from its
+                {bn.afterText ? "That sounded like Bangla. " : ""}A Bangla-trained speech model understands Bangla far better. PhDeskAI downloads it from its
                 authors (Bengali.AI, {gb(bn.size)}, one time), converts it {onThisComputer} to about 0.5 GB and deletes the original.
               </p>
               <div className="row">

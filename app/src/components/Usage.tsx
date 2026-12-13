@@ -163,8 +163,8 @@ function AgentTab({ u, limitInfo, name }: { u: AgentUsage; limitInfo?: LimitInfo
       {(range === "today" || range === "week" || range === "month") && rows.length > 0 && <Bars rows={rows} label={keyLabel} />}
       <p className="muted small">
         {isApi
-          ? `What ${name} reported for BHAI's chats that use this connection (paid per token through your API key; not its use outside BHAI).`
-          : `What ${name} reported for the chats that use it as their model in BHAI (not its use outside BHAI or through /${u.id}).`}
+          ? `What ${name} reported for PhDeskAI's chats that use this connection (paid per token through your API key; not its use outside PhDeskAI).`
+          : `What ${name} reported for the chats that use it as their model in PhDeskAI (not its use outside PhDeskAI or through /${u.id}).`}
       </p>
     </>
   );

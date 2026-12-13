@@ -8,7 +8,7 @@ SRC="$ROOT/third_party/llama.cpp"
 TAG="v1.1.1"
 COMMIT="1579b02545274244eb159d204218d8dfab37baf0"
 # Tags can move: every source is checked against its exact commit, with no local changes, before a build
-# that ends up signed inside BHAI.
+# that ends up signed inside PhDeskAI.
 verify_src() { # <dir> <commit>
   local got
   got=$(/usr/bin/git -C "$1" rev-parse HEAD)
@@ -25,7 +25,7 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 verify_src "$SRC" "$COMMIT"
 # Few parallel compiles, low priority: an unlimited -j froze a 24 GB Mac (2026-12-09).
-JOBS="${BHAI_BUILD_JOBS:-4}"
+JOBS="${PHDESKAI_BUILD_JOBS:-4}"
 TRIPLE="$(rustc -vV | /usr/bin/sed -n 's/^host: //p')"
 B="$SRC/build-$TRIPLE"
 # Never publish this Mac's folder paths: C/C++ record source paths (asserts, logs); map the home folder away.
@@ -85,35 +85,35 @@ cp "$SB/bin/sd-cli" "$OUT/sd-cli-$TRIPLE.new"
 mv "$OUT/sd-cli-$TRIPLE.new" "$OUT/sd-cli-$TRIPLE"
 echo "images: $OUT/sd-cli-$TRIPLE ($STAG)"
 
-# ---- bhai-chrome-bridge (BHAI for Chrome's native-messaging host): small Rust binary, std only ----
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" CARGO_BUILD_JOBS="$JOBS" nice -n 10 cargo build --release -p bhai-bridge --manifest-path "$ROOT/Cargo.toml" >/dev/null
-BB="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/release/bhai-chrome-bridge"
-cp "$BB" "$OUT/bhai-chrome-bridge-$TRIPLE.new"
-mv "$OUT/bhai-chrome-bridge-$TRIPLE.new" "$OUT/bhai-chrome-bridge-$TRIPLE"
-echo "chrome: $OUT/bhai-chrome-bridge-$TRIPLE"
+# ---- phdeskai-chrome-bridge (PhDeskAI for Chrome's native-messaging host): small Rust binary, std only ----
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" CARGO_BUILD_JOBS="$JOBS" nice -n 10 cargo build --release -p phdeskai-bridge --manifest-path "$ROOT/Cargo.toml" >/dev/null
+BB="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/release/phdeskai-chrome-bridge"
+cp "$BB" "$OUT/phdeskai-chrome-bridge-$TRIPLE.new"
+mv "$OUT/phdeskai-chrome-bridge-$TRIPLE.new" "$OUT/phdeskai-chrome-bridge-$TRIPLE"
+echo "chrome: $OUT/phdeskai-chrome-bridge-$TRIPLE"
 
-# ---- bhai-ocr (text in pictures for models that cannot see): macOS Vision, Swift, no home paths ----
+# ---- phdeskai-ocr (text in pictures for models that cannot see): macOS Vision, Swift, no home paths ----
 case "$TRIPLE" in
   *apple-darwin)
     /usr/bin/xcrun swiftc -O -file-prefix-map "$HOME=/build" -debug-prefix-map "$HOME=/build" -target "${TRIPLE%%-*}-apple-macos13.3" \
-      "$ROOT/tools/bhai-ocr/main.swift" -o "$OUT/bhai-ocr-$TRIPLE.new"
-    mv "$OUT/bhai-ocr-$TRIPLE.new" "$OUT/bhai-ocr-$TRIPLE"
-    echo "ocr:    $OUT/bhai-ocr-$TRIPLE"
-    # bhai-pdf (make_file: HTML made from Markdown -> A4 PDF), same rules.
+      "$ROOT/tools/phdeskai-ocr/main.swift" -o "$OUT/phdeskai-ocr-$TRIPLE.new"
+    mv "$OUT/phdeskai-ocr-$TRIPLE.new" "$OUT/phdeskai-ocr-$TRIPLE"
+    echo "ocr:    $OUT/phdeskai-ocr-$TRIPLE"
+    # phdeskai-pdf (make_file: HTML made from Markdown -> A4 PDF), same rules.
     /usr/bin/xcrun swiftc -O -file-prefix-map "$HOME=/build" -debug-prefix-map "$HOME=/build" -target "${TRIPLE%%-*}-apple-macos13.3" \
-      "$ROOT/tools/bhai-pdf/main.swift" -o "$OUT/bhai-pdf-$TRIPLE.new"
-    mv "$OUT/bhai-pdf-$TRIPLE.new" "$OUT/bhai-pdf-$TRIPLE"
-    echo "pdf:    $OUT/bhai-pdf-$TRIPLE"
-    # bhai-control (Mac app control: accessibility tree, approved clicks/typing, window pictures), same rules.
+      "$ROOT/tools/phdeskai-pdf/main.swift" -o "$OUT/phdeskai-pdf-$TRIPLE.new"
+    mv "$OUT/phdeskai-pdf-$TRIPLE.new" "$OUT/phdeskai-pdf-$TRIPLE"
+    echo "pdf:    $OUT/phdeskai-pdf-$TRIPLE"
+    # phdeskai-control (Mac app control: accessibility tree, approved clicks/typing, window pictures), same rules.
     /usr/bin/xcrun swiftc -O -file-prefix-map "$HOME=/build" -debug-prefix-map "$HOME=/build" -target "${TRIPLE%%-*}-apple-macos13.3" \
-      "$ROOT/tools/bhai-control/main.swift" -o "$OUT/bhai-control-$TRIPLE.new"
-    mv "$OUT/bhai-control-$TRIPLE.new" "$OUT/bhai-control-$TRIPLE"
-    echo "control: $OUT/bhai-control-$TRIPLE"
+      "$ROOT/tools/phdeskai-control/main.swift" -o "$OUT/phdeskai-control-$TRIPLE.new"
+    mv "$OUT/phdeskai-control-$TRIPLE.new" "$OUT/phdeskai-control-$TRIPLE"
+    echo "control: $OUT/phdeskai-control-$TRIPLE"
     ;;
 esac
 
 # ---- tesseract (text in pictures in Bangla, which macOS Vision cannot read) ----
-# Static Leptonica with no image libraries: bhai-ocr hands it greyscale PGM. Nothing from Homebrew, no curl/archive.
+# Static Leptonica with no image libraries: phdeskai-ocr hands it greyscale PGM. Nothing from Homebrew, no curl/archive.
 TESS="$ROOT/third_party/tesseract"; LEPT="$ROOT/third_party/leptonica"
 [ -d "$TESS/.git" ] || /usr/bin/git clone --depth 1 --branch 5.5.5 https://github.com/tesseract-ocr/tesseract.git "$TESS"
 [ -d "$LEPT/.git" ] || /usr/bin/git clone --depth 1 --branch 1.87.0 https://github.com/DanBloomberg/leptonica.git "$LEPT"

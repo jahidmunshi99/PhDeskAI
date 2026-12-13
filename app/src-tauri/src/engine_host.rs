@@ -5,16 +5,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use bhai_core::engine::{self, Engine, EngineSpec, Lease, LocalModel, Tune};
-use bhai_core::llm::ModelInfo;
-use bhai_core::model::Settings;
+use phdeskai_core::engine::{self, Engine, EngineSpec, Lease, LocalModel, Tune};
+use phdeskai_core::llm::ModelInfo;
+use phdeskai_core::model::Settings;
 use tokio_util::sync::CancellationToken;
 
-/// The engine ships inside the app: next to BHAI's own executable (Contents/MacOS on macOS), never a
+/// The engine ships inside the app: next to PhDeskAI's own executable (Contents/MacOS on macOS), never a
 /// user-writable path. Debug builds may point elsewhere for development.
 pub fn engine_binary() -> PathBuf {
     #[cfg(debug_assertions)]
-    if let Ok(p) = std::env::var("BHAI_ENGINE_BIN") {
+    if let Ok(p) = std::env::var("PHDESKAI_ENGINE_BIN") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
@@ -24,10 +24,10 @@ pub fn engine_binary() -> PathBuf {
     exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// whisper-cli, shipped next to BHAI's executable like the engine.
+/// whisper-cli, shipped next to PhDeskAI's executable like the engine.
 pub fn whisper_binary() -> PathBuf {
     #[cfg(debug_assertions)]
-    if let Ok(p) = std::env::var("BHAI_WHISPER_BIN") {
+    if let Ok(p) = std::env::var("PHDESKAI_WHISPER_BIN") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
@@ -37,14 +37,14 @@ pub fn whisper_binary() -> PathBuf {
     exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// A helper program shipped next to BHAI's executable (`Contents/MacOS` on macOS).
+/// A helper program shipped next to PhDeskAI's executable (`Contents/MacOS` on macOS).
 pub fn sidecar(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     exe.parent().map(|d| d.join(&file)).unwrap_or_else(|| PathBuf::from(file))
 }
 
-/// sd-cli (stable-diffusion.cpp), shipped next to BHAI's executable like the engine.
+/// sd-cli (stable-diffusion.cpp), shipped next to PhDeskAI's executable like the engine.
 pub fn sd_binary() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     let name = if cfg!(windows) { "sd-cli.exe" } else { "sd-cli" };
@@ -128,7 +128,7 @@ impl Tunes {
         let mut m = self.map.lock().unwrap();
         m.insert(p.to_path_buf(), t);
         if let Ok(b) = serde_json::to_vec_pretty(&*m) {
-            let _ = bhai_core::store::write_private(&self.file, &b);
+            let _ = phdeskai_core::store::write_private(&self.file, &b);
         }
     }
 }

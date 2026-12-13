@@ -179,7 +179,7 @@ export function Sidebar(p: Props) {
   // Which date groups are folded (remembered); Today and Yesterday start open, older ones folded.
   const [fold, setFold] = useState<Record<string, boolean>>(() => {
     try {
-      return JSON.parse(localStorage.getItem("bhai.groups") ?? "{}") as Record<string, boolean>;
+      return JSON.parse(localStorage.getItem("phdeskai.groups") ?? "{}") as Record<string, boolean>;
     } catch {
       return {};
     }
@@ -188,7 +188,7 @@ export function Sidebar(p: Props) {
   const toggle = (k: string) => {
     const next = { ...fold, [k]: !isOpen(k) };
     setFold(next);
-    localStorage.setItem("bhai.groups", JSON.stringify(next));
+    localStorage.setItem("phdeskai.groups", JSON.stringify(next));
   };
   const projName = new Map(p.projects.map((x) => [x.id, x.name]));
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);

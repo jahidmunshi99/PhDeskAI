@@ -13,7 +13,7 @@ class Crash extends Component<{ children: ReactNode }, { error: string | null }>
     if (this.state.error === null) return this.props.children;
     return (
       <div style={{ padding: 24, maxWidth: 720, margin: "0 auto", color: "var(--fg)" }}>
-        <h2 style={{ fontSize: 18 }}>BHAI's window hit a problem</h2>
+        <h2 style={{ fontSize: 18 }}>PhDeskAI's window hit a problem</h2>
         <p>Your chats are safe. Reload the window to continue.</p>
         <button className="btn" style={{ minHeight: 36 }} onClick={() => location.reload()}>
           Reload

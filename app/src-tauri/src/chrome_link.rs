@@ -1,14 +1,14 @@
-//! The link to the user's Chrome (the "BHAI for Chrome" extension).
+//! The link to the user's Chrome (the "PhDeskAI for Chrome" extension).
 //!
-//! Chrome → native messaging → `bhai-chrome-bridge` (inside BHAI.app; Chrome starts it only for the extension
-//! named in the host manifest) → this Unix socket in BHAI's private data folder (folder 0700, socket 0600, and a
+//! Chrome → native messaging → `phdeskai-chrome-bridge` (inside PhDeskAI.app; Chrome starts it only for the extension
+//! named in the host manifest) → this Unix socket in PhDeskAI's private data folder (folder 0700, socket 0600, and a
 //! peer must be this same user). No network port is opened, so no website can reach it.
 //! Windows: a named pipe in place of the socket — a new random name each start (written to `chrome.pipe` in
 //! the data folder, which only this user can read), first instance only (nobody can make it before us), remote
 //! clients refused, and a DACL that lets in this user alone (the default pipe DACL also gives Everyone read).
 //!
-//! The extension drives one tab of its own (blue "BHAI" tab group) through Chrome's debugger API and implements
-//! the same small `Browser` interface as BHAI's own panel, so every approval rule (sites, clicks, typing,
+//! The extension drives one tab of its own (blue "PhDeskAI" tab group) through Chrome's debugger API and implements
+//! the same small `Browser` interface as PhDeskAI's own panel, so every approval rule (sites, clicks, typing,
 //! untrusted page text, password fields) is the same code for both.
 
 use std::collections::HashMap;
@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhai_core::browser::{BoxFut, Browser, Dialog, TabEntry, UploadFile};
-use bhai_core::{Error, Result};
+use phdeskai_core::browser::{BoxFut, Browser, Dialog, TabEntry, UploadFile};
+use phdeskai_core::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 
 /// The extension's fixed ID (from the public key in extension/manifest.json).
 pub const EXTENSION_ID: &str = "cjipknbnfjfeeogdeidoolohjhcgcknp";
-pub const HOST_NAME: &str = "com.biswashost.bhai";
+pub const HOST_NAME: &str = "io.github.jahidmunshi99.phdeskai";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 /// Lines from the extension above this are dropped (page text is capped far lower by the read script).
 const MAX_LINE: usize = 64 * 1024 * 1024;
@@ -51,16 +51,16 @@ pub struct ChromeLink {
     pending: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
     next: AtomicU64,
     state: Mutex<ChromeState>,
-    /// A confirm / prompt / leave-page dialog waiting in BHAI's tab (the extension reports it).
+    /// A confirm / prompt / leave-page dialog waiting in PhDeskAI's tab (the extension reports it).
     dialog: Mutex<Option<Dialog>>,
     /// New tabs and downloads the extension reported since the agent last looked.
     notes: Mutex<Vec<String>>,
 }
 
-/// BHAI's real data folder, where the bridge looks for BHAI (Chrome starts the bridge without our env, so
-/// never BHAI_DATA_DIR). Same rule as the bridge's own `data_dir`.
+/// PhDeskAI's real data folder, where the bridge looks for PhDeskAI (Chrome starts the bridge without our env, so
+/// never PHDESKAI_DATA_DIR). Same rule as the bridge's own `data_dir`.
 pub fn link_dir() -> PathBuf {
-    crate::bhai_data_base().unwrap_or_else(|| PathBuf::from(".")).join(crate::DATA_DIR_NAME)
+    crate::phdeskai_data_base().unwrap_or_else(|| PathBuf::from(".")).join(crate::DATA_DIR_NAME)
 }
 
 /// The Unix socket (macOS/Linux). Windows uses a named pipe instead.
@@ -69,10 +69,10 @@ pub fn socket_path() -> PathBuf {
     link_dir().join("chrome.sock")
 }
 
-/// A new pipe name: `\\.\pipe\bhai-chrome-` + 128 random bits as hex (the shape the bridge accepts).
+/// A new pipe name: `\\.\pipe\phdeskai-chrome-` + 128 random bits as hex (the shape the bridge accepts).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn pipe_name(random: u128) -> String {
-    format!(r"\\.\pipe\bhai-chrome-{random:032x}")
+    format!(r"\\.\pipe\phdeskai-chrome-{random:032x}")
 }
 
 impl ChromeLink {
@@ -83,7 +83,7 @@ impl ChromeLink {
             // AppImage: keep the stable copy of the bridge (if Chrome was set up) the same as this version's.
             #[cfg(target_os = "linux")]
             {
-                if let Err(e) = appimage_bridge(&crate::engine_host::sidecar("bhai-chrome-bridge"), false) {
+                if let Err(e) = appimage_bridge(&crate::engine_host::sidecar("phdeskai-chrome-bridge"), false) {
                     eprintln!("chrome link: could not refresh the Chrome helper: {e}");
                 }
             }
@@ -102,13 +102,13 @@ impl ChromeLink {
         let _ = self.app.emit("chrome-state", self.state());
     }
 
-    /// Takes the "one BHAI owns the Chrome link" lock: held for as long as this one runs (the OS drops it on
+    /// Takes the "one PhDeskAI owns the Chrome link" lock: held for as long as this one runs (the OS drops it on
     /// exit or crash), taken before the socket/pipe is looked at, so two starting together cannot take each
     /// other's.
     fn take_lock(dir: &Path) -> std::io::Result<std::fs::File> {
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("chrome.lock"))?;
         if lock.try_lock().is_err() {
-            return Err(std::io::Error::other("another BHAI is connected to Chrome"));
+            return Err(std::io::Error::other("another PhDeskAI is connected to Chrome"));
         }
         Ok(lock)
     }
@@ -135,8 +135,8 @@ impl ChromeLink {
                 }
             }
         });
-        // BHAI's page guard runs in every page of the BHAI tab before the page's own scripts.
-        let _ = tx.send(json!({ "op": "init", "js": bhai_core::browser::INIT_JS }).to_string());
+        // PhDeskAI's page guard runs in every page of the PhDeskAI tab before the page's own scripts.
+        let _ = tx.send(json!({ "op": "init", "js": phdeskai_core::browser::INIT_JS }).to_string());
         let me2 = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(rd);
@@ -170,9 +170,9 @@ impl ChromeLink {
         if let Ok(m) = std::fs::symlink_metadata(&path) {
             use std::os::unix::fs::FileTypeExt;
             if m.file_type().is_socket() {
-                // Another BHAI (a second copy, a test build) still listening keeps its link with Chrome.
+                // Another PhDeskAI (a second copy, a test build) still listening keeps its link with Chrome.
                 if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-                    return Err(std::io::Error::other("another BHAI is connected to Chrome"));
+                    return Err(std::io::Error::other("another PhDeskAI is connected to Chrome"));
                 }
                 let _ = std::fs::remove_file(&path);
             } else {
@@ -303,8 +303,8 @@ impl ChromeLink {
         // Part of every safety check lives in the extension: an older one is not used at all.
         {
             let s = self.state.lock().unwrap();
-            if s.connected && !bhai_core::browser::extension_ok(&s.version) {
-                return Err(Error::msg(bhai_core::browser::OLD_EXTENSION));
+            if s.connected && !phdeskai_core::browser::extension_ok(&s.version) {
+                return Err(Error::msg(phdeskai_core::browser::OLD_EXTENSION));
             }
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
@@ -313,7 +313,7 @@ impl ChromeLink {
         {
             let conn = self.conn.lock().unwrap();
             let Some(c) = conn.as_ref() else {
-                return Err(Error::msg("Chrome is not connected. Open Chrome with the BHAI for Chrome extension (Settings › Chrome), or switch Settings › AI browser to BHAI's own browser."));
+                return Err(Error::msg("Chrome is not connected. Open Chrome with the PhDeskAI for Chrome extension (Settings › Chrome), or switch Settings › AI browser to PhDeskAI's own browser."));
             };
             self.pending.lock().unwrap().insert(id, tx);
             if c.tx.send(msg.to_string()).is_err() {
@@ -356,7 +356,7 @@ impl ChromeLink {
 impl Browser for ChromeLink {
     fn navigate<'a>(&'a self, url: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let (url, _) = bhai_core::browser::check_url(url)?;
+            let (url, _) = phdeskai_core::browser::check_url(url)?;
             self.request(json!({ "op": "navigate", "url": url })).await.map(|_| ())
         })
     }
@@ -374,7 +374,7 @@ impl Browser for ChromeLink {
         Box::pin(async move { self.request(json!({ "op": "eval", "js": js, "quick": true })).await.map(|v| v.to_string()) })
     }
 
-    // The extension runs BHAI's scripts in a world of BHAI's own (the page cannot reach it); only these two
+    // The extension runs PhDeskAI's scripts in a world of PhDeskAI's own (the page cannot reach it); only these two
     // run where the page's own scripts run ("page": true): the approved browser_eval code and the console log.
     fn eval_page<'a>(&'a self, js: &'a str) -> BoxFut<'a, String> {
         Box::pin(async move { self.request(json!({ "op": "eval", "js": js, "page": true })).await.map(|v| v.to_string()) })
@@ -400,8 +400,8 @@ impl Browser for ChromeLink {
         self.state.lock().unwrap().connected
     }
 
-    /// Chrome's own device and colour-scheme emulation (DevTools Emulation), in BHAI's tab only.
-    fn set_view<'a>(&'a self, v: &'a bhai_core::browser::View) -> BoxFut<'a, String> {
+    /// Chrome's own device and colour-scheme emulation (DevTools Emulation), in PhDeskAI's tab only.
+    fn set_view<'a>(&'a self, v: &'a phdeskai_core::browser::View) -> BoxFut<'a, String> {
         Box::pin(async move {
             let r = self.request(json!({ "op": "view", "width": v.width, "height": v.height, "scheme": v.scheme })).await;
             match r {
@@ -426,14 +426,14 @@ impl Browser for ChromeLink {
     }
 
     /// Real mouse and keyboard events (Chrome's own input, like a person's).
-    fn input<'a>(&'a self, ev: &'a bhai_core::browser::Input) -> BoxFut<'a, ()> {
-        use bhai_core::browser::{Input, KeySpec};
+    fn input<'a>(&'a self, ev: &'a phdeskai_core::browser::Input) -> BoxFut<'a, ()> {
+        use phdeskai_core::browser::{Input, KeySpec};
         // Typing and deleting are done inside the page on the approved field itself (never "whatever has
         // focus" a moment later, which a page could switch to a password field between two commands).
         // Real typing (`Insert`) is checked by the extension right before it: the field must still be `fid`.
         let edits = |key: &str, mods: u8| KeySpec { key: key.to_string(), mods }.edits_text();
         if matches!(ev, Input::Text { .. }) || matches!(ev, Input::Key { key, mods, .. } if edits(key, *mods)) {
-            return bhai_core::browser::input_in_page(self, ev);
+            return phdeskai_core::browser::input_in_page(self, ev);
         }
         let msg = match ev {
             Input::Pointer { x, y, act, to } => {
@@ -497,11 +497,11 @@ impl Browser for ChromeLink {
 
     fn upload<'a>(&'a self, id: u32, tok: &'a str, fp: &'a str, files: &'a [UploadFile]) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            // Chrome reads the files itself (DOM.setFileInputFiles), when the page sends them: `files` are BHAI's
+            // Chrome reads the files itself (DOM.setFileInputFiles), when the page sends them: `files` are PhDeskAI's
             // private copies (made and hashed before the card, checked again after it), never project paths.
             // Windows: `C:\…`, not `\\?\C:\…`, for Chrome.
-            let paths: Vec<String> = files.iter().map(|f| bhai_core::paths::plain(&f.path).to_string_lossy().to_string()).collect();
-            let js = bhai_core::browser::upload_find_js(id, tok, fp);
+            let paths: Vec<String> = files.iter().map(|f| phdeskai_core::paths::plain(&f.path).to_string_lossy().to_string()).collect();
+            let js = phdeskai_core::browser::upload_find_js(id, tok, fp);
             self.request(json!({ "op": "upload", "js": js, "files": paths })).await.map(|_| ())
         })
     }
@@ -547,7 +547,7 @@ const LINUX_BROWSER_DIRS: &[(&str, &str)] = &[
 ];
 
 /// Linux browsers inside a Flatpak or Snap sandbox (relative to the home folder). Their sandbox does not let them
-/// start a program outside it, so BHAI's helper cannot run there.
+/// start a program outside it, so PhDeskAI's helper cannot run there.
 const LINUX_SANDBOXED: &[(&str, &str)] = &[
     ("Google Chrome (Flatpak)", ".var/app/com.google.Chrome"),
     ("Chromium (Flatpak)", ".var/app/org.chromium.Chromium"),
@@ -568,7 +568,7 @@ const WIN_BROWSERS: &[(&str, &str, &str)] = &[
 ];
 
 /// What a Flatpak/Snap-only Linux setup is told.
-pub const SANDBOXED_ONLY: &str = "Your Chrome is installed as a Flatpak or Snap. Its sandbox does not let it start BHAI's helper, so BHAI cannot connect to it. Install Google Chrome from google.com/chrome (the .deb or .rpm), or Chromium/Brave/Edge from their own packages, then press Set up Chrome again.";
+pub const SANDBOXED_ONLY: &str = "Your Chrome is installed as a Flatpak or Snap. Its sandbox does not let it start PhDeskAI's helper, so PhDeskAI cannot connect to it. Install Google Chrome from google.com/chrome (the .deb or .rpm), or Chromium/Brave/Edge from their own packages, then press Set up Chrome again.";
 
 /// The manifest file for one browser folder (macOS / Linux): `<browser folder>/NativeMessagingHosts/<host>.json`.
 fn manifest_file(base: &Path, rel: &str) -> PathBuf {
@@ -585,11 +585,11 @@ fn registry_key(hosts_key: &str) -> String {
     format!(r"{hosts_key}\{HOST_NAME}")
 }
 
-/// The native-messaging host manifest: only BHAI's extension may start the bridge.
+/// The native-messaging host manifest: only PhDeskAI's extension may start the bridge.
 fn host_manifest(bridge: &Path) -> Value {
     json!({
         "name": HOST_NAME,
-        "description": "BHAI for Chrome",
+        "description": "PhDeskAI for Chrome",
         "path": bridge.to_string_lossy(),
         "type": "stdio",
         "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
@@ -607,7 +607,7 @@ fn sandboxed_under(home: &Path) -> Vec<String> {
     LINUX_SANDBOXED.iter().filter(|(_, rel)| home.join(rel).is_dir()).map(|(n, _)| (*n).to_string()).collect()
 }
 
-/// Flatpak/Snap browsers on this Linux computer (they cannot use BHAI's helper). Empty on macOS/Windows.
+/// Flatpak/Snap browsers on this Linux computer (they cannot use PhDeskAI's helper). Empty on macOS/Windows.
 pub fn sandboxed_browsers() -> Vec<String> {
     match (THIS_OS, dirs::home_dir()) {
         (Os::Linux, Some(h)) => sandboxed_under(&h),
@@ -628,7 +628,7 @@ fn write_whole(file: &Path, bytes: &[u8]) -> Result<()> {
 /// Registers the bridge for the extension in each installed Chromium browser. Returns the browsers set up.
 pub fn install_host(bridge: &Path) -> Result<Vec<String>> {
     if !bridge.is_file() {
-        return Err(Error::msg(format!("the Chrome helper is missing from BHAI ({})", bridge.display())));
+        return Err(Error::msg(format!("the Chrome helper is missing from PhDeskAI ({})", bridge.display())));
     }
     // AppImage: the bundled bridge's path changes at every start, so the browsers get a stable copy.
     #[cfg(target_os = "linux")]
@@ -668,7 +668,7 @@ pub fn install_host(bridge: &Path) -> Result<Vec<String>> {
 
 #[cfg(windows)]
 fn install_windows(manifest: &[u8]) -> Result<Vec<String>> {
-    // One manifest file in BHAI's data folder; each browser's registry key points at it.
+    // One manifest file in PhDeskAI's data folder; each browser's registry key points at it.
     let file = link_dir().join("chrome-host").join(format!("{HOST_NAME}.json"));
     write_whole(&file, manifest)?;
     let path = file.to_string_lossy().to_string();
@@ -694,10 +694,10 @@ fn install_windows(_manifest: &[u8]) -> Result<Vec<String>> {
 }
 
 /// Linux AppImage: the app runs from a new /tmp/.mount_XXXX folder every time, so a manifest pointing inside it
-/// breaks after the next start. The bridge is copied to `<data>/chrome-host/bhai-chrome-bridge` (folder 0700,
+/// breaks after the next start. The bridge is copied to `<data>/chrome-host/phdeskai-chrome-bridge` (folder 0700,
 /// file 0755, written whole) and the manifest points there. `create` = on "Set up Chrome"; otherwise (each
 /// start) an existing copy is only refreshed when its bytes differ from the running AppImage's bridge.
-/// Not an AppImage (the .deb's /usr/lib/BHAI path is stable): None.
+/// Not an AppImage (the .deb's /usr/lib/PhDeskAI path is stable): None.
 #[cfg(target_os = "linux")]
 fn appimage_bridge(src: &Path, create: bool) -> std::io::Result<Option<PathBuf>> {
     use std::io::Write;
@@ -706,7 +706,7 @@ fn appimage_bridge(src: &Path, create: bool) -> std::io::Result<Option<PathBuf>>
         return Ok(None);
     }
     let dir = link_dir().join("chrome-host");
-    let dest = dir.join("bhai-chrome-bridge");
+    let dest = dir.join("phdeskai-chrome-bridge");
     if !create && std::fs::symlink_metadata(&dest).is_err() {
         return Ok(None);
     }
@@ -722,7 +722,7 @@ fn appimage_bridge(src: &Path, create: bool) -> std::io::Result<Option<PathBuf>>
         _ => false,
     };
     if !same {
-        let tmp = dir.join(".bhai-chrome-bridge.new");
+        let tmp = dir.join(".phdeskai-chrome-bridge.new");
         let _ = std::fs::remove_file(&tmp);
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o755).open(&tmp)?;
         f.write_all(&new)?;
@@ -838,13 +838,13 @@ mod tests {
     #[test]
     fn manifest_files_per_os() {
         let mac = Path::new("/Users/u/Library/Application Support");
-        assert_eq!(manifest_file(mac, "Google/Chrome"), mac.join("Google").join("Chrome").join("NativeMessagingHosts").join("com.biswashost.bhai.json"));
+        assert_eq!(manifest_file(mac, "Google/Chrome"), mac.join("Google").join("Chrome").join("NativeMessagingHosts").join("io.github.jahidmunshi99.phdeskai.json"));
         let lin = Path::new("/home/u/.config");
         let names: Vec<PathBuf> = LINUX_BROWSER_DIRS.iter().map(|(_, r)| manifest_file(lin, r)).collect();
-        assert!(names.contains(&lin.join("google-chrome").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
-        assert!(names.contains(&lin.join("chromium").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
-        assert!(names.contains(&lin.join("BraveSoftware").join("Brave-Browser").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
-        assert!(names.contains(&lin.join("microsoft-edge").join("NativeMessagingHosts").join("com.biswashost.bhai.json")));
+        assert!(names.contains(&lin.join("google-chrome").join("NativeMessagingHosts").join("io.github.jahidmunshi99.phdeskai.json")));
+        assert!(names.contains(&lin.join("chromium").join("NativeMessagingHosts").join("io.github.jahidmunshi99.phdeskai.json")));
+        assert!(names.contains(&lin.join("BraveSoftware").join("Brave-Browser").join("NativeMessagingHosts").join("io.github.jahidmunshi99.phdeskai.json")));
+        assert!(names.contains(&lin.join("microsoft-edge").join("NativeMessagingHosts").join("io.github.jahidmunshi99.phdeskai.json")));
     }
 
     #[test]
@@ -853,30 +853,30 @@ mod tests {
         assert_eq!(
             keys,
             [
-                r"Software\Google\Chrome\NativeMessagingHosts\com.biswashost.bhai",
-                r"Software\Microsoft\Edge\NativeMessagingHosts\com.biswashost.bhai",
-                r"Software\Chromium\NativeMessagingHosts\com.biswashost.bhai",
-                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.biswashost.bhai",
+                r"Software\Google\Chrome\NativeMessagingHosts\io.github.jahidmunshi99.phdeskai",
+                r"Software\Microsoft\Edge\NativeMessagingHosts\io.github.jahidmunshi99.phdeskai",
+                r"Software\Chromium\NativeMessagingHosts\io.github.jahidmunshi99.phdeskai",
+                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\io.github.jahidmunshi99.phdeskai",
             ]
         );
     }
 
     #[test]
     fn manifest_pins_the_extension() {
-        let m = host_manifest(Path::new("/x/bhai-chrome-bridge"));
+        let m = host_manifest(Path::new("/x/phdeskai-chrome-bridge"));
         assert_eq!(m["name"], HOST_NAME);
         assert_eq!(m["type"], "stdio");
-        assert_eq!(m["path"], "/x/bhai-chrome-bridge");
+        assert_eq!(m["path"], "/x/phdeskai-chrome-bridge");
         assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXTENSION_ID}/")]));
     }
 
     #[test]
     fn pipe_names() {
         let a = pipe_name(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-        assert_eq!(a, r"\\.\pipe\bhai-chrome-0123456789abcdef0123456789abcdef");
+        assert_eq!(a, r"\\.\pipe\phdeskai-chrome-0123456789abcdef0123456789abcdef");
         // Small numbers keep all 32 digits (the bridge accepts exactly 32 lowercase hex digits).
-        assert_eq!(pipe_name(1), r"\\.\pipe\bhai-chrome-00000000000000000000000000000001");
-        assert_eq!(pipe_name(u128::MAX).len(), r"\\.\pipe\bhai-chrome-".len() + 32);
+        assert_eq!(pipe_name(1), r"\\.\pipe\phdeskai-chrome-00000000000000000000000000000001");
+        assert_eq!(pipe_name(u128::MAX).len(), r"\\.\pipe\phdeskai-chrome-".len() + 32);
     }
 
     #[test]
@@ -886,7 +886,7 @@ mod tests {
 
     #[test]
     fn sandboxed_list_reads_home() {
-        let home = std::env::temp_dir().join(format!("bhai-sbx-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("phdeskai-sbx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".var/app/com.google.Chrome")).unwrap();
         std::fs::create_dir_all(home.join("snap/chromium")).unwrap();

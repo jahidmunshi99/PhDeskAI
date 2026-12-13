@@ -1,4 +1,4 @@
-// Mirrors bhai-core/src/model.rs and agent::Event (serde field names).
+// Mirrors phdeskai-core/src/model.rs and agent::Event (serde field names).
 
 export type Mode = "chat" | "work" | "plan";
 export type Role = "user" | "assistant" | "tool";
@@ -15,7 +15,7 @@ export interface ToolRecord {
 export interface Attachment { name: string; text: string }
 export interface Stats { output_tokens: number; prompt_tokens: number; tokens_per_second: number; ms: number }
 
-/** Words BHAI writes over a drawn picture: centre x/y and font height as fractions of the picture, colour #rrggbb. */
+/** Words PhDeskAI writes over a drawn picture: centre x/y and font height as fractions of the picture, colour #rrggbb. */
 export interface TextOverlay { text: string; x: number; y: number; size: number; color: string; shadow: boolean }
 
 export interface Message {
@@ -173,7 +173,7 @@ export interface LiveRun {
   usage: { estimated: number; limit: number; model: string; vision: boolean | null } | null;
   notices: string[];
   progress?: string;
-  /** The app BHAI is acting in right now (Mac app control), for the "BHAI is controlling …" bar. */
+  /** The app PhDeskAI is acting in right now (Mac app control), for the "PhDeskAI is controlling …" bar. */
   control?: string;
   error: string | null;
   running: boolean;
@@ -213,7 +213,7 @@ export interface MemoryItem { scope: MemScope; name: string; description: string
 export interface SkillItem { scope: MemScope; name: string; description: string; body: string; updated: number; off: boolean }
 
 export interface ServerItem { name: string; host: string; port: number; user: string; key: string | null; note: string }
-export interface SshKey { path: string; label: string; public: string | null; bhai: boolean }
+export interface SshKey { path: string; label: string; public: string | null; phdeskai: boolean }
 /** Settings › Mail: an account as the window sees it (never the password). */
 export interface MailAccountView { id: string; name: string; email: string; host: string; port: number; user: string; has_password: boolean }
 /** What the window sends to save one: an empty password keeps the stored one (same server and user only). */
@@ -261,8 +261,8 @@ export interface AgentUsage {
 }
 
 /**
- * The exit code of a command step that ran and ended with a non-zero code: not a failure of BHAI, shown as a
- * quiet grey "exit N". BHAI's own commands carry it in `meta.exit`; a paid AI's command steps may only have it
+ * The exit code of a command step that ran and ended with a non-zero code: not a failure of PhDeskAI, shown as a
+ * quiet grey "exit N". PhDeskAI's own commands carry it in `meta.exit`; a paid AI's command steps may only have it
  * in the output's first line ("Exit code 2", as Claude Code reports it). Null for anything else (refused,
  * crashed, timed out, could not start: those stay red).
  */
@@ -301,7 +301,7 @@ export function picturePaths(t: Pick<ToolRecord, "name" | "summary" | "status">)
   return [...new Set(parts)].slice(0, 4);
 }
 
-/** A skill found by Import… (only its number goes back to BHAI). */
+/** A skill found by Import… (only its number goes back to PhDeskAI). */
 export interface FoundSkill {
   id: number;
   name: string;

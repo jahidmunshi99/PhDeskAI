@@ -4,7 +4,7 @@ export type LimitWindow = { label: string; used_percent: number; resets_at: numb
 export type LimitInfo = { agent: string; windows: LimitWindow[]; as_of: number; note?: string | null };
 export type LimitLevel = "ok" | "warn" | "high";
 
-/** "ok" below 75%, "warn" from 75%, "high" from 90% (same as bhai-core `limits::level`). */
+/** "ok" below 75%, "warn" from 75%, "high" from 90% (same as phdeskai-core `limits::level`). */
 export function limitLevel(used: number): LimitLevel {
   if (!Number.isFinite(used)) return "ok";
   if (used >= 90) return "high";

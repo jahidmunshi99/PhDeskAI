@@ -1,0 +1,56 @@
+[package]
+name = "phdeskai-core"
+description = "PhDeskAI's portable core: storage, project tools, shell, LLM client and agent loop. No Tauri, no UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls"] }
+futures-util = "0.3"
+ignore = "0.4"
+regex = "1"
+similar = "2"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+sha2 = "0.10"
+# Backup encryption (AES-256-GCM + PBKDF2). Already in the build through rustls.
+ring = "0.17"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# Documents: reading PDF / Word / Excel / PowerPoint, writing Word / Excel. Pure Rust, all MIT or MIT/Apache-2.0.
+pdf-extract = "0.12"
+calamine = "0.40"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+docx-rs = "0.4"
+rust_xlsxwriter = "0.105"
+# Scanned PDF pages on Windows/Linux: the page's embedded picture (all already in the build through pdf-extract/image).
+lopdf = { version = "0.42", default-features = false }
+flate2 = "1"
+weezl = "0.1"
+fax = "0.2"
+# Windows: `\\?\C:\x` → `C:\x` for paths shown or handed to programs (a no-op elsewhere).
+dunce = "1"
+# Mail (IMAP over TLS: read, search, save drafts; never send). MIT OR Apache-2.0. TLS = the rustls + ring already in
+# the build through reqwest.
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+mail-parser = "0.11"
+mail-builder = { version = "2", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Time", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
+
+[dev-dependencies]
+tempfile = "3"

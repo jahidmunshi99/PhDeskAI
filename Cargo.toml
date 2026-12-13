@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/bhai-core", "crates/bhai-bridge", "app/src-tauri", "tools/bhai-control-rs"]
+members = ["crates/phdeskai-core", "crates/phdeskai-bridge", "app/src-tauri", "tools/phdeskai-control-rs"]
 
 [workspace.package]
 version = "0.2.22"
 edition = "2021"
 license = "MIT"
-authors = ["BiswasHost"]
-repository = "https://github.com/wpexpertinbd/BHAI"
+authors = ["jahidmunshi99"]
+repository = "https://github.com/jahidmunshi99/PhDeskAI"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

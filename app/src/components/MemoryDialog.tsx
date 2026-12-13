@@ -27,7 +27,7 @@ const KINDS: { v: string; label: string }[] = [
   { v: "reference", label: "Where things are" },
 ];
 
-/** Memory & skills: what BHAI remembers (global or per project) and the user's skills. */
+/** Memory & skills: what PhDeskAI remembers (global or per project) and the user's skills. */
 export function MemoryDialog({ projects, initialProject, initialTab, onClose, onError, onToast }: { projects: Project[]; initialProject: string | null; initialTab?: "memory" | "skills"; onClose: () => void; onError: (m: string) => void; onToast: (m: string) => void }) {
   const [tab, setTab] = useState<Tab>(initialTab ?? "memory");
   // "" = global, else a project id.
@@ -173,8 +173,8 @@ export function MemoryDialog({ projects, initialProject, initialTab, onClose, on
           </button>
           <p className="small muted mem-help">
             {picker.what === "skills"
-              ? `Tick the skills to copy into ${whereName === "All chats" ? "global skills" : whereName}. Only their SKILL.md text is copied. Unticked: skills that drive Claude's own tools (they won't work in BHAI).`
-              : `Tick what to copy into ${whereName === "All chats" ? "global memory" : `${whereName}'s memory`}. Long sections are saved in parts. Memory goes to whichever AI answers in BHAI, so leave out anything private (server addresses, keys).`}
+              ? `Tick the skills to copy into ${whereName === "All chats" ? "global skills" : whereName}. Only their SKILL.md text is copied. Unticked: skills that drive Claude's own tools (they won't work in PhDeskAI).`
+              : `Tick what to copy into ${whereName === "All chats" ? "global memory" : `${whereName}'s memory`}. Long sections are saved in parts. Memory goes to whichever AI answers in PhDeskAI, so leave out anything private (server addresses, keys).`}
           </p>
           <div className="mem-actions">
             <button className="btn sm" onClick={() => setPicker({ ...picker, on: new Set(picker.items.map((i) => i.id)) } as Picker)}>
@@ -200,7 +200,7 @@ export function MemoryDialog({ projects, initialProject, initialTab, onClose, on
                         {"part_count" in it && it.part_count > 1 && <span className="mem-kind">{it.part_count} parts</span>}
                         {"chars" in it && <span className="mem-kind">{it.chars.toLocaleString()} chars</span>}
                         {"private" in it && it.private && (
-                          <span className="mem-kind mem-old" title="Looks like it holds a server address, an ssh login or a key. Memory reaches every AI that answers in BHAI.">
+                          <span className="mem-kind mem-old" title="Looks like it holds a server address, an ssh login or a key. Memory reaches every AI that answers in PhDeskAI.">
                             private?
                           </span>
                         )}
@@ -286,8 +286,8 @@ export function MemoryDialog({ projects, initialProject, initialTab, onClose, on
           </div>
           <p className="small muted mem-help">
             {tab === "memory"
-              ? `What BHAI remembers for ${whereName === "All chats" ? "every chat" : whereName}: how you work, what to do and not do. BHAI saves these itself when you correct it or say "remember…"; you can edit or delete any of them.`
-              : `Reusable instructions for ${whereName === "All chats" ? "every chat" : whereName}. Type /name in a message to use one, or BHAI loads it when the task fits its description. Same SKILL.md format as Claude Code and Codex.`}
+              ? `What PhDeskAI remembers for ${whereName === "All chats" ? "every chat" : whereName}: how you work, what to do and not do. PhDeskAI saves these itself when you correct it or say "remember…"; you can edit or delete any of them.`
+              : `Reusable instructions for ${whereName === "All chats" ? "every chat" : whereName}. Type /name in a message to use one, or PhDeskAI loads it when the task fits its description. Same SKILL.md format as Claude Code and Codex.`}
           </p>
           <div className="mem-actions">
             {tab === "memory" ? (
@@ -313,7 +313,7 @@ export function MemoryDialog({ projects, initialProject, initialTab, onClose, on
           {(tab === "memory" ? mems : skills).length > 0 && (
             <div className="mem-count-row">
               <p className="small muted mem-count">
-                {(tab === "memory" ? mems : skills).filter((x) => !x.off).length} of {(tab === "memory" ? mems : skills).length} in use · untick one to keep it without BHAI using it
+                {(tab === "memory" ? mems : skills).filter((x) => !x.off).length} of {(tab === "memory" ? mems : skills).length} in use · untick one to keep it without PhDeskAI using it
               </p>
               <span className="mem-bulk">
                 {(tab === "memory" ? mems : skills).some((x) => !x.off) ? (

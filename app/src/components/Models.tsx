@@ -266,7 +266,7 @@ export function ModelsDialog({
             </label>
           )}
           <div className="models-list">
-            {repo.choices.length === 0 && <p className="muted">This repository has no GGUF model BHAI can use.</p>}
+            {repo.choices.length === 0 && <p className="muted">This repository has no GGUF model PhDeskAI can use.</p>}
             {repo.choices.map((c) => {
               const f = fit(c.main_size, repo.ram_bytes);
               const have = repo.installed.includes(c.key);

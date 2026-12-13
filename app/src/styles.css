@@ -3,14 +3,14 @@
    NotoSansBengali-v3.011 (unhinted TTF). sha256 Regular 5dceda02816fece18ea6796f474f5d3170f1d862f21b1e809cdc94b1caa4b6ec,
    Bold 2fe8d779e0f19576d1fc11e39f9154b4326a17b693215017dd1f5a8898c3f2c3. Bengali letters only (unicode-range). */
 @font-face {
-  font-family: "BHAI Noto Sans Bengali";
+  font-family: "PhDeskAI Noto Sans Bengali";
   src: url("/fonts/NotoSansBengali-Regular.ttf") format("truetype");
   font-weight: 400;
   font-display: swap;
   unicode-range: U+0951-0952, U+0964-0965, U+0980-09FE, U+200C-200D, U+20B9, U+25CC;
 }
 @font-face {
-  font-family: "BHAI Noto Sans Bengali";
+  font-family: "PhDeskAI Noto Sans Bengali";
   src: url("/fonts/NotoSansBengali-Bold.ttf") format("truetype");
   font-weight: 700;
   font-display: swap;
@@ -861,7 +861,7 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
   .handoff-ask .btn, .file-card-actions .btn { flex: 1 1 auto; justify-content: center; }
 }
 
-/* Mac app control: the "BHAI is controlling …" bar, the risk line on its cards, Settings › Mac app control. */
+/* Mac app control: the "PhDeskAI is controlling …" bar, the risk line on its cards, Settings › Mac app control. */
 .control-bar { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 16px); min-width: 0; box-sizing: border-box; padding: 6px 8px 6px 12px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); font-size: 13px; font-weight: 600; }
 .control-bar-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .control-bar .btn { min-height: 36px; min-width: 64px; flex: none; }
@@ -903,7 +903,7 @@ button.model-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--f
 .mem-kind.mem-old { color: var(--warn, #b26b00); }
 .btn.danger-text { color: var(--bad); }
 
-/* Windows "Take a screenshot": the picture of the screen under BHAI's full-screen window; drag a part. */
+/* Windows "Take a screenshot": the picture of the screen under PhDeskAI's full-screen window; drag a part. */
 .screen-pick { position: fixed; inset: 0; z-index: 100000; cursor: crosshair; background: #000; outline: none; user-select: none; touch-action: none; }
 .screen-pick-img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; filter: brightness(0.7); }
 .screen-pick-rect { position: absolute; border: 2px solid #0d6efd; background: rgba(255, 255, 255, 0.12); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); pointer-events: none; }

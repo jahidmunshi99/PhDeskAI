@@ -8,7 +8,7 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=13.3")
             .flag("-Wall")
-            .compile("bhai_shim");
+            .compile("phdeskai_shim");
         println!("cargo:rustc-link-lib=framework=AppKit");
     }
     tauri_build::build()

@@ -1,34 +1,34 @@
 #Requires -Version 7.2
 <#
-Builds BHAI's bundled engines for Windows x64 (MSVC) and places them where Tauri bundles them:
+Builds PhDeskAI's bundled engines for Windows x64 (MSVC) and places them where Tauri bundles them:
 app\src-tauri\binaries\<name>-x86_64-pc-windows-msvc.exe, plus the DLLs in app\src-tauri\binaries\llama-libs\
-(shipped as resources at the install root, next to bhai.exe and llama-server.exe; see tauri.windows.conf.json).
+(shipped as resources at the install root, next to phdeskai.exe and llama-server.exe; see tauri.windows.conf.json).
 
 Same pinned sources and the same verify-the-commit rule as scripts/build-engine.sh (macOS); pins live in
 scripts\pins.env. GPU: Vulkan.
   - llama-server: llama.cpp's dynamic-backend layout. llama.dll / ggml.dll / ggml-base.dll / mtmd.dll are
     linked; every CPU generation gets its own ggml-cpu-*.dll (best one picked at start); ggml-vulkan.dll is
     only used when it loads. All of them sit next to llama-server.exe (Windows looks there first, and ggml
-    searches the program's folder for backends), so BHAI needs no change on Windows.
+    searches the program's folder for backends), so PhDeskAI needs no change on Windows.
   - whisper-cli, whisper-quantize, sd-cli, tesseract: one static exe each (static CRT; CPU + Vulkan inside
     for the ggml ones; each project vendors its own ggml, so they could not share llama.cpp's DLLs).
   - vulkan-1.dll (Khronos loader, Apache-2.0, built from the pinned source) ships next to them, so the exes
     start even on a PC without a Vulkan driver (VMs, basic display adapter): no GPU found = CPU.
   - The MSVC runtime DLLs (msvcp140*, vcruntime140*) ship app-locally for llama.cpp's DLLs (Microsoft's
     supported "local deployment"): no Visual C++ Redistributable install needed.
-  - bhai-chrome-bridge: Rust.
-  - bhai-control (app control: UI Automation): Rust, tools/bhai-control-rs. bhai-ocr / bhai-pdf are macOS-only
+  - phdeskai-chrome-bridge: Rust.
+  - phdeskai-control (app control: UI Automation): Rust, tools/phdeskai-control-rs. phdeskai-ocr / phdeskai-pdf are macOS-only
     (Windows reads pictures with Rust + tesseract and makes PDFs with Edge/Chrome); tauri.windows.conf.json
     leaves them out.
 
 Needs: Visual Studio 2022+ with the C++ workload, git, cmake >= 3.22, python 3, cargo. Vulkan headers,
-SPIR-V headers, the loader and glslc are built from pinned sources into $env:BHAI_TOOLS_DIR (no SDK installer).
+SPIR-V headers, the loader and glslc are built from pinned sources into $env:PHDESKAI_TOOLS_DIR (no SDK installer).
 
 Environment (all optional):
-  BHAI_BUILD_JOBS  parallel compile jobs (default 4)
-  BHAI_SRC_DIR     where sources are cloned (default <repo>\third_party). MSVC writes source paths into the
+  PHDESKAI_BUILD_JOBS  parallel compile jobs (default 4)
+  PHDESKAI_SRC_DIR     where sources are cloned (default <repo>\third_party). MSVC writes source paths into the
                    programs (asserts); /d1trimfile removes this prefix, and CI also uses a neutral C:\bhsrc.
-  BHAI_TOOLS_DIR   Vulkan build toolchain prefix (default $BHAI_SRC_DIR\vk-toolchain-<triple>)
+  PHDESKAI_TOOLS_DIR   Vulkan build toolchain prefix (default $PHDESKAI_SRC_DIR\vk-toolchain-<triple>)
 #>
 [CmdletBinding()]
 param()
@@ -59,14 +59,14 @@ foreach ($line in Get-Content (Join-Path $Root 'scripts\pins.env')) {
 }
 function Pin([string]$Name) { if (-not $Pins.ContainsKey($Name)) { Fail "pins.env lacks $Name" }; return $Pins[$Name] }
 
-$Jobs = if ($env:BHAI_BUILD_JOBS) { $env:BHAI_BUILD_JOBS } else { '4' }
-if ($Jobs -notmatch '^[0-9]+$') { Fail 'BHAI_BUILD_JOBS must be a number' }
+$Jobs = if ($env:PHDESKAI_BUILD_JOBS) { $env:PHDESKAI_BUILD_JOBS } else { '4' }
+if ($Jobs -notmatch '^[0-9]+$') { Fail 'PHDESKAI_BUILD_JOBS must be a number' }
 $Triple = (& rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
 if ($Triple -ne 'x86_64-pc-windows-msvc') { Fail "unsupported host $Triple (this script builds x86_64-pc-windows-msvc)" }
-$SrcRoot = if ($env:BHAI_SRC_DIR) { $env:BHAI_SRC_DIR } else { Join-Path $Root 'third_party' }
+$SrcRoot = if ($env:PHDESKAI_SRC_DIR) { $env:PHDESKAI_SRC_DIR } else { Join-Path $Root 'third_party' }
 New-Item -ItemType Directory -Force -Path $SrcRoot | Out-Null
 $SrcRoot = (Resolve-Path $SrcRoot).Path.TrimEnd('\')
-$Tools = if ($env:BHAI_TOOLS_DIR) { $env:BHAI_TOOLS_DIR } else { Join-Path $SrcRoot "vk-toolchain-$Triple" }
+$Tools = if ($env:PHDESKAI_TOOLS_DIR) { $env:PHDESKAI_TOOLS_DIR } else { Join-Path $SrcRoot "vk-toolchain-$Triple" }
 New-Item -ItemType Directory -Force -Path $Tools | Out-Null
 $Tools = (Resolve-Path $Tools).Path.TrimEnd('\')
 $Out = Join-Path $Root 'app\src-tauri\binaries'
@@ -123,7 +123,7 @@ $CrtDir = Get-ChildItem (Join-Path $Vs 'VC\Redist\MSVC') -Directory |
     Select-Object -First 1
 if (-not $CrtDir) { Fail 'MSVC CRT redistributable folder (VC\Redist\MSVC\<ver>\x64\Microsoft.VC*.CRT) not found' }
 
-# A shipped program may only need Windows' own DLLs and the ones BHAI ships beside it.
+# A shipped program may only need Windows' own DLLs and the ones PhDeskAI ships beside it.
 $SystemDll = '^(kernel32|advapi32|user32|shell32|ole32|oleaut32|ws2_32|bcrypt|ntdll|shlwapi|gdi32|crypt32|secur32|iphlpapi|dbghelp|psapi|userenv|winmm|version|cfgmgr32|setupapi|ucrtbase|synchronization)\.dll$|^api-ms-win-.+\.dll$'
 function Test-Deps([string]$File, [string]$AlsoAllowed = '^$') {
     $lines = & $DumpBin /nologo /dependents $File
@@ -134,7 +134,7 @@ function Test-Deps([string]$File, [string]$AlsoAllowed = '^$') {
             if ($d -notmatch $SystemDll -and $d -notmatch $AlsoAllowed) { $d }
         }
     }
-    if ($bad) { Fail "$(Split-Path $File -Leaf) needs DLLs BHAI does not ship: $($bad -join ', ')" }
+    if ($bad) { Fail "$(Split-Path $File -Leaf) needs DLLs PhDeskAI does not ship: $($bad -join ', ')" }
 }
 $Shipped = '^(vulkan-1|msvcp140(_\d+|_atomic_wait|_codecvt_ids)?|vcruntime140(_1)?|llama|llama-common|llama-server-impl|ggml|ggml-base|mtmd)\.dll$'
 
@@ -231,24 +231,24 @@ Set-Placed (Find-Built $SB 'sd-cli.exe') (Join-Path $Out "sd-cli-$Triple.exe")
 Test-Deps (Join-Path $Out "sd-cli-$Triple.exe") '^vulkan-1\.dll$'
 Write-Host "images: sd-cli ($(Pin SD_TAG))"
 
-# ---- bhai-chrome-bridge (Chrome native-messaging host): Rust, std only ----
+# ---- phdeskai-chrome-bridge (Chrome native-messaging host): Rust, std only ----
 $oldFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "$oldFlags --remap-path-prefix=$($env:USERPROFILE)=/home --remap-path-prefix=$Root=/build".Trim()
 $env:CARGO_BUILD_JOBS = $Jobs
-Invoke-Native cargo @('build', '--release', '-p', 'bhai-bridge', '--manifest-path', (Join-Path $Root 'Cargo.toml')) -Quiet
+Invoke-Native cargo @('build', '--release', '-p', 'phdeskai-bridge', '--manifest-path', (Join-Path $Root 'Cargo.toml')) -Quiet
 $env:RUSTFLAGS = $oldFlags
 $meta = (& cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $Root 'Cargo.toml')) | ConvertFrom-Json
-Set-Placed (Join-Path $meta.target_directory 'release\bhai-chrome-bridge.exe') (Join-Path $Out "bhai-chrome-bridge-$Triple.exe")
-Write-Host 'chrome: bhai-chrome-bridge'
+Set-Placed (Join-Path $meta.target_directory 'release\phdeskai-chrome-bridge.exe') (Join-Path $Out "phdeskai-chrome-bridge-$Triple.exe")
+Write-Host 'chrome: phdeskai-chrome-bridge'
 
-# ---- bhai-control (app control: UI Automation): Rust ----
+# ---- phdeskai-control (app control: UI Automation): Rust ----
 $oldFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "$oldFlags --remap-path-prefix=$($env:USERPROFILE)=/home --remap-path-prefix=$Root=/build".Trim()
 $env:CARGO_BUILD_JOBS = $Jobs
-Invoke-Native cargo @('build', '--release', '-p', 'bhai-control-rs', '--target', $Triple, '--manifest-path', (Join-Path $Root 'Cargo.toml')) -Quiet
+Invoke-Native cargo @('build', '--release', '-p', 'phdeskai-control-rs', '--target', $Triple, '--manifest-path', (Join-Path $Root 'Cargo.toml')) -Quiet
 $env:RUSTFLAGS = $oldFlags
-Set-Placed (Join-Path $meta.target_directory "$Triple\release\bhai-control.exe") (Join-Path $Out "bhai-control-$Triple.exe")
-Write-Host 'control: bhai-control'
+Set-Placed (Join-Path $meta.target_directory "$Triple\release\phdeskai-control.exe") (Join-Path $Out "phdeskai-control-$Triple.exe")
+Write-Host 'control: phdeskai-control'
 
 # ---- tesseract (text in pictures, Bangla): static Leptonica with no image libraries, no curl/archive ----
 $Tess = Join-Path $SrcRoot 'tesseract'; $Lept = Join-Path $SrcRoot 'leptonica'

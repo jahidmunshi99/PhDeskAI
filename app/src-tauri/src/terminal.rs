@@ -1,6 +1,6 @@
 //! The Terminal panel: the user's own shell (a real PTY) in the project folder. It is the user's terminal,
 //! not the AI's: the model has no tool for it. Output goes to the window as `term-out` events and the newest
-//! part is kept so the panel can redraw after it was hidden. Every shell is ended when BHAI quits.
+//! part is kept so the panel can redraw after it was hidden. Every shell is ended when PhDeskAI quits.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -62,7 +62,7 @@ impl Terminals {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "BHAI");
+        cmd.env("TERM_PROGRAM", "PhDeskAI");
         let child = pair.slave.spawn_command(cmd).map_err(|e| format!("could not start the shell: {e}"))?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;

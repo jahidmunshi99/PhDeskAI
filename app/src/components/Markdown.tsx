@@ -100,7 +100,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 }
 
 export const Markdown = memo(function Markdown({ text: raw }: { text: string }) {
-  // The AI's "suggested next message" line never shows in an answer (BHAI moves it to the message box).
+  // The AI's "suggested next message" line never shows in an answer (PhDeskAI moves it to the message box).
   const text = shownText(raw);
   return (
     <div className="md">

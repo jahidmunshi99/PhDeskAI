@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "BHAI",
+  "productName": "PhDeskAI",
   "version": "0.2.22",
-  "identifier": "com.biswashost.bhai",
+  "identifier": "io.github.jahidmunshi99.phdeskai",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5284",
@@ -46,10 +46,10 @@
       "binaries/whisper-cli",
       "binaries/whisper-quantize",
       "binaries/sd-cli",
-      "binaries/bhai-chrome-bridge",
-      "binaries/bhai-ocr",
-      "binaries/bhai-pdf",
-      "binaries/bhai-control",
+      "binaries/phdeskai-chrome-bridge",
+      "binaries/phdeskai-ocr",
+      "binaries/phdeskai-pdf",
+      "binaries/phdeskai-control",
       "binaries/tesseract"
     ],
     "resources": {
@@ -59,8 +59,8 @@
     },
     "category": "DeveloperTool",
     "shortDescription": "Chat and code with a local AI model.",
-    "longDescription": "BHAI is a desktop chat and coding agent for local AI models: it runs GGUF models itself (llama.cpp built in), or talks to LM Studio, Ollama or any OpenAI-compatible server. Open a project folder, attach screenshots and files, and let the model read, search, edit and run commands \u2014 each change and command asks first, unless you choose a looser permission mode for that chat.",
-    "copyright": "Copyright (c) 2026 BiswasHost",
+    "longDescription": "PhDeskAI is a desktop chat and coding agent for local AI models: it runs GGUF models itself (llama.cpp built in), or talks to LM Studio, Ollama or any OpenAI-compatible server. Open a project folder, attach screenshots and files, and let the model read, search, edit and run commands \u2014 each change and command asks first, unless you choose a looser permission mode for that chat.",
+    "copyright": "Copyright (c) 2026 jahidmunshi99. Based on BHAI by BiswasHost (MIT).",
     "macOS": {
       "minimumSystemVersion": "13.3"
     },
@@ -71,7 +71,7 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "startMenuFolder": "BHAI",
+        "startMenuFolder": "PhDeskAI",
         "installerIcon": "icons/icon.ico",
         "displayLanguageSelector": false,
         "languages": [

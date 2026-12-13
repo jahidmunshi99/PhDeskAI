@@ -38,7 +38,7 @@ interface Props {
   agents: AgentStatus[];
   /** Subscription limits of the paid AIs, when known. */
   limits?: LimitInfo[];
-  /** The other AI answering this chat (null = BHAI's own model). */
+  /** The other AI answering this chat (null = PhDeskAI's own model). */
   chatAgent: ChatAgent | null;
   /** They work in a folder: only chats in a project can use them. */
   inProject: boolean;
@@ -356,7 +356,7 @@ export function ComposerBar(p: Props) {
       {!p.imageMode && p.permission && (
         <PopMenu
           label="Permissions"
-          title={p.inProject ? "What BHAI may do in this project" : "What BHAI may do in this chat"}
+          title={p.inProject ? "What PhDeskAI may do in this project" : "What PhDeskAI may do in this chat"}
           heading="Permissions"
           align="right"
           triggerClass={`pill-btn ${p.permission === "accept" ? "pill-on" : ""}`}

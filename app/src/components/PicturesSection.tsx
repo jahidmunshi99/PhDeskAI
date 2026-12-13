@@ -21,7 +21,7 @@ export function PicturesSection() {
     try {
       await api.setPictureSource(value);
       await load();
-      window.dispatchEvent(new Event("bhai-pictures-changed"));
+      window.dispatchEvent(new Event("phdeskai-pictures-changed"));
     } catch (e) {
       setErr(errText(e));
     }

@@ -112,7 +112,7 @@ export function MailSection({ onError }: { onError: (e: string) => void }) {
                     </button>
                   </>
                 ) : (
-                  <button type="button" className="btn sm" onClick={() => setConfirmDel(a.id)} title="Remove from BHAI (your mailbox is not touched)">
+                  <button type="button" className="btn sm" onClick={() => setConfirmDel(a.id)} title="Remove from PhDeskAI (your mailbox is not touched)">
                     Remove
                   </button>
                 )}
@@ -128,7 +128,7 @@ export function MailSection({ onError }: { onError: (e: string) => void }) {
             <input className="input" type="email" autoComplete="off" value={form.email} placeholder="me@example.com" onChange={(e) => void emailChanged(e.target.value.trim())} />
           </label>
           <label className="field">
-            <span>Name in BHAI</span>
+            <span>Name in PhDeskAI</span>
             <input className="input" value={form.name} placeholder="work, gmail…" onChange={(e) => setForm({ ...form, name: e.target.value })} />
           </label>
           <div className="mail-form-pair">
@@ -156,7 +156,7 @@ export function MailSection({ onError }: { onError: (e: string) => void }) {
               onChange={(e) => setForm({ ...form, password: e.target.value })}
             />
           </label>
-          <p className="muted small">BHAI keeps it in its own private settings file on this computer. Changing the server or user name forgets the old one.</p>
+          <p className="muted small">PhDeskAI keeps it in its own private settings file on this computer. Changing the server or user name forgets the old one.</p>
           <div className="mail-form-actions">
             <button type="button" className="btn" onClick={() => setForm(null)}>
               Cancel

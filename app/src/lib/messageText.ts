@@ -1,6 +1,6 @@
 // What a message's text becomes for copying, reading aloud and the "5 minutes ago" label (no React, no Tauri: testable alone).
 
-/** The AI's "suggested next message" line never shows in an answer (BHAI moves it to the message box). */
+/** The AI's "suggested next message" line never shows in an answer (PhDeskAI moves it to the message box). */
 export const NEXT_LINE = /\s*\[\[next:[^\]\n]*(\]\]?)?\s*$/;
 
 /** A message's Markdown as the user sees it (the hidden "[[next: …]]" line removed). */

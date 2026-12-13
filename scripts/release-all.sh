@@ -17,7 +17,7 @@
 # It never publishes a release and never deletes one.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-REPO="${BHAI_REPO:-wpexpertinbd/BHAI}"
+REPO="${PHDESKAI_REPO:-jahidmunshi99/PhDeskAI}"
 WORKFLOW=release.yml
 die() { echo "release-all: $*" >&2; exit 1; }
 
@@ -28,7 +28,7 @@ KEY="${BH_UPDATE_KEY:-$HOME/.bh-release/update-signing.key}"
 [ -f "$KEY" ] || die "missing $KEY (the update signing key)"
 command -v gh >/dev/null || die "gh (GitHub CLI) is needed"
 
-FILES=("BHAI-$VER-setup.exe" "BHAI-$VER-x86_64.AppImage" "BHAI-$VER-aarch64.AppImage" "bhai_${VER}_amd64.deb" "bhai_${VER}_arm64.deb")
+FILES=("PhDeskAI-$VER-setup.exe" "PhDeskAI-$VER-x86_64.AppImage" "PhDeskAI-$VER-aarch64.AppImage" "phdeskai_${VER}_amd64.deb" "phdeskai_${VER}_arm64.deb")
 
 # ---- the run that built this tag ----
 TAG_SHA=$(gh api "repos/$REPO/commits/$TAG" -q .sha) || die "tag $TAG not found on $REPO"
@@ -56,7 +56,7 @@ trap 'rm -rf "${WORK:?}"' EXIT
 # SHA-256, and GitHub reports the SHA-256 of every draft asset, so the 600 MB of installers never need to come
 # to this Mac. The run's sums must equal the draft's SHA256SUMS asset, and every draft installer's digest must
 # equal its line (draft_matches) - the same bytes the old full download proved.
-gh run download "$RUN" --repo "$REPO" --name bhai-sha256sums --dir "$WORK/artifacts"
+gh run download "$RUN" --repo "$REPO" --name phdeskai-sha256sums --dir "$WORK/artifacts"
 mkdir -p "$WORK/dist"
 hits=$(find "$WORK/artifacts" -type f -name SHA256SUMS)
 [ "$(printf '%s\n' "$hits" | grep -c .)" -eq 1 ] || die "expected one SHA256SUMS in run $RUN's artifacts"
@@ -80,20 +80,20 @@ draft_matches
 echo "==> the draft's five installers match run $RUN's SHA256SUMS"
 
 # ---- sign (the app refuses an installer without a valid signature) ----
-export CARGO_BUILD_JOBS="${BHAI_BUILD_JOBS:-4}"
-(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- sign-sums "$KEY" "$WORK/dist/SHA256SUMS" "$WORK/dist")
+export CARGO_BUILD_JOBS="${PHDESKAI_BUILD_JOBS:-4}"
+(cd "$HERE" && nice -n 10 cargo run -q --release -p phdeskai-core --example release_sign -- sign-sums "$KEY" "$WORK/dist/SHA256SUMS" "$WORK/dist")
 sums_of() { local f; for f in "$@"; do awk -v n="$f" '$2 == n' SHA256SUMS; done; }
-sums_of "BHAI-$VER-setup.exe" > "BHAI-$VER-windows.sha256"
-sums_of "BHAI-$VER-x86_64.AppImage" "bhai_${VER}_amd64.deb" > "BHAI-$VER-linux-x86_64.sha256"
-sums_of "BHAI-$VER-aarch64.AppImage" "bhai_${VER}_arm64.deb" > "BHAI-$VER-linux-aarch64.sha256"
-UPLOAD=("${FILES[@]/%/.sig}" "BHAI-$VER-windows.sha256" "BHAI-$VER-linux-x86_64.sha256" "BHAI-$VER-linux-aarch64.sha256")
+sums_of "PhDeskAI-$VER-setup.exe" > "PhDeskAI-$VER-windows.sha256"
+sums_of "PhDeskAI-$VER-x86_64.AppImage" "phdeskai_${VER}_amd64.deb" > "PhDeskAI-$VER-linux-x86_64.sha256"
+sums_of "PhDeskAI-$VER-aarch64.AppImage" "phdeskai_${VER}_arm64.deb" > "PhDeskAI-$VER-linux-aarch64.sha256"
+UPLOAD=("${FILES[@]/%/.sig}" "PhDeskAI-$VER-windows.sha256" "PhDeskAI-$VER-linux-x86_64.sha256" "PhDeskAI-$VER-linux-aarch64.sha256")
 for f in "${UPLOAD[@]}"; do [ -s "$f" ] || die "$f was not written"; done
 
 # ---- upload (only to a draft, everything checked again right before) ----
 # Each .sig must verify against its SHA256SUMS line, and the draft must still hold those bytes. Together: every
 # .sig uploaded verifies against the draft's asset of the same name. (CI's draft job never replaces an existing
 # asset, so it cannot change after this check; the check after the upload would still catch it.)
-(cd "$HERE" && nice -n 10 cargo run -q --release -p bhai-core --example release_sign -- verify-sums "$WORK/dist/SHA256SUMS" "$WORK/dist") || die "a signature does not match SHA256SUMS; nothing uploaded"
+(cd "$HERE" && nice -n 10 cargo run -q --release -p phdeskai-core --example release_sign -- verify-sums "$WORK/dist/SHA256SUMS" "$WORK/dist") || die "a signature does not match SHA256SUMS; nothing uploaded"
 draft_matches
 is_draft || die "$TAG stopped being a draft; nothing uploaded"
 gh release upload "$TAG" --repo "$REPO" --clobber "${UPLOAD[@]}"
@@ -105,7 +105,7 @@ cat <<EOF
 
 Left to do (by hand; this script never publishes or deletes):
   1. macOS: scripts/build-engine.sh && scripts/release-macos.sh, then
-     gh release upload $TAG --repo $REPO dist/BHAI-$VER.pkg dist/BHAI-$VER.dmg dist/BHAI-$VER.pkg.sig dist/BHAI-$VER.dmg.sig dist/BHAI-$VER.sha256
+     gh release upload $TAG --repo $REPO dist/PhDeskAI-$VER.pkg dist/PhDeskAI-$VER.dmg dist/PhDeskAI-$VER.pkg.sig dist/PhDeskAI-$VER.dmg.sig dist/PhDeskAI-$VER.sha256
   2. Read the draft's title and notes on GitHub, then publish it there yourself.
   3. After the new release is published and checked: delete the previous release + tag (family convention).
 EOF

@@ -1,17 +1,17 @@
-// BHAI for Chrome: lets the local BHAI app drive tabs of its own (in a blue "BHAI" tab group): the tab it opened,
-// and tabs those pages opened. It never reads or touches any other tab. BHAI asks the user before new sites,
+// PhDeskAI for Chrome: lets the local PhDeskAI app drive tabs of its own (in a blue "PhDeskAI" tab group): the tab it opened,
+// and tabs those pages opened. It never reads or touches any other tab. PhDeskAI asks the user before new sites,
 // clicks, typing and uploads; pressing "Cancel" on Chrome's debugging bar stops it until the user clicks the
 // extension icon.
 
-const HOST = "com.biswashost.bhai";
+const HOST = "io.github.jahidmunshi99.phdeskai";
 const LOAD_TIMEOUT_MS = 20000;
 const MAX_TABS = 12;
 
 let port = null;
 let initJs = "";
-// The tab BHAI works in now, and every tab BHAI may use (opened by BHAI or by one of its pages).
+// The tab PhDeskAI works in now, and every tab PhDeskAI may use (opened by PhDeskAI or by one of its pages).
 let tabId = null;
-const bhaiTabs = new Set();
+const phdeskaiTabs = new Set();
 const attachedTabs = new Set();
 let groupId = null;
 let paused = false;
@@ -19,20 +19,20 @@ const loadingTabs = new Set();
 const mainFrames = new Map();
 let loadWaiters = [];
 // Dialogs (confirm / prompt / leave-page) waiting for an answer, per tab; and callbacks for "one just opened".
-// Each opening gets its own number: BHAI's approval is for that very opening in that tab, never for a later
+// Each opening gets its own number: PhDeskAI's approval is for that very opening in that tab, never for a later
 // dialog that happens to have the same words.
 const dialogs = new Map();
 const dialogWaiters = new Set();
 let dialogSeq = Math.floor(Math.random() * 1e9);
-// BHAI's page guard, and every script of BHAI's that relies on it, runs in a world of its own in the page
+// PhDeskAI's page guard, and every script of PhDeskAI's that relies on it, runs in a world of its own in the page
 // (same page and elements, separate JavaScript objects). The page's scripts cannot see, replace or imitate
-// anything there, no matter when BHAI came to the tab (a tab another page opened may have run that page's
+// anything there, no matter when PhDeskAI came to the tab (a tab another page opened may have run that page's
 // scripts first). Per tab: the page (loader) the world belongs to and Chrome's id for it.
-const WORLD = "bhai";
+const WORLD = "phdeskai";
 const worlds = new Map();
-// Things to tell BHAI with the next answer (a new tab, a message the page showed).
+// Things to tell PhDeskAI with the next answer (a new tab, a message the page showed).
 let notes = [];
-// Requests run one at a time, in order; BHAI can withdraw one that has not started ("cancel").
+// Requests run one at a time, in order; PhDeskAI can withdraw one that has not started ("cancel").
 let queue = [];
 let busy = false;
 const cancelled = new Set();
@@ -50,7 +50,7 @@ function note(t) {
   if (notes.length < 20) notes.push(String(t).slice(0, 400));
 }
 
-// ---------- connection to BHAI ----------
+// ---------- connection to PhDeskAI ----------
 
 async function connect() {
   await ready;
@@ -63,12 +63,12 @@ async function connect() {
   }
   port.onMessage.addListener((m) => void onMessage(m));
   port.onDisconnect.addListener(() => {
-    // Reading lastError marks it handled: "Native host has exited" only means BHAI is not running (or quit);
+    // Reading lastError marks it handled: "Native host has exited" only means PhDeskAI is not running (or quit);
     // we connect again on the next alarm.
     void chrome.runtime.lastError;
     port = null;
     queue = [];
-    // BHAI went away: let go of the tabs (removes Chrome's debugging bar).
+    // PhDeskAI went away: let go of the tabs (removes Chrome's debugging bar).
     void detachAll();
     badge();
   });
@@ -87,7 +87,7 @@ function send(m) {
   try {
     port?.postMessage(m);
   } catch {
-    /* BHAI went away */
+    /* PhDeskAI went away */
   }
 }
 
@@ -95,12 +95,12 @@ function badge() {
   const on = !!port && !paused;
   chrome.action.setBadgeText({ text: paused ? "off" : on ? "" : "…" });
   chrome.action.setBadgeBackgroundColor({ color: paused ? "#d33" : "#0d6efd" });
-  chrome.action.setTitle({ title: paused ? "BHAI for Chrome: stopped. Click to allow BHAI again." : on ? "BHAI for Chrome: connected" : "BHAI for Chrome: waiting for the BHAI app" });
+  chrome.action.setTitle({ title: paused ? "PhDeskAI for Chrome: stopped. Click to allow PhDeskAI again." : on ? "PhDeskAI for Chrome: connected" : "PhDeskAI for Chrome: waiting for the PhDeskAI app" });
 }
 
 async function onMessage(m) {
   if (!m || typeof m !== "object") return;
-  if (m.ev === "offline") return; // the helper found no BHAI; we try again on the next alarm
+  if (m.ev === "offline") return; // the helper found no PhDeskAI; we try again on the next alarm
   if (m.op === "init") {
     initJs = typeof m.js === "string" ? m.js : "";
     return;
@@ -142,14 +142,14 @@ async function detachAll() {
 }
 
 function checkPaused() {
-  if (paused) throw new Error("You stopped BHAI in Chrome. Click the BHAI extension icon to allow it again.");
+  if (paused) throw new Error("You stopped PhDeskAI in Chrome. Click the PhDeskAI extension icon to allow it again.");
 }
 
 function currentDialog() {
   return tabId != null ? dialogs.get(tabId) || null : null;
 }
 
-// Resolves when a dialog opens in BHAI's tab: an action that opened one ends there (the page is blocked until
+// Resolves when a dialog opens in PhDeskAI's tab: an action that opened one ends there (the page is blocked until
 // the dialog is answered, so Chrome would not finish the action's own command).
 const DIALOG = Symbol("dialog");
 function raceDialog(promise, ctx) {
@@ -208,7 +208,7 @@ async function reply(m) {
   send(m);
 }
 
-// ---------- BHAI's tabs ----------
+// ---------- PhDeskAI's tabs ----------
 
 async function currentUrl() {
   if (tabId == null) return "";
@@ -230,16 +230,16 @@ async function addToGroup(id) {
       }
     }
     groupId = await chrome.tabs.group({ tabIds: [id] });
-    await chrome.tabGroups.update(groupId, { title: "BHAI", color: "blue" });
+    await chrome.tabGroups.update(groupId, { title: "PhDeskAI", color: "blue" });
   } catch {
     /* tab groups are optional */
   }
 }
 
 async function makeTab() {
-  if (bhaiTabs.size >= MAX_TABS) throw new Error(`BHAI has ${MAX_TABS} tabs open; close one first (browser_tabs close).`);
+  if (phdeskaiTabs.size >= MAX_TABS) throw new Error(`PhDeskAI has ${MAX_TABS} tabs open; close one first (browser_tabs close).`);
   const tab = await chrome.tabs.create({ url: "about:blank", active: true });
-  bhaiTabs.add(tab.id);
+  phdeskaiTabs.add(tab.id);
   tabId = tab.id;
   await addToGroup(tab.id);
 }
@@ -257,26 +257,26 @@ async function attach(id) {
     mainFrames.delete(id);
   }
   // In the page's own world this copy only keeps the console log for browser_console (it starts before the
-  // page's scripts on every later load). Nothing trusts it: the guard that decides runs in BHAI's world.
+  // page's scripts on every later load). Nothing trusts it: the guard that decides runs in PhDeskAI's world.
   if (initJs) await cdpTo(id, "Page.addScriptToEvaluateOnNewDocument", { source: initJs });
 }
 
-// Chrome's id for BHAI's world in the page a tab shows now (made on first use; a new page gets a new one).
+// Chrome's id for PhDeskAI's world in the page a tab shows now (made on first use; a new page gets a new one).
 async function worldOf(id) {
   const frame = (await cdpTo(id, "Page.getFrameTree")).frameTree.frame;
   mainFrames.set(id, frame.id);
   const have = worlds.get(id);
   if (have && frame.loaderId && have.loaderId === frame.loaderId) return have.ctx;
   const r = await cdpTo(id, "Page.createIsolatedWorld", { frameId: frame.id, worldName: WORLD });
-  if (typeof r?.executionContextId !== "number") throw new Error("Chrome gave BHAI no place of its own to run in on this page");
+  if (typeof r?.executionContextId !== "number") throw new Error("Chrome gave PhDeskAI no place of its own to run in on this page");
   worlds.set(id, { loaderId: frame.loaderId, ctx: r.executionContextId });
   return r.executionContextId;
 }
 
-// Runs one of BHAI's scripts in BHAI's world of the current tab. The page guard comes first in the same
+// Runs one of PhDeskAI's scripts in PhDeskAI's world of the current tab. The page guard comes first in the same
 // script (it installs itself once per page), so the script never meets a guard the page made.
 async function inWorld(js, opts) {
-  if (!initJs) throw new Error("BHAI's page guard has not arrived yet; try again in a moment");
+  if (!initJs) throw new Error("PhDeskAI's page guard has not arrived yet; try again in a moment");
   const id = tabId;
   for (let attempt = 0; ; attempt++) {
     const contextId = await worldOf(id);
@@ -312,12 +312,12 @@ async function ensureTab(create) {
 }
 
 // A page that was already open (a tab a link opened) has no console log keeper in its own world yet: start
-// one now, so browser_console has the messages from here on. Only that: nothing BHAI decides uses this copy
-// (the page could have put its own there first); the guard that decides runs in BHAI's world (`inWorld`).
+// one now, so browser_console has the messages from here on. Only that: nothing PhDeskAI decides uses this copy
+// (the page could have put its own there first); the guard that decides runs in PhDeskAI's world (`inWorld`).
 async function watchConsoleNow() {
   if (!initJs) return;
   try {
-    const r = await Promise.race([cdp("Runtime.evaluate", { expression: "typeof window.__bhai", returnByValue: true }), sleep(3000).then(() => null)]);
+    const r = await Promise.race([cdp("Runtime.evaluate", { expression: "typeof window.__phdeskai", returnByValue: true }), sleep(3000).then(() => null)]);
     if (r && r.result?.value === "undefined") await Promise.race([cdp("Runtime.evaluate", { expression: initJs }), sleep(3000)]);
   } catch {
     /* the next load installs it */
@@ -325,22 +325,22 @@ async function watchConsoleNow() {
 }
 
 function forget(id) {
-  bhaiTabs.delete(id);
+  phdeskaiTabs.delete(id);
   attachedTabs.delete(id);
   loadingTabs.delete(id);
   mainFrames.delete(id);
   dialogs.delete(id);
   worlds.delete(id);
   if (id === tabId) {
-    // Work on in another BHAI tab, if there is one.
-    const rest = [...bhaiTabs];
+    // Work on in another PhDeskAI tab, if there is one.
+    const rest = [...phdeskaiTabs];
     tabId = rest.length ? rest[rest.length - 1] : null;
   }
 }
 
 async function listTabs() {
   const out = [];
-  for (const id of [...bhaiTabs]) {
+  for (const id of [...phdeskaiTabs]) {
     try {
       const t = await chrome.tabs.get(id);
       out.push({ id, url: t.url || t.pendingUrl || "", title: t.title || "", current: id === tabId });
@@ -353,7 +353,7 @@ async function listTabs() {
 
 async function switchTab(raw) {
   const id = Number(raw);
-  if (!bhaiTabs.has(id)) throw new Error("That is not one of BHAI's tabs (browser_tabs list shows them).");
+  if (!phdeskaiTabs.has(id)) throw new Error("That is not one of PhDeskAI's tabs (browser_tabs list shows them).");
   await chrome.tabs.get(id);
   tabId = id;
   await ensureTab(false);
@@ -363,7 +363,7 @@ async function switchTab(raw) {
 
 async function closeTab(raw) {
   const id = Number(raw);
-  if (!bhaiTabs.has(id)) throw new Error("That is not one of BHAI's tabs (browser_tabs list shows them).");
+  if (!phdeskaiTabs.has(id)) throw new Error("That is not one of PhDeskAI's tabs (browser_tabs list shows them).");
   try {
     await chrome.tabs.remove(id);
   } catch {
@@ -431,8 +431,8 @@ async function back() {
 }
 
 // `quick`: a look-only check (no waiting for a page load afterwards), so it can run right before an action.
-// `page`: run where the page's own scripts run (BHAI asks for that only for the user's approved browser_eval
-// code and for the console log); everything else runs in BHAI's world, with the page guard.
+// `page`: run where the page's own scripts run (PhDeskAI asks for that only for the user's approved browser_eval
+// code and for the console log); everything else runs in PhDeskAI's world, with the page guard.
 async function evaluate(js, quick = false, page = false) {
   await ensureTab(false);
   // No synthetic user gesture: a page's own code that runs during a read must not gain popup/gesture powers.
@@ -449,7 +449,7 @@ async function evaluate(js, quick = false, page = false) {
   return r.result?.value ?? null;
 }
 
-// browser_resize: a phone / tablet / custom size and light or dark colours, in the BHAI tab only (DevTools
+// browser_resize: a phone / tablet / custom size and light or dark colours, in the PhDeskAI tab only (DevTools
 // emulation; nothing else in Chrome changes). No width = Chrome's own size; no scheme = the system's.
 async function setView(m) {
   await ensureTab(false);
@@ -468,8 +468,8 @@ async function setView(m) {
   return null;
 }
 
-// A picture of the visible part of the BHAI tab (JPEG, base64). A tab Chrome is not drawing (another tab in
-// front) cannot be captured: then the BHAI tab is brought to the front once and captured again.
+// A picture of the visible part of the PhDeskAI tab (JPEG, base64). A tab Chrome is not drawing (another tab in
+// front) cannot be captured: then the PhDeskAI tab is brought to the front once and captured again.
 async function screenshot() {
   await ensureTab(false);
   const shot = () =>
@@ -487,7 +487,7 @@ async function screenshot() {
     await sleep(400);
     data = (await shot()).data;
   }
-  // The CSS size of the area the picture shows (BHAI turns screenshot pixels into click spots with it).
+  // The CSS size of the area the picture shows (PhDeskAI turns screenshot pixels into click spots with it).
   let w = null, h = null;
   try {
     const lm = await cdp("Page.getLayoutMetrics");
@@ -497,10 +497,10 @@ async function screenshot() {
   return { data, w, h };
 }
 
-// Right before typing: the focused field must not be a password/token/card field (BHAI's page guard decides,
-// in BHAI's world, which the page cannot reach) and must be the very field approved.
+// Right before typing: the focused field must not be a password/token/card field (PhDeskAI's page guard decides,
+// in PhDeskAI's world, which the page cannot reach) and must be the very field approved.
 async function guardFocus(fid) {
-  const expr = `(function(){var K=window.__bhai;return !!(K&&K.guard&&K.guard(${JSON.stringify(String(fid || ""))}));})()`;
+  const expr = `(function(){var K=window.__phdeskai;return !!(K&&K.guard&&K.guard(${JSON.stringify(String(fid || ""))}));})()`;
   const r = await inWorld(expr, { returnByValue: true });
   if (r.result?.value !== true) throw new Error("the focused field changed or is a password field: nothing was typed");
 }
@@ -557,7 +557,7 @@ async function input(m, ctx) {
       code = /[a-z]/i.test(name) ? "Key" + name.toUpperCase() : /[0-9]/.test(name) ? "Digit" + name : "";
     }
     if (!k) throw new Error("unknown key");
-    // Deleting text only on a field BHAI may type into.
+    // Deleting text only on a field PhDeskAI may type into.
     if ((name === "Backspace" || name === "Delete") && !(mods & 7)) await guardFocus("");
     const commands = [];
     if (MAC && (mods & 4) && !(mods & 3)) {
@@ -610,8 +610,8 @@ async function drag(x, y, tx, ty, mouse, step) {
   }
 }
 
-// Files into a file field: `js` (from BHAI, run in BHAI's world) finds the approved field and returns it;
-// Chrome reads the files, which are BHAI's own private copies of what the user approved.
+// Files into a file field: `js` (from PhDeskAI, run in PhDeskAI's world) finds the approved field and returns it;
+// Chrome reads the files, which are PhDeskAI's own private copies of what the user approved.
 async function upload(m) {
   await ensureTab(false);
   const files = Array.isArray(m.files) ? m.files.map(String) : [];
@@ -634,7 +634,7 @@ async function upload(m) {
 }
 
 // Answers the dialog the user approved: that very opening (its number), in the tab it opened in, which must
-// be the tab BHAI works in now. A different one (another tab's, or a later one with the same words) is not
+// be the tab PhDeskAI works in now. A different one (another tab's, or a later one with the same words) is not
 // answered.
 async function answerDialog(m) {
   const d = currentDialog();
@@ -652,8 +652,8 @@ async function answerDialog(m) {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const id = source.tabId;
-  if (!bhaiTabs.has(id)) return;
-  // Only the top page counts (an iframe loading later must not stall BHAI).
+  if (!phdeskaiTabs.has(id)) return;
+  // Only the top page counts (an iframe loading later must not stall PhDeskAI).
   if (method === "Page.frameNavigated" && params?.frame && !params.frame.parentId) mainFrames.set(id, params.frame.id);
   if (method === "Page.frameStartedLoading" && mainFrames.get(id) && params?.frameId === mainFrames.get(id)) loadingTabs.add(id);
   if (method === "Page.loadEventFired") {
@@ -664,7 +664,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     const d = { type: String(params?.type || ""), message: String(params?.message || "").slice(0, 2000), defaultPrompt: String(params?.defaultPrompt || "").slice(0, 500), url: String(params?.url || "").slice(0, 2000), id: ++dialogSeq, tab: id };
     if (d.type === "alert") {
       // A plain message: closed at once (nothing to decide) and reported.
-      note(`The page showed a message (alert), which BHAI closed: «${d.message.slice(0, 300)}»`);
+      note(`The page showed a message (alert), which PhDeskAI closed: «${d.message.slice(0, 300)}»`);
       void cdpTo(id, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
       return;
     }
@@ -680,7 +680,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
-  if (!bhaiTabs.has(source.tabId)) return;
+  if (!phdeskaiTabs.has(source.tabId)) return;
   attachedTabs.delete(source.tabId);
   // "Cancel" on Chrome's bar is the user saying stop: respect it until they click the icon.
   if (reason === "canceled_by_user") {
@@ -693,19 +693,19 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
-// A tab one of BHAI's pages opened (a link with target=_blank, window.open) becomes one of BHAI's tabs.
+// A tab one of PhDeskAI's pages opened (a link with target=_blank, window.open) becomes one of PhDeskAI's tabs.
 chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.openerTabId == null || !bhaiTabs.has(tab.openerTabId) || bhaiTabs.size >= MAX_TABS || paused || !port) return;
-  bhaiTabs.add(tab.id);
+  if (tab.openerTabId == null || !phdeskaiTabs.has(tab.openerTabId) || phdeskaiTabs.size >= MAX_TABS || paused || !port) return;
+  phdeskaiTabs.add(tab.id);
   void addToGroup(tab.id);
-  // Attached right away, so the new page's console log is kept from its start (best effort). BHAI's page
-  // guard does not depend on this timing: it runs in BHAI's own world of the page (see `inWorld`).
+  // Attached right away, so the new page's console log is kept from its start (best effort). PhDeskAI's page
+  // guard does not depend on this timing: it runs in PhDeskAI's own world of the page (see `inWorld`).
   void attach(tab.id).catch(() => {});
-  note(`The page opened a new tab (#${tab.id}) at ${String(tab.pendingUrl || tab.url || "").slice(0, 300)}; it is one of BHAI's tabs: browser_tabs switch to work in it.`);
+  note(`The page opened a new tab (#${tab.id}) at ${String(tab.pendingUrl || tab.url || "").slice(0, 300)}; it is one of PhDeskAI's tabs: browser_tabs switch to work in it.`);
 });
 
 chrome.tabs.onRemoved.addListener((id) => {
-  if (!bhaiTabs.has(id)) return;
+  if (!phdeskaiTabs.has(id)) return;
   const was = id === tabId;
   forget(id);
   if (was) void currentUrl().then((url) => send({ ev: "state", url, dialog: currentDialog() }));
@@ -725,8 +725,8 @@ chrome.action.onClicked.addListener(async () => {
 });
 chrome.runtime.onStartup.addListener(() => void connect());
 chrome.runtime.onInstalled.addListener(() => void connect());
-chrome.alarms.create("bhai-connect", { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener((a) => a.name === "bhai-connect" && void connect());
+chrome.alarms.create("phdeskai-connect", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((a) => a.name === "phdeskai-connect" && void connect());
 void ready.then(() => {
   badge();
   void connect();

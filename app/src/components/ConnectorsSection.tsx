@@ -18,7 +18,7 @@ const toPairs = (text: string): [string, string][] =>
       return (i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1)]) as [string, string];
     });
 
-/** Settings › Connectors: the user's MCP servers. Local = a program BHAI starts; online = an address (sign in in the
+/** Settings › Connectors: the user's MCP servers. Local = a program PhDeskAI starts; online = an address (sign in in the
  *  browser). Switch each on/off, and each tool. Values of environment variables and headers are write-only. */
 export function ConnectorsSection({ onError }: { onError: (e: string) => void }) {
   const [list, setList] = useState<McpServer[] | null>(null);
@@ -251,7 +251,7 @@ export function ConnectorsSection({ onError }: { onError: (e: string) => void })
               </span>
             </label>
           ))}
-          <p className="muted small">Added ones start switched off: turn each on when you want the AI to use it. Their keys and settings are copied into BHAI.</p>
+          <p className="muted small">Added ones start switched off: turn each on when you want the AI to use it. Their keys and settings are copied into PhDeskAI.</p>
           <div className="mail-form-actions">
             <button type="button" className="btn" onClick={() => setScan(null)}>
               Cancel

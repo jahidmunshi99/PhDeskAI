@@ -31,8 +31,8 @@ import { handoffAsk, handoffRewind } from "./lib/handoff";
 import { ComposerBar, modeOf, type Permission } from "./components/ComposerBar";
 import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/Dialogs";
 
-/** Must match bhai_core::mac::CONTROL_PROGRESS. */
-const CONTROL_PROGRESS = "BHAI is controlling ";
+/** Must match phdeskai_core::mac::CONTROL_PROGRESS. */
+const CONTROL_PROGRESS = "PhDeskAI is controlling ";
 /** "Loading the model…" and "Loading the model with picture support…": progress lines, gone once the model answers. */
 const WAITING = "Waiting for the server's rate limit";
 const isLoadingNotice = (n: string) => n.startsWith("Loading the model") || n.startsWith(WAITING);
@@ -63,8 +63,8 @@ export default function App() {
     const load = () => void api.imageModel().then(setImageModel).catch(() => {});
     load();
     // Settings › Pictures changed where pictures are made.
-    window.addEventListener("bhai-pictures-changed", load);
-    return () => window.removeEventListener("bhai-pictures-changed", load);
+    window.addEventListener("phdeskai-pictures-changed", load);
+    return () => window.removeEventListener("phdeskai-pictures-changed", load);
   }, []);
   // Claude Code / Codex for the model menu: only the installed, signed-in ones the user did not hide.
   const [agentList, setAgentList] = useState<AgentStatus[]>([]);
@@ -77,14 +77,14 @@ export default function App() {
   }, []);
   useEffect(refreshAgents, [refreshAgents]);
   // Sidebar on wide windows: expanded unless the user collapsed it (remembered).
-  const [sideCollapsed, setSideCollapsed] = useState(() => localStorage.getItem("bhai.sidebar") === "collapsed");
+  const [sideCollapsed, setSideCollapsed] = useState(() => localStorage.getItem("phdeskai.sidebar") === "collapsed");
   // Panel widths (drag the edges), remembered on this computer.
   const savedW = (k: string, d: number) => {
     const n = Number(localStorage.getItem(k));
     return Number.isFinite(n) && n > 0 ? n : d;
   };
-  const [sideW, setSideW] = useState(() => savedW("bhai.sideW", 270));
-  const [browserW, setBrowserW] = useState(() => savedW("bhai.browserW", 560));
+  const [sideW, setSideW] = useState(() => savedW("phdeskai.sideW", 270));
+  const [browserW, setBrowserW] = useState(() => savedW("phdeskai.browserW", 560));
   const [resizing, setResizing] = useState(false);
   const [winW, setWinW] = useState(() => window.innerWidth);
   const [winH, setWinH] = useState(() => window.innerHeight);
@@ -96,22 +96,22 @@ export default function App() {
     window.addEventListener("resize", on);
     return () => window.removeEventListener("resize", on);
   }, []);
-  useEffect(() => localStorage.setItem("bhai.sideW", String(sideW)), [sideW]);
-  useEffect(() => localStorage.setItem("bhai.browserW", String(browserW)), [browserW]);
+  useEffect(() => localStorage.setItem("phdeskai.sideW", String(sideW)), [sideW]);
+  useEffect(() => localStorage.setItem("phdeskai.browserW", String(browserW)), [browserW]);
   // Where the side panel sits (browser menu › Move to…), its height at the bottom, and Expand (fills the window).
   const [panelPos, setPanelPos] = useState<PanelPos>(() => {
-    const p = localStorage.getItem("bhai.panelPos");
+    const p = localStorage.getItem("phdeskai.panelPos");
     return p === "left" || p === "bottom" ? p : "right";
   });
-  const [browserH, setBrowserH] = useState(() => savedW("bhai.browserH", 360));
+  const [browserH, setBrowserH] = useState(() => savedW("phdeskai.browserH", 360));
   const [expanded, setExpanded] = useState(false);
   const expandedRef = useRef(false);
   expandedRef.current = expanded;
-  useEffect(() => localStorage.setItem("bhai.panelPos", panelPos), [panelPos]);
-  useEffect(() => localStorage.setItem("bhai.browserH", String(browserH)), [browserH]);
+  useEffect(() => localStorage.setItem("phdeskai.panelPos", panelPos), [panelPos]);
+  useEffect(() => localStorage.setItem("phdeskai.browserH", String(browserH)), [browserH]);
   const toggleSide = () =>
     setSideCollapsed((c) => {
-      localStorage.setItem("bhai.sidebar", c ? "expanded" : "collapsed");
+      localStorage.setItem("phdeskai.sidebar", c ? "expanded" : "collapsed");
       return !c;
     });
   const [settings, setSettings] = useState<SettingsView | null>(null);
@@ -133,12 +133,12 @@ export default function App() {
   // The right side panel: one of the panels, the panel list ("menu"), or hidden.
   const [panel, setPanelRaw] = useState<PanelKind | "menu" | null>(null);
   const setPanel = useCallback((p: PanelKind | "menu" | null) => {
-    if (p && p !== "menu") localStorage.setItem("bhai.panel", p);
+    if (p && p !== "menu") localStorage.setItem("phdeskai.panel", p);
     setPanelRaw(p);
   }, []);
-  // Bumped to remount the terminal panel so it shows a terminal BHAI just opened (e.g. "Sign in…").
+  // Bumped to remount the terminal panel so it shows a terminal PhDeskAI just opened (e.g. "Sign in…").
   const [termKey, setTermKey] = useState(0);
-  const lastPanel = () => (localStorage.getItem("bhai.panel") as PanelKind | null) ?? "menu";
+  const lastPanel = () => (localStorage.getItem("phdeskai.panel") as PanelKind | null) ?? "menu";
   const browserOpen = panel !== null;
   // The side chat shown in the panel (a chat of its own, kept beside the current one).
   const [side, setSide] = useState<Chat | null>(null);
@@ -274,7 +274,7 @@ export default function App() {
           else patchLive(chatId, (r) => ({ ...r, notices: [...r.notices, e.text] }));
           break;
         case "progress":
-          // "BHAI is controlling <app>" starts the control bar; the next progress line (empty) ends it.
+          // "PhDeskAI is controlling <app>" starts the control bar; the next progress line (empty) ends it.
           if (e.text.startsWith(CONTROL_PROGRESS)) patchLive(chatId, (r) => ({ ...r, control: e.text.slice(CONTROL_PROGRESS.length) }));
           else patchLive(chatId, (r) => ({ ...r, progress: e.text, control: undefined }));
           break;
@@ -360,7 +360,7 @@ export default function App() {
         e.preventDefault();
         setPanelRaw((o) => {
           if (o === pk) return null;
-          localStorage.setItem("bhai.panel", pk);
+          localStorage.setItem("phdeskai.panel", pk);
           return pk;
         });
       }
@@ -494,7 +494,7 @@ export default function App() {
   const NO_CHAT = "0".repeat(32);
   async function newSide(fresh: boolean) {
     const owner = chat?.id ?? NO_CHAT;
-    const key = `bhai.side.${owner}`;
+    const key = `phdeskai.side.${owner}`;
     try {
       let c: Chat | null = null;
       const saved = fresh ? null : localStorage.getItem(key);
@@ -552,7 +552,7 @@ export default function App() {
     }
     try {
       const full = await api.getChat(c.id);
-      localStorage.setItem(`bhai.side.${chat?.id ?? NO_CHAT}`, full.id);
+      localStorage.setItem(`phdeskai.side.${chat?.id ?? NO_CHAT}`, full.id);
       sideId.current = full.id;
       setSide(full);
       setDrawer(false);
@@ -918,8 +918,8 @@ export default function App() {
           kind: "confirm",
           title: "Bypass permissions?",
           text: chat.project_id
-            ? "In this chat BHAI will run every edit and every command without asking, even risky ones (deleting files, sudo, git push, database drops), and read websites without asking. Browser sites, clicks and typing still ask. Use it only in a project you can restore."
-            : "In this chat BHAI will read websites without asking. Browser sites, app clicks and typing still ask.",
+            ? "In this chat PhDeskAI will run every edit and every command without asking, even risky ones (deleting files, sudo, git push, database drops), and read websites without asking. Browser sites, clicks and typing still ask. Use it only in a project you can restore."
+            : "In this chat PhDeskAI will read websites without asking. Browser sites, app clicks and typing still ask.",
           action: "Bypass",
           danger: true,
           onYes: () => void apply().catch((e) => showError(errText(e))),
@@ -938,7 +938,7 @@ export default function App() {
     try {
       const { has_api_key: _k, has_brave_key: _b, ...rest } = settings;
       setSettings(await api.saveSettings({ ...rest, api_key: null, brave_key: null, handoff_ask: false }));
-      showError("Handoff note: BHAI won't ask any more. Type /handoff or “update handoff” when you want it (Settings › Answers turns asking back on).");
+      showError("Handoff note: PhDeskAI won't ask any more. Type /handoff or “update handoff” when you want it (Settings › Answers turns asking back on).");
     } catch (e) {
       showError(errText(e));
     }
@@ -1051,7 +1051,7 @@ export default function App() {
     setDialog({
       kind: "confirm",
       title: `Remove ${p.name}?`,
-      text: "The project is removed from BHAI's list. Its files are not touched, and its chats stay in your chat list.",
+      text: "The project is removed from PhDeskAI's list. Its files are not touched, and its chats stay in your chat list.",
       action: "Remove",
       onYes: () =>
         void api
@@ -1289,9 +1289,9 @@ export default function App() {
                   <div className="empty-chat muted">
                     {project
                       ? chat.mode === "plan"
-                        ? "Plan mode: BHAI looks around this project and writes a plan first; you start the work."
+                        ? "Plan mode: PhDeskAI looks around this project and writes a plan first; you start the work."
                         : chat.mode === "work"
-                          ? `Work mode: BHAI can read, edit and run commands in this project. ${
+                          ? `Work mode: PhDeskAI can read, edit and run commands in this project. ${
                               perm.bypass
                                 ? "Bypass permissions: nothing asks first."
                                 : perm.commands
@@ -1300,7 +1300,7 @@ export default function App() {
                                     ? "Edits run; every command asks you first."
                                     : "Every edit and command asks you first."
                             }`
-                          : "Read only: BHAI can read this project but not change it."
+                          : "Read only: PhDeskAI can read this project but not change it."
                       : "Plain chat. Attach screenshots or files with the paperclip, paste, or drag them in."}
                   </div>
                 )}
@@ -1570,7 +1570,7 @@ export default function App() {
             api
               .promoteChat(id)
               .then(() => {
-                if (owner) localStorage.removeItem(`bhai.side.${owner}`);
+                if (owner) localStorage.removeItem(`phdeskai.side.${owner}`);
                 setSide(null);
                 sideId.current = null;
                 setPanel("menu");

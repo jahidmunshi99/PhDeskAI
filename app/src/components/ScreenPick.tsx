@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 /**
- * Windows "Take a screenshot": BHAI's window covers the screen and shows the picture of it (taken just
+ * Windows "Take a screenshot": PhDeskAI's window covers the screen and shows the picture of it (taken just
  * before); the user drags the part they want. Enter or "Whole screen" keeps all of it, Esc cancels.
  * `onDone` gets the cropped PNG (data URL) or null.
  */

@@ -57,7 +57,7 @@ export function ServersDialog({ onClose }: { onClose: () => void }) {
     if (!form) return;
     setError("");
     try {
-      const k = await api.sshKeyGenerate(newKey.trim() || form.name || "bhai");
+      const k = await api.sshKeyGenerate(newKey.trim() || form.name || "phdeskai");
       setMade(k);
       setNewKey("");
       setForm({ ...form, key: k.path });
@@ -147,7 +147,7 @@ export function ServersDialog({ onClose }: { onClose: () => void }) {
           </label>
           <div className="srv-gen">
             <KeyRound size={14} />
-            <span className="small muted grow">Or make a new key for BHAI (kept in BHAI's private folder):</span>
+            <span className="small muted grow">Or make a new key for PhDeskAI (kept in PhDeskAI's private folder):</span>
             <input className="input srv-gen-name" value={newKey} placeholder={form.name || "key name"} onChange={(e) => setNewKey(e.target.value)} aria-label="New key name" />
             <button className="btn sm" onClick={() => void generate()}>
               Make key
@@ -220,17 +220,17 @@ export function ServersDialog({ onClose }: { onClose: () => void }) {
               );
             })}
           </ul>
-          {keys.some((k) => k.bhai) && (
+          {keys.some((k) => k.phdeskai) && (
             <>
-              <h3 className="srv-h">Keys made by BHAI</h3>
+              <h3 className="srv-h">Keys made by PhDeskAI</h3>
               <ul className="mem-list">
                 {keys
-                  .filter((k) => k.bhai)
+                  .filter((k) => k.phdeskai)
                   .map((k) => (
                     <li key={k.path} className="mem-row">
                       <KeyRound size={16} className="muted" />
                       <div className="mem-text">
-                        <span className="mem-name">{k.label.replace(" (made by BHAI)", "")}</span>
+                        <span className="mem-name">{k.label.replace(" (made by PhDeskAI)", "")}</span>
                         <span className="small muted mem-desc">{k.public}</span>
                       </div>
                       <button className="icon-btn sm" aria-label="Copy public key" title={copied === k.path ? "Copied" : "Copy public key"} onClick={() => copy(k.public ?? "", k.path)}>

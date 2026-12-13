@@ -134,7 +134,7 @@ export function ProjectsPage({
         </button>
       </div>
       {projects.length > 4 && <input className="input projects-filter" placeholder="Find a project" value={filter} onChange={(e) => setFilter(e.target.value)} />}
-      {projects.length === 0 && <p className="muted">Open a project folder so BHAI can read, edit and run code in it. Each project keeps its own chats and memory.</p>}
+      {projects.length === 0 && <p className="muted">Open a project folder so PhDeskAI can read, edit and run code in it. Each project keeps its own chats and memory.</p>}
       <ul className="project-cards">
         {list.map(({ p, mine, last }) => (
           <li key={p.id} className="project-card">
@@ -176,7 +176,7 @@ export function ProjectsPage({
                 <button className="icon-btn sm" title="Rename" aria-label={`Rename ${p.name}`} onClick={() => setEditing({ id: p.id, name: p.name })}>
                   <Pencil size={14} />
                 </button>
-                <button className="icon-btn sm" title="Remove from BHAI (files are not touched)" aria-label={`Remove ${p.name}`} onClick={() => onRemove(p)}>
+                <button className="icon-btn sm" title="Remove from PhDeskAI (files are not touched)" aria-label={`Remove ${p.name}`} onClick={() => onRemove(p)}>
                   <X size={15} />
                 </button>
               </div>

@@ -3,9 +3,9 @@ import type { TextOverlay } from "./types";
 
 /**
  * Fonts that shape Bangla (and other scripts) correctly: macOS first, then Windows (Nirmala UI) and Linux, then
- * BHAI's own bundled Noto Sans Bengali (styles.css @font-face, Bengali letters only) for systems with none.
+ * PhDeskAI's own bundled Noto Sans Bengali (styles.css @font-face, Bengali letters only) for systems with none.
  */
-export const OVERLAY_FONT = `"Kohinoor Bangla", "Bangla Sangam MN", "Nirmala UI", "Noto Sans Bengali", "BHAI Noto Sans Bengali", "Hiragino Sans", system-ui, sans-serif`;
+export const OVERLAY_FONT = `"Kohinoor Bangla", "Bangla Sangam MN", "Nirmala UI", "Noto Sans Bengali", "PhDeskAI Noto Sans Bengali", "Hiragino Sans", system-ui, sans-serif`;
 
 const cache = new Map<string, Promise<string>>();
 

@@ -1,9 +1,9 @@
-BHAI — third-party software bundled inside BHAI.app
+PhDeskAI — third-party software bundled inside PhDeskAI.app
 ====================================================
 
-BHAI itself is MIT-licensed (Copyright (c) 2026 BiswasHost).
+PhDeskAI itself is MIT-licensed (Copyright (c) 2026 jahidmunshi99). It is based on BHAI, MIT-licensed (Copyright (c) 2026 BiswasHost).
 
-BHAI.app/Contents/MacOS contains these engines, built unchanged from their pinned upstream sources:
+PhDeskAI.app/Contents/MacOS contains these engines, built unchanged from their pinned upstream sources:
 
   llama-server  llama.cpp v1.1.1                    MIT   llama.cpp-LICENSE.txt
   whisper-cli   whisper.cpp v1.9.6                  MIT   whisper.cpp-LICENSE.txt
@@ -12,7 +12,7 @@ BHAI.app/Contents/MacOS contains these engines, built unchanged from their pinne
   tesseract     Tesseract 5.5.5                     Apache-2.0  tesseract-LICENSE.txt
                 with Leptonica 1.87.0               BSD-2-Clause  leptonica-LICENSE.txt
 
-BHAI.app/Contents/Resources/tessdata holds Tesseract's Bangla (tessdata_best) and English (tessdata_fast)
+PhDeskAI.app/Contents/Resources/tessdata holds Tesseract's Bangla (tessdata_best) and English (tessdata_fast)
 language data, Apache-2.0, from https://github.com/tesseract-ocr.
 
 Those projects include small third-party libraries compiled into the engines, among them:
@@ -25,5 +25,5 @@ Those projects include small third-party libraries compiled into the engines, am
     https://github.com/tesseract-ocr/tesseract
     https://github.com/DanBloomberg/leptonica
 
-AI models are NOT bundled. BHAI downloads them only when you ask, from Hugging Face; each model is under
+AI models are NOT bundled. PhDeskAI downloads them only when you ask, from Hugging Face; each model is under
 its own licence, shown on its Hugging Face page.

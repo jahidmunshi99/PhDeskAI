@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds BHAI's bundled engines for Linux (x86_64 or aarch64, whichever machine runs it) and places them where
+# Builds PhDeskAI's bundled engines for Linux (x86_64 or aarch64, whichever machine runs it) and places them where
 # Tauri bundles them: app/src-tauri/binaries/<name>-<target triple>, plus llama.cpp's libraries in
 # app/src-tauri/binaries/llama-libs/ (shipped as resources, see tauri.linux.conf.json).
 #
@@ -8,25 +8,25 @@
 #   - llama-server: llama.cpp's dynamic-backend layout. The CPU code is built for every CPU generation
 #     (libggml-cpu-*.so, the best one is picked at start) and the Vulkan backend is a separate
 #     libggml-vulkan.so that is only used when it loads (no Vulkan driver = CPU, never a failed start).
-#     The libraries go to /usr/lib/BHAI/engines/llama (deb) or <AppDir>/usr/lib/BHAI/engines/llama
-#     (AppImage); llama-server finds the linked ones through its RUNPATH ($ORIGIN/../lib/BHAI/engines/llama)
-#     and the backends through its WORKING DIRECTORY: BHAI must start it with that folder as current dir.
+#     The libraries go to /usr/lib/PhDeskAI/engines/llama (deb) or <AppDir>/usr/lib/PhDeskAI/engines/llama
+#     (AppImage); llama-server finds the linked ones through its RUNPATH ($ORIGIN/../lib/PhDeskAI/engines/llama)
+#     and the backends through its WORKING DIRECTORY: PhDeskAI must start it with that folder as current dir.
 #   - whisper-cli, whisper-quantize, sd-cli: one static binary each (CPU + Vulkan inside; each project
 #     vendors its own ggml, so their libraries could not share llama.cpp's folder). They need the system
 #     Vulkan loader libvulkan.so.1 (the .deb depends on libvulkan1); with no GPU driver they run on the CPU.
 #   - tesseract: static, no image libraries, no curl/archive (same as macOS).
-#   - bhai-chrome-bridge: Rust.
-#   - bhai-control (app control: AT-SPI2 + X11): Rust, tools/bhai-control-rs. bhai-ocr / bhai-pdf are macOS-only
+#   - phdeskai-chrome-bridge: Rust.
+#   - phdeskai-control (app control: AT-SPI2 + X11): Rust, tools/phdeskai-control-rs. phdeskai-ocr / phdeskai-pdf are macOS-only
 #     (Linux reads pictures with Rust + tesseract and makes PDFs with Chrome); tauri.linux.conf.json leaves them out.
 #
 # Needs: git, cmake >= 3.22, a C/C++ compiler, python3, curl, sha256sum, readelf, cargo, and the Vulkan
 # loader's development file (Debian/Ubuntu: apt install libvulkan-dev). Vulkan headers, SPIR-V headers and
-# glslc are built from pinned sources into $BHAI_TOOLS_DIR (no Vulkan SDK needed, nothing from a PPA).
+# glslc are built from pinned sources into $PHDESKAI_TOOLS_DIR (no Vulkan SDK needed, nothing from a PPA).
 #
 # Environment (all optional):
-#   BHAI_BUILD_JOBS  parallel compile jobs (default 4: an unlimited -j froze a 24 GB Mac once)
-#   BHAI_SRC_DIR     where sources are cloned (default <repo>/third_party)
-#   BHAI_TOOLS_DIR   Vulkan build toolchain prefix (default $BHAI_SRC_DIR/vk-toolchain-<triple>)
+#   PHDESKAI_BUILD_JOBS  parallel compile jobs (default 4: an unlimited -j froze a 24 GB Mac once)
+#   PHDESKAI_SRC_DIR     where sources are cloned (default <repo>/third_party)
+#   PHDESKAI_TOOLS_DIR   Vulkan build toolchain prefix (default $PHDESKAI_SRC_DIR/vk-toolchain-<triple>)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 die() { echo "build-engine-linux: $*" >&2; exit 1; }
@@ -38,17 +38,17 @@ if grep -nvE '^(#.*|[A-Z0-9_]+=[A-Za-z0-9._-]+)?$' "$PINS" >&2; then die "pins.e
 # shellcheck source-path=SCRIPTDIR source=pins.env
 . "$PINS"
 
-JOBS="${BHAI_BUILD_JOBS:-4}"
-case "$JOBS" in ''|*[!0-9]*) die "BHAI_BUILD_JOBS must be a number" ;; esac
+JOBS="${PHDESKAI_BUILD_JOBS:-4}"
+case "$JOBS" in ''|*[!0-9]*) die "PHDESKAI_BUILD_JOBS must be a number" ;; esac
 TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 case "$TRIPLE" in
   x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
   *) die "unsupported host $TRIPLE" ;;
 esac
-SRCROOT="${BHAI_SRC_DIR:-$ROOT/third_party}"
+SRCROOT="${PHDESKAI_SRC_DIR:-$ROOT/third_party}"
 mkdir -p "$SRCROOT"
 SRCROOT="$(cd "$SRCROOT" && pwd)"
-TOOLS="${BHAI_TOOLS_DIR:-$SRCROOT/vk-toolchain-$TRIPLE}"
+TOOLS="${PHDESKAI_TOOLS_DIR:-$SRCROOT/vk-toolchain-$TRIPLE}"
 OUT="$ROOT/app/src-tauri/binaries"
 mkdir -p "$OUT"
 
@@ -80,7 +80,7 @@ check_deps() { # <file> [extra allowed soname regex]
   local extra="${2:-^$}" needed bad
   needed=$(readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
   bad=$(printf '%s\n' "$needed" | grep -vE '^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|ld-linux.*\.so\.[0-9]+|libgcc_s\.so\.1|libvulkan\.so\.1)$' | grep -vE "$extra" | grep -v '^$' || true)
-  [ -z "$bad" ] || die "$(basename "$1") needs libraries BHAI does not ship: $(echo "$bad" | tr '\n' ' ')"
+  [ -z "$bad" ] || die "$(basename "$1") needs libraries PhDeskAI does not ship: $(echo "$bad" | tr '\n' ' ')"
 }
 
 # Never publish the build machine's folder paths: C/C++ record source paths (asserts, logs).
@@ -129,7 +129,7 @@ B="$SRC/build-$TRIPLE"
 cmake -S "$SRC" -B "$B" "${COMMON[@]}" "${VK[@]}" -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
   -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=ON -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF \
   -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_HTML=OFF \
-  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib/BHAI/engines/llama:$ORIGIN' >/dev/null
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib/PhDeskAI/engines/llama:$ORIGIN' >/dev/null
 # Building llama-server builds ggml, which depends on every backend module (ggml_add_backend_library).
 nice -n 19 cmake --build "$B" -j "$JOBS" --target llama-server >/dev/null
 place "$B/bin/llama-server" "$OUT/llama-server-$TRIPLE"
@@ -174,18 +174,18 @@ place "$SB/bin/sd-cli" "$OUT/sd-cli-$TRIPLE"
 check_deps "$OUT/sd-cli-$TRIPLE"
 echo "images: $OUT/sd-cli-$TRIPLE ($SD_TAG)"
 
-# ---- bhai-chrome-bridge (Chrome native-messaging host): Rust, std only ----
+# ---- phdeskai-chrome-bridge (Chrome native-messaging host): Rust, std only ----
 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$ROOT=/build" CARGO_BUILD_JOBS="$JOBS" \
-  nice -n 10 cargo build --release -p bhai-bridge --manifest-path "$ROOT/Cargo.toml" >/dev/null
+  nice -n 10 cargo build --release -p phdeskai-bridge --manifest-path "$ROOT/Cargo.toml" >/dev/null
 TD_RUST="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
-place "$TD_RUST/release/bhai-chrome-bridge" "$OUT/bhai-chrome-bridge-$TRIPLE"
-echo "chrome: $OUT/bhai-chrome-bridge-$TRIPLE"
+place "$TD_RUST/release/phdeskai-chrome-bridge" "$OUT/phdeskai-chrome-bridge-$TRIPLE"
+echo "chrome: $OUT/phdeskai-chrome-bridge-$TRIPLE"
 
-# ---- bhai-control (app control: AT-SPI2 over D-Bus + X11): Rust, pure (no system libraries) ----
+# ---- phdeskai-control (app control: AT-SPI2 over D-Bus + X11): Rust, pure (no system libraries) ----
 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$ROOT=/build" CARGO_BUILD_JOBS="$JOBS" \
-  nice -n 10 cargo build --release -p bhai-control-rs --target "$TRIPLE" --manifest-path "$ROOT/Cargo.toml" >/dev/null
-place "$TD_RUST/$TRIPLE/release/bhai-control" "$OUT/bhai-control-$TRIPLE"
-echo "control: $OUT/bhai-control-$TRIPLE"
+  nice -n 10 cargo build --release -p phdeskai-control-rs --target "$TRIPLE" --manifest-path "$ROOT/Cargo.toml" >/dev/null
+place "$TD_RUST/$TRIPLE/release/phdeskai-control" "$OUT/phdeskai-control-$TRIPLE"
+echo "control: $OUT/phdeskai-control-$TRIPLE"
 
 # ---- tesseract (text in pictures, Bangla): static Leptonica with no image libraries, no curl/archive ----
 TESS="$SRCROOT/tesseract"; LEPT="$SRCROOT/leptonica"

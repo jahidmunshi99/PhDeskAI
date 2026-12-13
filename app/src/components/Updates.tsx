@@ -29,20 +29,20 @@ export function UpdatesSection() {
     u.status === "checking"
       ? "Checking…"
       : u.status === "uptodate"
-        ? `BHAI ${u.current} is the latest version.`
+        ? `PhDeskAI ${u.current} is the latest version.`
         : u.status === "downloading"
-          ? `Downloading BHAI ${a?.version}…`
+          ? `Downloading PhDeskAI ${a?.version}…`
           : u.status === "ready"
             ? isWindows
-              ? "Installing: BHAI closes, updates and opens again by itself."
-              : "Installer opened. Follow it to finish; BHAI restarts by itself."
+              ? "Installing: PhDeskAI closes, updates and opens again by itself."
+              : "Installer opened. Follow it to finish; PhDeskAI restarts by itself."
             : a
-              ? `BHAI ${a.version} is available (you have ${u.current}).`
+              ? `PhDeskAI ${a.version} is available (you have ${u.current}).`
               : u.status === "failed"
                 ? `The check did not finish: ${u.error ?? "unknown error"}`
-                : `You have BHAI ${u.current}.`;
+                : `You have PhDeskAI ${u.current}.`;
   return (
-    <div className="update-box" id="bhai-updates">
+    <div className="update-box" id="phdeskai-updates">
       <div className="row update-row">
         <span className="small grow">{line}</span>
         {a && a.asset_url && (
@@ -79,7 +79,7 @@ export function UpdateBanner({ onOpen }: { onOpen: () => void }) {
   if (!version) return null;
   return (
     <div className="update-banner" role="status">
-      <span className="grow small">BHAI {version} is available.</span>
+      <span className="grow small">PhDeskAI {version} is available.</span>
       <button
         className="btn sm primary"
         onClick={() => {

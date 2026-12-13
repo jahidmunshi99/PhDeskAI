@@ -11,7 +11,7 @@ const SPOTS: { label: string; y: number }[] = [
 ];
 
 /**
- * Words on a drawn picture: typed here, drawn by BHAI with a real font (the image model can't write Bangla).
+ * Words on a drawn picture: typed here, drawn by PhDeskAI with a real font (the image model can't write Bangla).
  * Drag on the picture to move them. The picture itself is never changed; Save keeps the words with it.
  */
 export function ImageText({ url, initial, onSave, onClose }: { url: string; initial: TextOverlay | null; onSave: (o: TextOverlay | null) => void; onClose: () => void }) {

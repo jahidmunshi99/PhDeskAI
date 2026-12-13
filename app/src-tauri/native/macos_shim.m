@@ -3,7 +3,7 @@
 // activation through the Dock fixes it.
 #import <AppKit/AppKit.h>
 
-void bhai_refresh_menu_bar(void) {
+void phdeskai_refresh_menu_bar(void) {
     NSRunningApplication *dock =
         [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
     if (!dock) { [NSApp activateIgnoringOtherApps:YES]; return; }

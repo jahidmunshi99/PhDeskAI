@@ -1,4 +1,4 @@
-// Renders BHAI's 1024px app icon (Big Sur grid: 824pt body in a 1024 canvas), same tile family as BHDisplay.
+// Renders PhDeskAI's 1024px app icon (Big Sur grid: 824pt body in a 1024 canvas), same tile family as BHDisplay.
 // Then:  cd app && npx tauri icon ../scripts/AppIcon-1024.png
 import AppKit
 

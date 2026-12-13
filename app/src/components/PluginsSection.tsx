@@ -118,7 +118,7 @@ export function PluginsSection({ onError, onChanged }: { onError: (e: string) =>
                   {p.claude_only && <span className="muted small">· written for Claude's own tools</span>}
                 </label>
               ))}
-              {f.parts.length === 0 && <p className="muted small">Nothing BHAI can use.</p>}
+              {f.parts.length === 0 && <p className="muted small">Nothing PhDeskAI can use.</p>}
               {f.skipped.length > 0 && <p className="muted small">Not added (they run code): {f.skipped.join(", ")}.</p>}
             </div>
           ))}

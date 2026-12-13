@@ -1,10 +1,10 @@
 //! "Take a screenshot" in the composer, the parts that differ per system and need no window handling
-//! (lib.rs `capture_screenshot` hides/shows BHAI's window around these).
+//! (lib.rs `capture_screenshot` hides/shows PhDeskAI's window around these).
 //!
 //! - macOS: `/usr/sbin/screencapture -i` (lib.rs; the system's own region picker).
 //! - Windows: no system region picker can be driven from an app without the Snipping Tool's clipboard
-//!   hand-off, so BHAI takes the picture of the whole screen its window is on (`screen_png`, xcap/GDI) and the
-//!   user drags the region in BHAI's own full-screen overlay (React `ScreenPick`), which crops it.
+//!   hand-off, so PhDeskAI takes the picture of the whole screen its window is on (`screen_png`, xcap/GDI) and the
+//!   user drags the region in PhDeskAI's own full-screen overlay (React `ScreenPick`), which crops it.
 //! - Linux: the desktop's Screenshot portal with `interactive` (GNOME, KDE and others show their own region
 //!   picker; works on Wayland, where an app may not read the screen itself, and on X11). When there is no
 //!   portal, a region tool that is installed (gnome-screenshot, spectacle, xfce4-screenshooter, maim, scrot,
@@ -29,7 +29,7 @@ pub fn screen_png(x: i32, y: i32) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-/// The region tools BHAI knows, with the arguments that make each one ask for a region and write `out`.
+/// The region tools PhDeskAI knows, with the arguments that make each one ask for a region and write `out`.
 /// `None` = slurp + grim (two programs).
 #[cfg(any(target_os = "linux", test))]
 fn region_tools(out: &str) -> Vec<(&'static str, Option<Vec<String>>)> {
@@ -61,7 +61,7 @@ fn slurp_geometry(s: &str) -> Option<String> {
     (num(x) && num(y) && num(w) && num(h)).then(|| s.to_string())
 }
 
-/// Linux: a region the user picks. `Ok(None)` = cancelled. `tmp` is BHAI's private temp folder.
+/// Linux: a region the user picks. `Ok(None)` = cancelled. `tmp` is PhDeskAI's private temp folder.
 #[cfg(target_os = "linux")]
 pub async fn linux_region(tmp: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     use ashpd::desktop::screenshot::Screenshot;
@@ -78,11 +78,11 @@ pub async fn linux_region(tmp: &std::path::Path) -> Result<Option<Vec<u8>>, Stri
             return Ok(Some(bytes));
         }
         Ok(Err(ashpd::Error::Response(ResponseError::Cancelled))) => return Ok(None),
-        Ok(Err(e)) => eprintln!("BHAI: screenshot portal not usable ({e}); trying a screenshot tool"),
+        Ok(Err(e)) => eprintln!("PhDeskAI: screenshot portal not usable ({e}); trying a screenshot tool"),
         Err(_) => return Err("the screenshot was not taken in time".into()),
     }
     // 2. An installed region tool.
-    let file = tmp.join(format!("shot-{}.png", bhai_core::new_id()));
+    let file = tmp.join(format!("shot-{}.png", phdeskai_core::new_id()));
     let out = file.to_string_lossy().into_owned();
     for (name, args) in region_tools(&out) {
         let Some(prog) = system_program(name) else { continue };
@@ -169,6 +169,6 @@ mod tests {
                 assert_eq!(a.last().map(String::as_str), Some("/tmp/x.png"), "{name}");
             }
         }
-        assert!(system_program("definitely-not-a-program-bhai").is_none());
+        assert!(system_program("definitely-not-a-program-phdeskai").is_none());
     }
 }

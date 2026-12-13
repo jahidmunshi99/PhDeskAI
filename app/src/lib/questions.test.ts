@@ -196,7 +196,7 @@ test("picture paths come from file step summaries", () => {
   assert.deepEqual(picturePaths({ name: "read_file", status: "ok", summary: "Read shots/home.png" }), ["shots/home.png"]);
   assert.deepEqual(picturePaths({ name: "read_file", status: "error", summary: "Read My Shot.JPG (lines 1-20)" }), ["My Shot.JPG"]);
   assert.deepEqual(picturePaths({ name: "write_file", status: "ok", summary: "Write a.png, notes.md, b.webp" }), ["a.png", "b.webp"]);
-  assert.deepEqual(picturePaths({ name: "read_file", status: "ok", summary: "Read /Users/x/Library/Application Support/BHAI/scratch/c1/s.gif" }), ["/Users/x/Library/Application Support/BHAI/scratch/c1/s.gif"]);
+  assert.deepEqual(picturePaths({ name: "read_file", status: "ok", summary: "Read /Users/x/Library/Application Support/PhDeskAI/scratch/c1/s.gif" }), ["/Users/x/Library/Application Support/PhDeskAI/scratch/c1/s.gif"]);
   assert.deepEqual(picturePaths({ name: "read_file", status: "ok", summary: "Read src/app.ts" }), []);
   assert.deepEqual(picturePaths({ name: "write_file", status: "denied", summary: "Write a.png" }), []);
   assert.deepEqual(picturePaths({ name: "run_command", status: "ok", summary: "Read a.png" }), []);

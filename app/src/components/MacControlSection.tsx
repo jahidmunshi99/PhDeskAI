@@ -31,7 +31,7 @@ export function MacControlSection() {
   if (st && !st.available) return <p className="muted small">{appControlTitle} is not part of this build.</p>;
   const intro = (
     <p className="muted small">
-      In Work mode BHAI's own model can look at another open app and press its buttons, fill its fields and type. The first look at each app in a chat asks you, and every click, key and piece of typing asks again, in every permission mode. Browsers and {isMac ? "System Settings" : "system settings"} are look-only, terminals and code editors are never typed into, and password managers, money apps and password fields are never used.
+      In Work mode PhDeskAI's own model can look at another open app and press its buttons, fill its fields and type. The first look at each app in a chat asks you, and every click, key and piece of typing asks again, in every permission mode. Browsers and {isMac ? "System Settings" : "system settings"} are look-only, terminals and code editors are never typed into, and password managers, money apps and password fields are never used.
     </p>
   );
   if (!isMac) {
@@ -56,7 +56,7 @@ export function MacControlSection() {
         {isLinux && (
           <>
             <p className="muted small">
-              If BHAI cannot read other apps, switch the desktop's accessibility on, then restart the apps BHAI should use:
+              If PhDeskAI cannot read other apps, switch the desktop's accessibility on, then restart the apps PhDeskAI should use:
             </p>
             <pre className="mac-cmd">
               <code>gsettings set org.gnome.desktop.interface toolkit-accessibility true</code>
@@ -94,7 +94,7 @@ export function MacControlSection() {
       {intro}
       {row(st?.accessibility, "Accessibility", "Needed to read an app's buttons and fields and to act in it.", "accessibility")}
       {row(st?.screen, "Screen Recording", "Only for window pictures, when the list of buttons is not enough.", "screen")}
-      <p className="muted small">In System Settings turn on BHAI in each list. If BHAI is not listed, press + and choose BHAI in Applications. Then press Refresh.</p>
+      <p className="muted small">In System Settings turn on PhDeskAI in each list. If PhDeskAI is not listed, press + and choose PhDeskAI in Applications. Then press Refresh.</p>
       <div className="mac-actions">
         <button className="btn sm" disabled={busy} onClick={refresh}>
           Refresh

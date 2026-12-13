@@ -237,7 +237,7 @@ export function FilesPanel({ project, head, onError }: { project: Project | null
             <span className="grow file-path" title={file}>
               {file}
             </span>
-            <button className="btn sm" title="Add @file to your message" onClick={() => window.dispatchEvent(new CustomEvent("bhai-mention", { detail: file }))}>
+            <button className="btn sm" title="Add @file to your message" onClick={() => window.dispatchEvent(new CustomEvent("phdeskai-mention", { detail: file }))}>
               <AtSign size={14} /> Mention
             </button>
           </div>
@@ -341,7 +341,7 @@ export function TasksPanel({ head, chatTitle, onError }: { head: React.ReactNode
             <div className="panel-empty">
               <Workflow size={26} />
               <p>No background tasks</p>
-              <p className="small muted">Long-running commands the AI starts, such as a dev server, show here with their output. You can stop them any time; they all stop when BHAI quits.</p>
+              <p className="small muted">Long-running commands the AI starts, such as a dev server, show here with their output. You can stop them any time; they all stop when PhDeskAI quits.</p>
             </div>
           ) : (
             <ul className="task-list">

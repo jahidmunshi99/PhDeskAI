@@ -168,7 +168,7 @@ export function ConnectionsSection({ onChanged }: { onChanged?: () => void }) {
       <label className="field">
         <span>Context length (0 = Settings › Answers, or what the server reports)</span>
         <input className="input" inputMode="numeric" value={d.context || ""} placeholder="0" onChange={(e) => setDraft({ ...d, context: Math.max(0, Math.floor(Number(e.target.value.trim() || 0)) || 0) })} />
-        <small className="muted">Set by BHAI itself when the server refuses a request as too large (e.g. Groq's free plan: 8,000 tokens for gpt-oss-120b).</small>
+        <small className="muted">Set by PhDeskAI itself when the server refuses a request as too large (e.g. Groq's free plan: 8,000 tokens for gpt-oss-120b).</small>
       </label>
       <PickerChoice items={d.models.filter(isChatModel).map((m) => ({ id: m, label: m }))} only={d.only} prefer={d.default_model} onChange={(only) => setDraft({ ...d, only })} />
       <div className="row conn-actions">
@@ -188,7 +188,7 @@ export function ConnectionsSection({ onChanged }: { onChanged?: () => void }) {
         <Confirm title="Remove connection" text={`Remove “${removing.name}” and its stored key? Chats that use it will need another model.`} action="Remove" danger onYes={() => void remove(removing)} onClose={() => setRemoving(null)} />
       )}
       <p className="muted small">
-        Groq, OpenAI, the Claude API, Gemini, Grok, OpenRouter, DeepSeek, Mistral, LM Studio, Ollama or any OpenAI-compatible server. Every connection that is on shows in the model picker next to the built-in model; each chat picks its own. Keys are kept in BHAI's private settings file and only sent to their own address.
+        Groq, OpenAI, the Claude API, Gemini, Grok, OpenRouter, DeepSeek, Mistral, LM Studio, Ollama or any OpenAI-compatible server. Every connection that is on shows in the model picker next to the built-in model; each chat picks its own. Keys are kept in PhDeskAI's private settings file and only sent to their own address.
       </p>
       {list?.map((c) =>
         draft?.id === c.id ? (

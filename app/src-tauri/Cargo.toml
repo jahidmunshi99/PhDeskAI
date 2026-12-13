@@ -1,13 +1,13 @@
 [package]
-name = "bhai"
-description = "BHAI desktop shell."
+name = "phdeskai"
+description = "PhDeskAI desktop shell."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
 [lib]
-name = "bhai_lib"
+name = "phdeskai_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 cc = "1"
 
 [dependencies]
-bhai-core = { path = "../../crates/bhai-core" }
+phdeskai-core = { path = "../../crates/phdeskai-core" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "unstable"] }
 # Native folder picker: project roots only ever come from the user's own choice in this dialog.
 tauri-plugin-dialog = "2"
@@ -47,8 +47,8 @@ objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfigura
 [target."cfg(unix)".dependencies]
 libc = "0.2"
 
-# Windows: "Take a screenshot" (xcap captures the screen BHAI's window is on; the user picks the region in
-# BHAI's own full-screen overlay) and the browser panel's page pictures (WebView2 CapturePreview). The
+# Windows: "Take a screenshot" (xcap captures the screen PhDeskAI's window is on; the user picks the region in
+# PhDeskAI's own full-screen overlay) and the browser panel's page pictures (WebView2 CapturePreview). The
 # webview2-com / windows versions are the ones wry uses, so the COM types are the same.
 [target.'cfg(windows)'.dependencies]
 xcap = { version = "0.10", default-features = false }

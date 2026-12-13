@@ -5,7 +5,7 @@ import { onThisComputer } from "../lib/platform";
 
 type Fix = { from: string; to: string; count: number };
 
-/** Settings › Voice: the Bangla model's state and the words BHAI learned from the user's corrections. */
+/** Settings › Voice: the Bangla model's state and the words PhDeskAI learned from the user's corrections. */
 export function VoiceLearned({ onError }: { onError: (m: string) => void }) {
   const [fixes, setFixes] = useState<Fix[] | null>(null);
   const [bnReady, setBnReady] = useState<boolean | null>(null);
@@ -37,7 +37,7 @@ export function VoiceLearned({ onError }: { onError: (m: string) => void }) {
         {bnReady === null ? "…" : bnReady ? "ready (used for Bangla speech)" : "not downloaded yet; it is offered the first time you speak Bangla or pick বাংলা"}
       </p>
       <h4 className="small">Learned words</h4>
-      <p className="muted small">When you correct voice text before sending, BHAI remembers the fix and applies it next time. Stays {onThisComputer}.</p>
+      <p className="muted small">When you correct voice text before sending, PhDeskAI remembers the fix and applies it next time. Stays {onThisComputer}.</p>
       {fixes === null ? null : fixes.length === 0 ? (
         <p className="muted small">Nothing learned yet.</p>
       ) : (

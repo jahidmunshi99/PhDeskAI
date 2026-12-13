@@ -319,7 +319,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
                   : tune?.tune
                     ? `Auto-tuned: ${tune.tune.tps.toFixed(0)} tokens/s${tune.tune.mtp ? ` with speed-up (${tune.tune.base_tps.toFixed(0)} without)` : ""} · ${tune.tune.prompt_tps ? `reads ${tune.tune.prompt_tps.toFixed(0)} tokens/s${tune.tune.ubatch ? ` (batch ${tune.tune.ubatch}; ${(tune.tune.base_prompt_tps ?? 0).toFixed(0)} at default)` : ""} · ` : ""}${tune.tune.ngram ? `rewrites files at ${(tune.tune.edit_tps ?? 0).toFixed(0)} tokens/s (${(tune.tune.base_edit_tps ?? 0).toFixed(0)} without) · ` : ""}${Math.round(tune.tune.ctx / 1024)}K context`
                     : "Not tuned yet: using safe defaults."}
-                {!tune?.running && tune?.outdated && <span className="muted"> · Measured by an older BHAI: newer speed options not tried yet.</span>}
+                {!tune?.running && tune?.outdated && <span className="muted"> · Measured by an older PhDeskAI: newer speed options not tried yet.</span>}
               </span>
               <button className="btn sm" disabled={!!tune?.running} onClick={() => void tuneNow()} title={tune?.outdated ? "Takes about a minute; the model is loaded and stopped a few times" : undefined}>
                 {tune?.outdated ? "Re-measure for the new speed options" : tune?.tune ? "Re-tune" : "Tune now"}
@@ -472,7 +472,7 @@ export function SettingsDialog({ initial, dataDir, version, onSaved, onClose, on
         <h3>Updates</h3>
         <UpdatesSection />
         <p className="muted small">
-          BHAI {version} · Data folder: <code>{dataDir}</code>
+          PhDeskAI {version} · Data folder: <code>{dataDir}</code>
         </p>
         {error && <div className="error small">{error}</div>}
       </div>

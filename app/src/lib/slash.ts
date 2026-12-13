@@ -64,7 +64,7 @@ export function matchSlash(list: SlashCmd[], query: string): SlashCmd[] {
 export function memoryName(text: string): string {
   const words = text
     .toLowerCase()
-    // Memory names are a-z, 0-9 and dashes (BHAI drops other letters): text in Bangla gets "note".
+    // Memory names are a-z, 0-9 and dashes (PhDeskAI drops other letters): text in Bangla gets "note".
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
     .filter(Boolean)

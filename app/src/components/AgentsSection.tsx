@@ -51,7 +51,7 @@ export function AgentsSection({ onSignIn, onInstall, pickerOnly, onPickerOnly }:
             {!a.installed && a.install && (
               <div className="agent-install">
                 <code>{a.install}</code>
-                <button className="btn sm" onClick={() => onInstall(a.id)} title="Opens BHAI's terminal, runs the official installer, then its sign-in">
+                <button className="btn sm" onClick={() => onInstall(a.id)} title="Opens PhDeskAI's terminal, runs the official installer, then its sign-in">
                   <Download size={14} /> Install
                 </button>
                 <button
@@ -65,11 +65,11 @@ export function AgentsSection({ onSignIn, onInstall, pickerOnly, onPickerOnly }:
                 >
                   <Copy size={14} /> {copied === a.id ? "Copied" : "Copy"}
                 </button>
-                <span className="muted small">Install runs it in BHAI's terminal and then signs you in; Refresh here afterwards.</span>
+                <span className="muted small">Install runs it in PhDeskAI's terminal and then signs you in; Refresh here afterwards.</span>
               </div>
             )}
             {a.installed && !a.signed_in && (
-              <button className="btn sm" onClick={() => onSignIn(a.id)} title={`Opens BHAI's terminal and runs: ${a.login}`}>
+              <button className="btn sm" onClick={() => onSignIn(a.id)} title={`Opens PhDeskAI's terminal and runs: ${a.login}`}>
                 <LogIn size={14} /> Sign in…
               </button>
             )}

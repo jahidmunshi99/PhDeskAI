@@ -45,7 +45,7 @@ export function RunConfirm({ command, risky, onRun, onClose }: { command: string
   return (
     <Modal title="Run this in the terminal?" onClose={onClose}>
       {risky && <p className="small warn">This command may change or delete things, reach another computer, or run code it fetches. Read it before running.</p>}
-      {risky === null && <p className="small warn">BHAI could not check this command. Read it before running.</p>}
+      {risky === null && <p className="small warn">PhDeskAI could not check this command. Read it before running.</p>}
       <pre className="cmd run-cmd">{command}</pre>
       <div className="modal-actions">
         <button ref={cancel} className="btn" onClick={onClose}>

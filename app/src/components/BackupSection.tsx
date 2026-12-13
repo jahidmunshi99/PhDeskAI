@@ -52,11 +52,11 @@ function BackupDialog({ onClose }: { onClose: () => void }) {
     }
   }
   return (
-    <Modal title="Back up BHAI" onClose={busy ? () => {} : onClose}>
+    <Modal title="Back up PhDeskAI" onClose={busy ? () => {} : onClose}>
       {done ? (
         <>
           <p className="small">{done}</p>
-          <p className="muted small">Keep the password safe: without it the backup cannot be opened, not even by BHAI.</p>
+          <p className="muted small">Keep the password safe: without it the backup cannot be opened, not even by PhDeskAI.</p>
           <div className="modal-actions">
             <button className="btn primary" onClick={onClose}>
               Done
@@ -112,7 +112,7 @@ function RestoreDialog({ onClose }: { onClose: () => void }) {
       {ready ? (
         <>
           <p className="small">{ready}</p>
-          <p className="muted small">BHAI restarts to swap it in. Your current data is moved to a restore-old folder in BHAI's data folder, so nothing is lost.</p>
+          <p className="muted small">PhDeskAI restarts to swap it in. Your current data is moved to a restore-old folder in PhDeskAI's data folder, so nothing is lost.</p>
           <div className="modal-actions">
             <button className="btn" onClick={onClose}>
               Later (at the next start)

@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>BHAI turns your voice into text on this Mac when you press the microphone button. Audio never leaves your computer.</string>
+	<string>PhDeskAI turns your voice into text on this Mac when you press the microphone button. Audio never leaves your computer.</string>
 </dict>
 </plist>
