@@ -342,7 +342,9 @@ jobs:
         if: failure()
         run: |
           [ -f "$RUNNER_TEMP/mac-build.log" ] || exit 0
-          tail -n 40 "$RUNNER_TEMP/mac-build.log" | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::${l:0:300}"; done
+          # One annotation (GitHub keeps only 10 per step): lines joined with %0A.
+          MSG=$(tail -n 60 "$RUNNER_TEMP/mac-build.log" | cut -c1-300 | sed 's/%/%25/g; s/\r//g' | awk 'BEGIN{ORS="%0A"} {print}')
+          echo "::error title=macOS build log (end)::$MSG"
 
       - name: Name the files
         env:
