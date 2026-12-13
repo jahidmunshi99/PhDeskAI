@@ -1,11 +1,13 @@
-# Windows + Linux builds of PhDeskAI. macOS is built on the release Mac (scripts/build-engine.sh +
-# scripts/release-macos.sh), never here.
+# Builds PhDeskAI for macOS (Apple silicon), Windows (x64) and Linux (x86_64) and publishes a GitHub release.
 #
-# - A pushed tag vX.Y.Z builds everything and uploads the files to a DRAFT release for that tag (created if
-#   missing). It never publishes a release and never deletes one.
+# - A pushed tag vX.Y.Z (matching the version in tauri.conf.json) builds everything, signs every installer for
+#   the in-app updater with the UPDATE_SIGNING_KEY secret (when set) and PUBLISHES the release for that tag.
+#   An existing published release is never changed.
 # - "Run workflow" (workflow_dispatch) builds the same files as workflow artifacts only (test runs).
-# - No signing key here: the update signatures are made on the release Mac by scripts/release-all.sh.
-name: Release (Windows + Linux)
+# - Secrets (all optional, see docs/RELEASING.md):
+#     UPDATE_SIGNING_KEY   base64 of the 32-byte Ed25519 seed whose public half is crates/phdeskai-core/src/update_key.in
+#     MACOS_CERT_P12 / MACOS_CERT_PASSWORD   a persistent code-signing certificate for the Mac app (else ad-hoc)
+name: Release
 
 on:
   push:
@@ -38,12 +40,6 @@ jobs:
             bundles: deb,appimage
             deb_arch: amd64
             appimage_arch: x86_64
-          - id: linux-aarch64
-            os: ubuntu-22.04-arm      # same glibc as x86_64
-            triple: aarch64-unknown-linux-gnu
-            bundles: deb,appimage
-            deb_arch: arm64
-            appimage_arch: aarch64
     defaults:
       run:
         shell: bash
@@ -256,9 +252,102 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  build-macos:
+    name: build (macos-arm64)
+    runs-on: macos-15            # Apple silicon runner: the engines use Metal
+    timeout-minutes: 240
+    env:
+      PHDESKAI_BUILD_JOBS: '3'
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$VERSION" ]; then
+            echo "::error::tag $REF_NAME does not match the app version v$VERSION"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          [ "$(rustc -vV | sed -n 's/^host: //p')" = aarch64-apple-darwin ] || { echo "::error::runner is not Apple silicon"; exit 1; }
+          command -v cmake || brew install cmake
+
+      - name: Code-signing identity (optional)
+        env:
+          P12: ${{ secrets.MACOS_CERT_P12 }}
+          PW: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "no MACOS_CERT_P12 secret: the app is signed ad-hoc"; exit 0; fi
+          KC="$RUNNER_TEMP/phdeskai-sign.keychain-db"; KCPW=$(openssl rand -hex 16)
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/c.p12"
+          security import "$RUNNER_TEMP/c.p12" -P "$PW" -f pkcs12 -k "$KC" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/c.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          H=$(security find-identity -p codesigning "$KC" | awk '/[0-9A-F]{40}/{print $2; exit}')
+          [ -n "$H" ] || { echo "::error::no code-signing identity in MACOS_CERT_P12"; exit 1; }
+          echo "PHDESKAI_MAC_IDENTITY=$H" >> "$GITHUB_ENV"
+
+      - name: Build engines
+        run: bash scripts/build-engine.sh
+
+      - name: Install app dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Build, sign and package (.pkg + .dmg)
+        run: bash scripts/release-macos.sh "$GITHUB_WORKSPACE/dist"
+
+      - name: Name the files
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f ./*.sha256 ./*.sig
+          ls "PhDeskAI-$VERSION.pkg" "PhDeskAI-$VERSION.dmg"
+          for f in *; do printf '%s  %s\n' "$(shasum -a 256 "$f" | cut -d' ' -f1)" "$f"; done > ../SHA256SUMS-macos-arm64.txt
+          mv ../SHA256SUMS-macos-arm64.txt .
+          cat SHA256SUMS-macos-arm64.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phdeskai-macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   sums:
     name: SHA256SUMS
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download
@@ -274,7 +363,7 @@ jobs:
           cat SHA256SUMS-*.txt > ../SHA256SUMS
           sha256sum -c ../SHA256SUMS
           V=$(sed -n 's/.*PhDeskAI-\([0-9.]*\)-setup\.exe$/\1/p' ../SHA256SUMS)
-          EXPECT=$(printf '%s\n' "PhDeskAI-$V-setup.exe" "PhDeskAI-$V-x86_64.AppImage" "PhDeskAI-$V-aarch64.AppImage" "phdeskai_${V}_amd64.deb" "phdeskai_${V}_arm64.deb" | sort)
+          EXPECT=$(printf '%s\n' "PhDeskAI-$V-setup.exe" "PhDeskAI-$V-x86_64.AppImage" "phdeskai_${V}_amd64.deb" "PhDeskAI-$V.pkg" "PhDeskAI-$V.dmg" | sort)
           GOT=$(awk '{print $2}' ../SHA256SUMS | sort)
           [ "$EXPECT" = "$GOT" ] || { echo "::error::unexpected file set:"; echo "$GOT"; exit 1; }
           mv ../SHA256SUMS SHA256SUMS
@@ -287,58 +376,76 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  draft-release:
-    name: Draft release
+  release:
+    name: Sign and publish the release
     needs: sums
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: phdeskai-*
           merge-multiple: true
           path: dist
-      - name: Upload to the draft release
+
+      - name: Sign for the updater
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256SUMS-*.txt
+          sha256sum -c SHA256SUMS
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::warning::no UPDATE_SIGNING_KEY secret: the installers have no .sig, so the in-app updater will not install them"
+            exit 0
+          fi
+          umask 077
+          KEY="$RUNNER_TEMP/update-signing.key"
+          printf '%s' "$UPDATE_SIGNING_KEY" | base64 --decode > "$KEY"
+          [ "$(wc -c < "$KEY")" -eq 32 ] || { echo "::error::UPDATE_SIGNING_KEY is not 32 bytes of base64"; rm -f "$KEY"; exit 1; }
+          cd ..
+          cargo run -q --release -p phdeskai-core --example release_sign -- sign-sums "$KEY" dist/SHA256SUMS dist
+          rm -f "$KEY"
+          # Checked with the public key built into the app: a key that does not match update_key.in stops here.
+          cargo run -q --release -p phdeskai-core --example release_sign -- verify-sums dist/SHA256SUMS dist
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cd dist
-          rm -f SHA256SUMS-*.txt
-          sha256sum -c SHA256SUMS
-          if DRAFT=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
-            [ "$DRAFT" = true ] || { echo "::error::release $TAG is already published; CI does not touch published releases"; exit 1; }
+          V=${TAG#v}
+          cat > notes.md <<NOTES
+          ## Downloads / ডাউনলোড
+
+          | System | File |
+          |---|---|
+          | macOS 13.3+ (Apple silicon: M1/M2/M3/M4) | \`PhDeskAI-$V.pkg\` (or \`.dmg\`) |
+          | Windows 10/11 (x64) | \`PhDeskAI-$V-setup.exe\` |
+          | Linux x86_64 | \`phdeskai_${V}_amd64.deb\` or \`.AppImage\` |
+
+          The apps are not signed by Apple or Microsoft: see [first launch](https://github.com/$GH_REPO#-first-launch).
+          অ্যাপগুলো Apple/Microsoft সার্টিফিকেট দিয়ে সাইন করা নয়; প্রথমবার খোলার নিয়ম README-তে আছে।
+
+          Checksums: \`SHA256SUMS\`.
+          NOTES
+          sed -i 's/^          //' notes.md
+          if STATE=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
+            [ "$STATE" = true ] || { echo "::error::release $TAG is already published; CI does not change published releases"; exit 1; }
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md --draft=false --latest
           else
-            gh release create "$TAG" --draft --verify-tag --title "PhDeskAI $TAG" \
-              --notes "Draft made by CI. The Windows and Linux files are not signed for PhDeskAI's updater yet: run scripts/release-all.sh $TAG on the release Mac, add the macOS files, then publish by hand."
+            gh release create "$TAG" dist/* --verify-tag --title "PhDeskAI $TAG" --notes-file notes.md --latest
           fi
-          # Check again right before uploading: only a draft is ever changed.
-          [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = true ] || { echo "::error::$TAG is not a draft"; exit 1; }
-          # Never replace a file the draft already has: scripts/release-all.sh may have signed it, and a new
-          # file under the old .sig would fail the updater's signature check. The same bytes are skipped; a
-          # different file stops the job.
-          ASSETS=$(gh release view "$TAG" --json assets -q '.assets[] | "\(.name) \(.digest)"')
-          NEW=()
-          for f in ./*; do
-            f=${f#./}
-            got=$(awk -v n="$f" '$1 == n {print $2}' <<<"$ASSETS")
-            want="sha256:$(sha256sum "$f" | awk '{print $1}')"
-            if [ -z "$got" ]; then
-              NEW+=("$f")
-            elif [ "$got" = "$want" ]; then
-              echo "already in the draft (same bytes): $f"
-            else
-              echo "::error::draft already has a different $f; delete the draft (or that asset and its .sig) first"
-              exit 1
-            fi
-          done
-          if [ "${#NEW[@]}" -gt 0 ]; then
-            # No --clobber: an asset that appeared since the check above makes the upload fail, never replaced.
-            gh release upload "$TAG" "${NEW[@]}"
-          fi
-          gh release view "$TAG" --json assets -q '.assets[] | "\(.name)  \(.size)"'
+          gh release view "$TAG" --json url,assets -q '.url, (.assets[] | "\(.name)  \(.size)")'

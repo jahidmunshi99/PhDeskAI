@@ -1,4 +1,4 @@
-//! Release signing for PhDeskAI's updater (run on the publisher's Mac only).
+//! Release signing for PhDeskAI's updater (used by the release workflow, or locally with the key).
 //!
 //!   cargo run -p phdeskai-core --example release_sign -- keygen <secret-key-file>
 //!       Makes a new Ed25519 key (32 random bytes, file 0600, never overwrites) and prints the public
@@ -12,7 +12,7 @@
 //!       Signs straight from a SHA256SUMS file ("<64 hex>  <name>" lines) without the installers: a
 //!       signature covers only the name and the SHA-256, so the files need not be downloaded. Writes
 //!       <out-dir>/<name>.sig for each line. The caller must have checked the sums against the published
-//!       files (scripts/release-all.sh compares them with GitHub's digest of every draft asset).
+//!       files (the release workflow checks them with sha256sum -c first).
 //!   cargo run -p phdeskai-core --example release_sign -- verify-sums <SHA256SUMS> <dir>
 //!       Checks <dir>/<name>.sig for every line with the app's own verifier.
 use base64::Engine;

@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/phdeskai-appicon.svg" alt="PhDeskAI" width="128"></p>
+
 <h1 align="center">PhDeskAI</h1>
 
 <p align="center">
@@ -20,9 +22,9 @@ Everything is on the [**latest release**](https://github.com/jahidmunshi99/PhDes
 
 | OS | File | Notes |
 |----|------|-------|
-| 🍎 **macOS** 13.3+, Apple silicon | `PhDeskAI-x.x.x.pkg` (or `.dmg`) | Not notarised — see [first launch](#-first-launch) |
+| 🍎 **macOS** 13.3+, Apple silicon (M1/M2/M3/M4) | `PhDeskAI-x.x.x.pkg` (or `.dmg`) | Not notarised — see [first launch](#-first-launch). Intel Macs are not supported |
 | 🪟 **Windows** 10/11, x64 (runs on Arm too) | `PhDeskAI-x.x.x-setup.exe` | Installs for your user only, no admin needed |
-| 🐧 **Linux** x86_64 / arm64 | `phdeskai_x.x.x_amd64.deb` / `_arm64.deb`, or `.AppImage` | Ubuntu 22.04+, Debian 12+ or similar |
+| 🐧 **Linux** x86_64 | `phdeskai_x.x.x_amd64.deb` or `.AppImage` | Ubuntu 22.04+, Debian 12+ or similar |
 
 The GPU is used where there is one: Metal on a Mac, Vulkan on Windows and Linux (no Vulkan driver = the CPU,
 slower but it works). A local model needs memory: pick one clearly smaller than your RAM (a 35B "A3B" model
@@ -45,7 +47,7 @@ The apps are not signed with Apple or Microsoft certificates, so each system war
 3. PhDeskAI installs for your user (no admin prompt) and appears in the Start menu.
 
 **Linux**
-- `.deb`: `sudo apt install ./phdeskai_x.x.x_amd64.deb` (use the `_arm64.deb` on Arm). PhDeskAI appears in your app menu.
+- `.deb`: `sudo apt install ./phdeskai_x.x.x_amd64.deb`. PhDeskAI appears in your app menu.
 - `.AppImage`: `chmod +x PhDeskAI-x.x.x-x86_64.AppImage` and run it. Ubuntu 24.04+ needs `sudo apt install libfuse2t64` first.
 
 You only do this once; updates install from inside PhDeskAI. Voice input asks for the microphone the first time.
@@ -138,8 +140,12 @@ You only do this once; updates install from inside PhDeskAI. Voice input asks fo
 - `app/src` — the React view. `extension/` — PhDeskAI for Chrome (Manifest V3). `tools/` — small helpers
   (picture text, PDF writer, app control on Windows/Linux).
 
-Build: `scripts/build-engine.sh` (engines from pinned sources), then `scripts/release-macos.sh`. Windows and
-Linux are built by GitHub Actions (`.github/workflows/release.yml`). Tests: `cargo test -p phdeskai-core`.
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) for macOS, Windows and Linux when a
+`vX.Y.Z` tag is pushed — see [`docs/RELEASING.md`](docs/RELEASING.md). Local Mac build: `scripts/build-engine.sh`
+then `scripts/release-macos.sh`. Tests: `cargo test -p phdeskai-core`.
+
+Project documentation (Bangla): [`docs/README.md`](docs/README.md) — architecture, code review, tech stack,
+rebrand notes and the release guide.
 
 ## 🙏 Third-party
 
@@ -150,13 +156,9 @@ pinned sources; their licences ship inside the app. Models are not bundled and k
 MIT — see [`LICENSE`](LICENSE). Not affiliated with any AI company — see [`DISCLAIMER.md`](DISCLAIMER.md).
 Security: [`SECURITY.md`](SECURITY.md).
 
-## ☕ Support
+## ⭐ Support
 
-This project is free and open-source. If it made your work easier, you can **buy me a coffee** — it
-genuinely helps me keep building and maintaining free tools like this. 🙏
-
-- **bKash/Nagad** (Personal · *Send Money*): **`01710378396`**
-
-ধন্যবাদ! / Thank you!
+PhDeskAI is free and open-source. If it helps you, star the repository and report problems in
+[Issues](https://github.com/jahidmunshi99/PhDeskAI/issues). ধন্যবাদ! / Thank you!
 
 <p align="center">PhDeskAI · based on BHAI by <a href="https://www.biswashost.com">BiswasHost</a> (MIT) 🇧🇩</p>

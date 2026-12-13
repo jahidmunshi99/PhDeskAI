@@ -1,4 +1,4 @@
-// From BHCapture: after switching the activation policy back to Regular (Dock icon shown again),
+// after switching the activation policy back to Regular (Dock icon shown again),
 // macOS draws the app's menus but they do not open until the app is re-activated. Bouncing the
 // activation through the Dock fixes it.
 #import <AppKit/AppKit.h>

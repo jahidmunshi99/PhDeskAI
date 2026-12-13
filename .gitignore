@@ -6,7 +6,7 @@ dist.noindex/
 .DS_Store
 *.p12
 *.cer
-# Internal working notes stay on this Mac, like every BH repo (never published).
+# Internal working notes stay on this Mac, (never published).
 CLAUDE.md
 third_party/
 app/src-tauri/binaries/

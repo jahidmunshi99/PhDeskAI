@@ -1,6 +1,6 @@
 //! Deciding whether a GitHub release is an update, and which installer to offer.
 //!
-//! The same rules as BHUninstaller / BHNotepad / BHServe:
+//! The rules:
 //!
 //! - **Only GitHub.** A download URL must be HTTPS on exactly `github.com` or
 //!   `objects.githubusercontent.com` -- an exact match, never a prefix (`github.com.evil.example`),
@@ -8,8 +8,8 @@
 //! - **Numbers, not strings.** `1.10.0` is newer than `1.9.3`.
 //! - **A failed check is never "you are up to date".** That is the caller's to keep apart; here a
 //!   reply that cannot be read is an error, never `Ok(None)`.
-//! - **Signed by BiswasHost.** Every installer has a `<name>.sig` next to it: an Ed25519 signature
-//!   (key kept off GitHub, on the publisher's Mac) over the file's name and SHA-256. A release asset
+//! - **Signed with the PhDeskAI release key.** Every installer has a `<name>.sig` next to it: an Ed25519 signature
+//!   (the key is a release secret, never in the repository) over the file's name and SHA-256. A release asset
 //!   without a valid signature is never opened, whoever managed to upload it.
 //! - **Nothing is installed behind the user's back.** The shell downloads on request and hands the
 //!   installer to the OS; the user approves it there.
@@ -49,7 +49,7 @@ struct GhRelease {
     assets: Vec<Asset>,
 }
 
-/// BiswasHost's update-signing public key (Ed25519). The private half never leaves the publisher's Mac.
+/// PhDeskAI's update-signing public key (Ed25519). The private half is the UPDATE_SIGNING_KEY release secret.
 pub const SIGNING_KEY: [u8; 32] = include!("update_key.in");
 
 /// What the signature covers: a fixed label, the installer's file name and its SHA-256.
@@ -61,7 +61,7 @@ pub fn signed_message(name: &str, sha256: &[u8; 32]) -> Vec<u8> {
     m
 }
 
-/// True when `sig_b64` is BiswasHost's signature of this installer.
+/// True when `sig_b64` is the PhDeskAI release key's signature of this installer.
 pub fn signature_ok(name: &str, sha256: &[u8; 32], sig_b64: &str) -> bool {
     use base64::Engine;
     let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) else { return false };
@@ -226,7 +226,7 @@ pub fn expected_asset(version: &str, os: &str, arch: &str, linux_rpm: bool) -> O
 }
 
 /// The update offered for a version learned from the redirect. The size is unknown here: the download
-/// is still capped, and the BiswasHost signature decides whether it is ever opened.
+/// is still capped, and the release signature decides whether it is ever opened.
 pub fn from_version(version: &str, current: &str, os: &str, arch: &str, linux_rpm: bool) -> Option<Available> {
     if !is_newer(version, current) {
         return None;
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn only_biswashost_signatures_pass() {
+    fn only_release_key_signatures_pass() {
         use base64::Engine;
         use ed25519_dalek::Signer;
         let d = [7u8; 32];

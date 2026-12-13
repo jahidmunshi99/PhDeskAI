@@ -26,7 +26,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 /// The extension's fixed ID (from the public key in extension/manifest.json).
-pub const EXTENSION_ID: &str = "cjipknbnfjfeeogdeidoolohjhcgcknp";
+pub const EXTENSION_ID: &str = "lfhhahikfbeidhhfommphcjacobhbian";
 pub const HOST_NAME: &str = "io.github.jahidmunshi99.phdeskai";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 /// Lines from the extension above this are dropped (page text is capped far lower by the read script).

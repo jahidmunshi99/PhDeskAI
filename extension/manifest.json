@@ -3,7 +3,7 @@
   "name": "PhDeskAI for Chrome",
   "version": "0.3.2",
   "description": "Lets your local PhDeskAI app use Chrome, in its own PhDeskAI tab group, with your approval for every new site, click, typing and upload.",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwc1Ei82p24doJ5vffRKkpGUNQO2ukn7tGNrCYtNu8FAWD/XSkRHcpw2hiXWbYN/TnZz5vVHpOckKlICVswu7zGuTWxBH1DpvZChBytpNcOtK58Boqnh8BuKOSspUSTRVUG4/BaxKILDeQtJ7g+jnUUvByB3pm457OAJda+et2OGubY/cQunHVulIy5TrB9wKzIGk1hoifvY35iX+RfwJk/5kQk0gpH66CS4UgTSyfdCK6K46O7lhgK0pTMK6aPBefNTUvckokoOdm3Lq6i4Qpf2D4du9HyMXRZ9VfqoguV50yM5HwxZ3Qqk3DzXLBcgkz1SBTAP704Fm0cn8WQH7HwIDAQAB",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo5ANU1Bz7d4/gRl16kp0QdetH9NDhXI1fDYS+WRIHx/aKWDOSusg5quKJZXJseAgbAxsEwWodiPSfev+CvXKlONKgRbTNXHrJEWOk3u2qHCtA4HwNHNu0Hoxkp2FFejW5/L7TnDGwZ6Sm8DZHClcqFGUt3MGslEzwdwMf3fvFRMdpkcVSGlLoNiKgXOjj4qhXYGndx5Vs8N+YPp2BfKJWlwJuESH5yQVXL7XR6HDeF8bzaL8zU8viE8Nj6ix2j/sUsNOJWe91DjcUjq/BGhLBVIRNmoDL+EHHPRhehsEWUtbUgwetZiFnwkGN7xqkbZBhy/jXKzNm3PdRsQ8qZ+rVQIDAQAB",
   "minimum_chrome_version": "116",
   "background": { "service_worker": "background.js" },
   "permissions": ["nativeMessaging", "debugger", "tabs", "tabGroups", "alarms", "storage"],

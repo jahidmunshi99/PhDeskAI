@@ -1,4 +1,4 @@
-//! Checking for, downloading and starting a newer PhDeskAI (the BH family pattern, from BHCapture):
+//! Checking for, downloading and starting a newer PhDeskAI :
 //! a check a little after launch and every few hours, a Settings section and a tray item, a banner
 //! when a new version appears. Only GitHub release assets of jahidmunshi99/PhDeskAI are downloaded, into
 //! a private folder; only the file this process downloaded is ever started; nothing installs without

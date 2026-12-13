@@ -3397,7 +3397,7 @@ fn mac_control_open_pane(which: String) -> CmdResult<()> {
     }
 }
 
-// ---------- menu-bar app (same pattern as BHCapture / BHChat) ----------
+// ---------- menu-bar app  ----------
 // Closing the window only hides it: PhDeskAI stays in the menu bar, and the Dock icon is shown only while
 // the window is open. Windows/Linux: the same with the tray icon; a hidden window has no taskbar button,
 // so nothing else needs switching there (`set_dock` is macOS-only).

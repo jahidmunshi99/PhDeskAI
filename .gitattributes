@@ -1,0 +1,8 @@
+# Line endings: LF in the repository and in checkouts on every OS (shell scripts break with CRLF).
+* text=auto eol=lf
+*.png binary
+*.icns binary
+*.ico binary
+*.ttf binary
+*.bin binary
+*.traineddata binary

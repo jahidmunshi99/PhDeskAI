@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/phdeskai-core", "crates/phdeskai-bridge", "app/src-tauri", "tools/phdeskai-control-rs"]
 
 [workspace.package]
-version = "0.2.22"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["jahidmunshi99"]

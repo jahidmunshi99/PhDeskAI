@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Builds the macOS release on THIS Mac: PhDeskAI.app for Apple silicon (the engines use Metal; Intel Macs are
-# not supported), signed with the persistent "BHTerminal Dev" identity so the Microphone permission
+# not supported), signed with $PHDESKAI_MAC_IDENTITY (a persistent self-signed certificate keeps the Microphone
+# permission across updates) or, when that is not set, ad-hoc ("-"). Neither is notarised by Apple.
 # survives updates, wrapped as a branded .pkg and a .dmg.
 #
 # Needs the engines first: scripts/build-engine.sh (llama-server, whisper-cli, sd-cli, phdeskai-chrome-bridge).
@@ -10,7 +11,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-"$HERE/dist"}
-IDENTITY="BHTerminal Dev"
+IDENTITY="${PHDESKAI_MAC_IDENTITY:--}"
 BUNDLE_ID=io.github.jahidmunshi99.phdeskai
 TRIPLE=aarch64-apple-darwin
 
@@ -54,8 +55,12 @@ codesign --verify --deep --strict "$APP"
 SIGINFO=$(codesign -d --verbose=2 "$APP" 2>&1)
 case "$SIGINFO" in *"flags=0x10000(runtime)"*) ;; *) echo "hardened runtime missing" >&2; exit 1 ;; esac
 REQ=$(codesign -d -r- "$APP" 2>&1)
-echo "$REQ" | grep -q 'certificate leaf' || { echo "signature does not use the certificate:"; echo "$REQ"; exit 1; } >&2
-echo "$REQ" | grep -q 'cdhash' && { echo "ad-hoc signature (cdhash) -- refusing to ship" >&2; exit 1; }
+if [ "$IDENTITY" != "-" ]; then
+  echo "$REQ" | grep -q 'certificate leaf' || { echo "signature does not use the certificate:"; echo "$REQ"; exit 1; } >&2
+  echo "$REQ" | grep -q 'cdhash' && { echo "ad-hoc signature (cdhash) although $IDENTITY was asked for" >&2; exit 1; }
+else
+  echo "note: ad-hoc signed (no PHDESKAI_MAC_IDENTITY); macOS asks for 'Open Anyway' once, and the Microphone permission is asked again after each update" >&2
+fi
 
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 echo "==> PhDeskAI $VERSION (Apple silicon), signed with $IDENTITY"
@@ -100,10 +105,13 @@ DMG="$OUT/PhDeskAI-$VERSION.dmg"
 rm -f "$DMG"
 hdiutil create -quiet -volname "PhDeskAI $VERSION" -srcfolder "$DMGSRC" -fs HFS+ -format UDZO "$DMG"
 
-# Update signatures (the app refuses an installer without one). BiswasHost's family update key: one
-# 32-byte Ed25519 key for every BH app, kept on this Mac only (never in a repository).
-KEY="${BH_UPDATE_KEY:-$HOME/.bh-release/update-signing.key}"
-[ -f "$KEY" ] || { echo "missing $KEY (the update signing key)" >&2; exit 1; }
-(cd "$HERE" && nice -n 10 cargo run -q --release -p phdeskai-core --example release_sign -- sign "$KEY" "$PKG" "$DMG")
+# Update signatures (the app's updater refuses an installer without one). In CI the release job signs every
+# file centrally from SHA256SUMS (see .github/workflows/release.yml); here only when a local key exists.
+KEY="${PHDESKAI_UPDATE_KEY:-$HOME/.phdeskai-release/update-signing.key}"
+if [ -f "$KEY" ]; then
+  (cd "$HERE" && nice -n 10 cargo run -q --release -p phdeskai-core --example release_sign -- sign "$KEY" "$PKG" "$DMG")
+else
+  echo "note: no update-signing key at $KEY; installers are not signed for the updater (CI signs them)" >&2
+fi
 (cd "$OUT" && shasum -a 256 "PhDeskAI-$VERSION.pkg" "PhDeskAI-$VERSION.dmg" > "PhDeskAI-$VERSION.sha256")
-ls -lh "$PKG" "$PKG.sig" "$DMG" "$DMG.sig"
+ls -lh "$PKG" "$DMG"
