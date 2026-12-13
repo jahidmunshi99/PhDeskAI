@@ -13,6 +13,8 @@ name: Release
 on:
   push:
     tags: ['v*']
+    # ci/macos: only the macOS build (a quick check of macOS changes); no release.
+    branches: ['ci/macos']
   workflow_dispatch:
     inputs:
       publish:
@@ -30,6 +32,7 @@ concurrency:
 jobs:
   build:
     name: build (${{ matrix.id }})
+    if: github.ref != 'refs/heads/ci/macos'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     strategy:
@@ -321,14 +324,25 @@ jobs:
           echo "PHDESKAI_MAC_IDENTITY=$H" >> "$GITHUB_ENV"
 
       - name: Build engines
-        run: bash scripts/build-engine.sh
+        run: |
+          set -o pipefail
+          bash scripts/build-engine.sh 2>&1 | tee -a "$RUNNER_TEMP/mac-build.log"
 
       - name: Install app dependencies
         working-directory: app
         run: npm ci
 
       - name: Build, sign and package (.pkg + .dmg)
-        run: bash scripts/release-macos.sh "$GITHUB_WORKSPACE/dist"
+        run: |
+          set -o pipefail
+          bash scripts/release-macos.sh "$GITHUB_WORKSPACE/dist" 2>&1 | tee -a "$RUNNER_TEMP/mac-build.log"
+
+      # The end of the log as annotations, so a failure can be read from the check run alone.
+      - name: Show the end of the log
+        if: failure()
+        run: |
+          [ -f "$RUNNER_TEMP/mac-build.log" ] || exit 0
+          tail -n 40 "$RUNNER_TEMP/mac-build.log" | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::${l:0:300}"; done
 
       - name: Name the files
         env:
