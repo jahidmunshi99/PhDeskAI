@@ -10,11 +10,14 @@ Windows ও Linux বিল্ড হয়, আপডেটের জন্য 
    - `app/src-tauri/tauri.conf.json` → `version`
    - `app/package.json` → `version` (তারপর `cd app && npm install --package-lock-only`)
 2. কমিট ও পুশ করুন।
-3. ট্যাগ দিন: `git tag v1.0.1 && git push origin v1.0.1`
+3. রিলিজ চালু করুন, দুটোর যেকোনো একভাবে:
+   - **সবচেয়ে সহজ:** GitHub-এ **Actions › Release › Run workflow**, "publish" টিক দিয়ে **Run workflow**। এটা নিজেই
+     `v<ভার্সন>` ট্যাগ বানিয়ে রিলিজ প্রকাশ করবে।
+   - অথবা টার্মিনালে: `git tag v1.0.1 && git push origin v1.0.1`
 4. **Actions** ট্যাবে "Release" ওয়ার্কফ্লো দেখুন (প্রায় ১–২ ঘণ্টা; Windows-এ Vulkan টুলচেইন প্রথমবার বেশি সময় নেয়)।
 5. শেষ হলে https://github.com/jahidmunshi99/PhDeskAI/releases/latest-এ ফাইলগুলো আসবে।
 
-ট্যাগ ছাড়া পরীক্ষা: Actions › Release › **Run workflow**। তখন শুধু Artifacts হিসেবে ফাইল পাবেন, রিলিজ হবে না।
+শুধু পরীক্ষা: "publish" টিক না দিয়ে Run workflow চালালে শুধু Artifacts হিসেবে ফাইল পাবেন, রিলিজ হবে না।
 
 ## GitHub Secrets
 

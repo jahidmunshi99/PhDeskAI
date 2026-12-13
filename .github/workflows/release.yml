@@ -3,7 +3,8 @@
 # - A pushed tag vX.Y.Z (matching the version in tauri.conf.json) builds everything, signs every installer for
 #   the in-app updater with the UPDATE_SIGNING_KEY secret (when set) and PUBLISHES the release for that tag.
 #   An existing published release is never changed.
-# - "Run workflow" (workflow_dispatch) builds the same files as workflow artifacts only (test runs).
+# - "Run workflow" (workflow_dispatch) builds the same files as workflow artifacts; with "publish" ticked it
+#   also creates the tag v<version> on that commit and publishes the release, like a pushed tag.
 # - Secrets (all optional, see docs/RELEASING.md):
 #     UPDATE_SIGNING_KEY   base64 of the 32-byte Ed25519 seed whose public half is crates/phdeskai-core/src/update_key.in
 #     MACOS_CERT_P12 / MACOS_CERT_PASSWORD   a persistent code-signing certificate for the Mac app (else ad-hoc)
@@ -13,6 +14,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a release v<version from tauri.conf.json> from this commit (creates the tag)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -379,7 +385,7 @@ jobs:
   release:
     name: Sign and publish the release
     needs: sums
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -422,10 +428,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          V=${TAG#v}
+          V=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          if [ "$REF_TYPE" = tag ]; then TAG=$REF_NAME; else TAG=v$V; fi
+          [ "$TAG" = "v$V" ] || { echo "::error::tag $TAG does not match the app version v$V"; exit 1; }
           cat > notes.md <<NOTES
           ## Downloads / ডাউনলোড
 
@@ -441,11 +450,16 @@ jobs:
           Checksums: \`SHA256SUMS\`.
           NOTES
           sed -i 's/^          //' notes.md
-          if STATE=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
-            [ "$STATE" = true ] || { echo "::error::release $TAG is already published; CI does not change published releases"; exit 1; }
-            gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --notes-file notes.md --draft=false --latest
-          else
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A release made by hand on GitHub (e.g. to create the tag) is filled in only while it has no files:
+            # CI never replaces a file that is already published.
+            N=$(gh release view "$TAG" --json assets -q '.assets | length')
+            [ "$N" = 0 ] || { echo "::error::release $TAG already has files; CI does not change them"; exit 1; }
+            gh release upload "$TAG" dist/*
+            gh release edit "$TAG" --title "PhDeskAI $TAG" --notes-file notes.md --draft=false --latest
+          elif [ "$REF_TYPE" = tag ]; then
             gh release create "$TAG" dist/* --verify-tag --title "PhDeskAI $TAG" --notes-file notes.md --latest
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "PhDeskAI $TAG" --notes-file notes.md --latest
           fi
           gh release view "$TAG" --json url,assets -q '.url, (.assets[] | "\(.name)  \(.size)")'
