@@ -53,7 +53,8 @@ codesign --force --options runtime --entitlements "$ENT" --sign "$IDENTITY" --id
 codesign --verify --deep --strict "$APP"
 # (Read into a variable first: "grep -q" closing a pipe early fails the pipeline under pipefail.)
 SIGINFO=$(codesign -d --verbose=2 "$APP" 2>&1)
-case "$SIGINFO" in *"flags=0x10000(runtime)"*) ;; *) echo "hardened runtime missing" >&2; exit 1 ;; esac
+# (Ad-hoc signatures read "flags=0x10002(adhoc,runtime)", certificate ones "flags=0x10000(runtime)".)
+[[ "$SIGINFO" =~ flags=0x[0-9a-f]+\(([a-z-]+,)*runtime(,[a-z-]+)*\) ]] || { echo "hardened runtime missing" >&2; echo "$SIGINFO" >&2; exit 1; }
 REQ=$(codesign -d -r- "$APP" 2>&1)
 if [ "$IDENTITY" != "-" ]; then
   echo "$REQ" | grep -q 'certificate leaf' || { echo "signature does not use the certificate:"; echo "$REQ"; exit 1; } >&2
