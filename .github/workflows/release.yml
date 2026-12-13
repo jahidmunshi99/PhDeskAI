@@ -343,7 +343,7 @@ jobs:
         run: |
           [ -f "$RUNNER_TEMP/mac-build.log" ] || exit 0
           # One annotation (GitHub keeps only 10 per step): lines joined with %0A.
-          MSG=$(tail -n 60 "$RUNNER_TEMP/mac-build.log" | cut -c1-300 | sed 's/%/%25/g; s/\r//g' | awk 'BEGIN{ORS="%0A"} {print}')
+          MSG=$(tail -n 25 "$RUNNER_TEMP/mac-build.log" | sed "s|$GITHUB_WORKSPACE|.|g; s|$TMPDIR||g" | cut -c1-200 | sed 's/%/%25/g; s/\r//g' | awk 'BEGIN{ORS="%0A"} {print}')
           echo "::error title=macOS build log (end)::$MSG"
 
       - name: Name the files

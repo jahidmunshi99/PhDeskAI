@@ -104,7 +104,12 @@ cp -R "$APP" "$DMGSRC/"
 ln -s /Applications "$DMGSRC/Applications"
 DMG="$OUT/PhDeskAI-$VERSION.dmg"
 rm -f "$DMG"
-hdiutil create -quiet -volname "PhDeskAI $VERSION" -srcfolder "$DMGSRC" -fs HFS+ -format UDZO "$DMG"
+# hdiutil fails now and then with "Resource busy" (Spotlight/XProtect scanning the new image): retry.
+for try in 1 2 3 4 5; do
+  hdiutil create -quiet -volname "PhDeskAI $VERSION" -srcfolder "$DMGSRC" -fs HFS+ -format UDZO "$DMG" && break
+  [ "$try" = 5 ] && { echo "hdiutil failed 5 times" >&2; exit 1; }
+  echo "hdiutil failed (try $try), retrying" >&2; rm -f "$DMG"; sleep $((try * 10))
+done
 
 # Update signatures (the app's updater refuses an installer without one). In CI the release job signs every
 # file centrally from SHA256SUMS (see .github/workflows/release.yml); here only when a local key exists.
