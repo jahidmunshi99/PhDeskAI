@@ -8,7 +8,7 @@
   with every step shown and approved. No account, no cloud, no telemetry.
 </p>
 
-<p align="center"><i>Maintained by <a href="https://github.com/jahidmunshi99">jahidmunshi99</a> · based on <a href="https://github.com/wpexpertinbd/BHAI">BHAI</a> by BiswasHost (MIT)</i></p>
+<p align="center"><i>Maintained by <a href="https://github.com/jahidmunshi99">jahidmunshi99</a></i></p>
 
 <p align="center">
   <img src="docs/screenshot-main.png" alt="PhDeskAI: chats on the left, the AI asking to approve a code change in the middle, the project's files on the right" width="900">
@@ -144,8 +144,8 @@ Releases are built by GitHub Actions (`.github/workflows/release.yml`) for macOS
 `vX.Y.Z` tag is pushed — see [`docs/RELEASING.md`](docs/RELEASING.md). Local Mac build: `scripts/build-engine.sh`
 then `scripts/release-macos.sh`. Tests: `cargo test -p phdeskai-core`.
 
-Project documentation (Bangla): [`docs/README.md`](docs/README.md) — architecture, code review, tech stack,
-rebrand notes and the release guide.
+Project documentation (Bangla): [`docs/README.md`](docs/README.md) — architecture, code review, tech stack
+and the release guide.
 
 ## 🙏 Third-party
 
@@ -161,4 +161,4 @@ Security: [`SECURITY.md`](SECURITY.md).
 PhDeskAI is free and open-source. If it helps you, star the repository and report problems in
 [Issues](https://github.com/jahidmunshi99/PhDeskAI/issues). ধন্যবাদ! / Thank you!
 
-<p align="center">PhDeskAI · based on BHAI by <a href="https://www.biswashost.com">BiswasHost</a> (MIT) 🇧🇩</p>
+<p align="center">PhDeskAI · Made in Bangladesh 🇧🇩</p>

@@ -1,7 +1,6 @@
 # Disclaimer
 
 PhDeskAI is an independent, open-source project maintained by [jahidmunshi99](https://github.com/jahidmunshi99).
-It is based on [BHAI](https://github.com/wpexpertinbd/BHAI) by [BiswasHost](https://www.biswashost.com), used under the MIT License.
 
 It is **not affiliated with, endorsed by, or derived from** Anthropic, OpenAI, Google, Meta, Alibaba
 (Qwen), Hugging Face, LM Studio, Ollama or any other AI company or product. Those names are trademarks of
