@@ -11,13 +11,13 @@ Windows ও Linux বিল্ড হয়, আপডেটের জন্য 
    - `app/package.json` → `version` (তারপর `cd app && npm install --package-lock-only`)
 2. কমিট ও পুশ করুন।
 3. রিলিজ চালু করুন, দুটোর যেকোনো একভাবে:
-   - **সবচেয়ে সহজ:** GitHub-এ **Actions › Release › Run workflow**, "publish" টিক দিয়ে **Run workflow**। এটা নিজেই
+   - **সবচেয়ে সহজ:** GitHub-এ **Actions › Release › Run workflow** চাপুন, তারপর সবুজ **Run workflow** ("publish" আগে থেকেই টিক দেওয়া থাকে)। এটা নিজেই
      `v<ভার্সন>` ট্যাগ বানিয়ে রিলিজ প্রকাশ করবে।
    - অথবা টার্মিনালে: `git tag v1.0.1 && git push origin v1.0.1`
 4. **Actions** ট্যাবে "Release" ওয়ার্কফ্লো দেখুন (প্রায় ১–২ ঘণ্টা; Windows-এ Vulkan টুলচেইন প্রথমবার বেশি সময় নেয়)।
 5. শেষ হলে https://github.com/jahidmunshi99/PhDeskAI/releases/latest-এ ফাইলগুলো আসবে।
 
-শুধু পরীক্ষা: "publish" টিক না দিয়ে Run workflow চালালে শুধু Artifacts হিসেবে ফাইল পাবেন, রিলিজ হবে না।
+শুধু পরীক্ষা: "publish"-এর টিক তুলে দিয়ে Run workflow চালালে শুধু Artifacts হিসেবে ফাইল পাবেন, রিলিজ হবে না।
 
 ## GitHub Secrets
 
