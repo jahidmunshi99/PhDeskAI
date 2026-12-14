@@ -1,7 +1,8 @@
 PhDeskAI — third-party software bundled inside PhDeskAI.app
 ====================================================
 
-PhDeskAI itself is MIT-licensed; its licence text, with all copyright notices, is in PhDeskAI-LICENSE.txt.
+PhDeskAI itself is MIT-licensed (PhDeskAI-LICENSE.txt). Code it builds on is listed with its licence in
+THIRD_PARTY_LICENSES.txt.
 
 PhDeskAI.app/Contents/MacOS contains these engines, built unchanged from their pinned upstream sources:
 

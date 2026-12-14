@@ -60,7 +60,7 @@
     "category": "DeveloperTool",
     "shortDescription": "Chat and code with a local AI model.",
     "longDescription": "PhDeskAI is a desktop chat and coding agent for local AI models: it runs GGUF models itself (llama.cpp built in), or talks to LM Studio, Ollama or any OpenAI-compatible server. Open a project folder, attach screenshots and files, and let the model read, search, edit and run commands \u2014 each change and command asks first, unless you choose a looser permission mode for that chat.",
-    "copyright": "Copyright (c) 2026 jahidmunshi99",
+    "copyright": "Copyright (c) 2026 ProgHive",
     "macOS": {
       "minimumSystemVersion": "13.3"
     },

@@ -153,7 +153,7 @@ llama.cpp, whisper.cpp, stable-diffusion.cpp (MIT) and Tesseract (Apache-2.0) ar
 pinned sources; their licences ship inside the app. Models are not bundled and keep their own licences.
 
 ## 📄 License
-MIT — see [`LICENSE`](LICENSE). Not affiliated with any AI company — see [`DISCLAIMER.md`](DISCLAIMER.md).
+MIT — see [`LICENSE`](LICENSE); code PhDeskAI builds on: [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES). Not affiliated with any AI company — see [`DISCLAIMER.md`](DISCLAIMER.md).
 Security: [`SECURITY.md`](SECURITY.md).
 
 ## ⭐ Support
