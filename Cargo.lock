@@ -3816,7 +3816,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phdeskai"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ashpd 0.13.13",
  "base64 0.22.1",
@@ -3852,14 +3852,14 @@ dependencies = [
 
 [[package]]
 name = "phdeskai-bridge"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "phdeskai-control-rs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "png",
  "serde",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "phdeskai-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
