@@ -4,6 +4,8 @@ import { exitCodeOf, picturePaths, type Message, type PendingApproval, type Text
 import { useComposed } from "../lib/overlay";
 import { api } from "../lib/api";
 import { isMac, revealLabel } from "../lib/platform";
+import { splitCall, toolLabel } from "../lib/catalog";
+import { TileByName } from "./ConnectorTile";
 import { Markdown } from "./Markdown";
 
 export function DiffView({ diff }: { diff: string }) {
@@ -198,6 +200,12 @@ const KIND: Record<string, [string, string]> = {
   mac_scroll: ["Scrolled", "time"],
 };
 
+/** "List pull requests · GitHub" for a connector's step; null for every other step. */
+function callTitle(t: { name: string; summary: string }): string | null {
+  const c = t.name.startsWith("mcp__") ? splitCall(t.summary) : null;
+  return c && `${toolLabel(c.tool)} · ${c.server}`;
+}
+
 /** "Read 3 files, ran 2 commands" — what a run of steps did, in words. */
 export function activityTitle(tools: Message[]): string {
   const counts = new Map<string, number>();
@@ -223,9 +231,9 @@ function StepRow({ m }: { m: Message }) {
     <div className="step">
       <button className="step-head" onClick={() => hasBody && setOpen(!open)} aria-expanded={open} disabled={!hasBody}>
         <span className="tool-icon" aria-hidden>
-          <ToolIcon name={t.name} />
+          {callTitle(t) ? <TileByName name={splitCall(t.summary)!.server} size={18} /> : <ToolIcon name={t.name} />}
         </span>
-        <span className={`step-text${raw ? " mono" : ""}`}>{t.summary}</span>
+        <span className={`step-text${raw ? " mono" : ""}`}>{callTitle(t) ?? t.summary}</span>
         <StepBadge t={t} />
         {hasBody && <span className="chev">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>}
       </button>
@@ -251,11 +259,20 @@ export const ActivityGroup = memo(function ActivityGroup({ tools, thoughts, live
   // Page screenshots it took show too (the last two), so the user sees what the AI looked at.
   const withShots = tools.filter((m) => m.images?.length).slice(-2);
   // One step: its own description is the clearest title.
-  const title = tools.length === 1 ? tools[0]!.tool!.summary : activityTitle(tools);
+  const title = tools.length === 1 ? (callTitle(tools[0]!.tool!) ?? tools[0]!.tool!.summary) : activityTitle(tools);
+  // The services it used, as tiles.
+  const services = [...new Set(tools.filter((m) => m.tool && callTitle(m.tool)).map((m) => splitCall(m.tool!.summary)!.server))].slice(0, 4);
   return (
     <div className={`activity${open ? " open" : ""}`}>
       <button className="activity-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         {live ? <span className="spinner" aria-hidden /> : null}
+        {services.length > 0 && (
+          <span className="tile-stack">
+            {services.map((n) => (
+              <TileByName key={n} name={n} />
+            ))}
+          </span>
+        )}
         <span className={`activity-title${tools.length === 1 && title.startsWith("$ ") ? " mono" : ""}`}>{title}</span>
         {failed > 0 && <span className="activity-flag err">{failed} failed</span>}
         {declined > 0 && <span className="activity-flag">{declined} declined</span>}
@@ -414,6 +431,30 @@ export const AssistantMessage = memo(function AssistantMessage({
 const TITLE: Record<string, string> = { edit: "Allow this change?", command: "Run this command?", browse: "Open this page?", fetch: "Read this page?", outside: "Let PhDeskAI read this? It is outside the project.", extract: "Unpack this zip?", click: "Click this?", type: "Type this text?", fill: "Fill in these fields?", upload: "Upload these files?", script: "Run this JavaScript in the page?", memory: "Save this to memory?", server: "Run this on the server?", server_danger: "Run this on the server? It may change something there.", agent: "Hand this to another AI?", agent_ro: "Hand this to another AI?", agent_edit: "Let another AI change files?", mcp: "Use this connector tool?", mcp_read: "Let PhDeskAI read with this connector?", mcp_danger: "Send, post, pay or delete with this connector? This asks every time.", mail: "Let PhDeskAI read your mail?", mail_draft: "Save this draft? You send it yourself.", mac: "Act in another app?", mac_app: isMac ? "Mac app control:" : "App control:" };
 const VERB: Record<string, string> = { edit: "Allow", command: "Run", browse: "Open", fetch: "Read", outside: "Allow for this chat", extract: "Unpack", click: "Click", type: "Type", fill: "Fill in", upload: "Upload", script: "Run", memory: "Save", server: "Run", server_danger: "Run", agent: "Run read-only", agent_ro: "Run read-only", agent_edit: "Run and allow edits", mac: "Allow", mac_app: "Allow in this chat" };
 
+/** What a connector tool is asked to do, field by field. All of it: nothing is cut or left out. */
+function CallFields({ command }: { command: string }) {
+  const json = command.slice(command.indexOf("\n") + 1);
+  let v: unknown;
+  try {
+    v = JSON.parse(json);
+  } catch {
+    v = null;
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return <pre className="cmd soft">{json}</pre>;
+  const rows = Object.entries(v);
+  if (!rows.length) return null;
+  return (
+    <dl className="call-fields">
+      {rows.map(([k, x]) => (
+        <div key={k}>
+          <dt>{k}</dt>
+          <dd>{typeof x === "string" ? x || "(empty)" : JSON.stringify(x, null, 2)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export function ApprovalCard({
   a,
   onAnswer,
@@ -423,11 +464,23 @@ export function ApprovalCard({
 }) {
   const [denying, setDenying] = useState(false);
   const [reason, setReason] = useState("");
+  const call = a.kind.startsWith("mcp") ? splitCall(a.summary) : null;
   return (
     <div className="approval" role="group" aria-label="Approval needed">
-      <div className="approval-title">
-        {TITLE[a.kind]} <span className="muted">{a.kind === "mac" ? a.summary.split("\n")[0] : a.summary}</span>
-      </div>
+      {call ? (
+        <div className="approval-title of-connector">
+          <TileByName name={call.server} size={26} />
+          <span title={call.tool}>{toolLabel(call.tool)}?</span>
+          <span className="muted">
+            {call.server}
+            {a.kind === "mcp_read" ? " · only looks" : a.kind === "mcp_danger" ? " · sends, pays or deletes: asks every time" : " · changes something"}
+          </span>
+        </div>
+      ) : (
+        <div className="approval-title">
+          {TITLE[a.kind]} <span className="muted">{a.kind === "mac" ? a.summary.split("\n")[0] : a.summary}</span>
+        </div>
+      )}
       {a.diff && <DiffView diff={a.diff} />}
       {a.image && (
         <div className="approval-shot">
@@ -440,7 +493,8 @@ export function ApprovalCard({
       {a.kind === "mac" && a.summary.includes("\n") && <div className="approval-note mac-risk">{a.summary.split("\n").slice(1).join(" ")}</div>}
       {a.kind === "mac_app" && a.command && <div className="approval-note">{a.command}</div>}
       {a.kind === "mac" && a.command && <div className="muted small">The full text PhDeskAI will type:</div>}
-      {a.command && a.kind !== "mac_app" && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
+      {call && a.command && <CallFields command={a.command} />}
+      {!call && a.command && a.kind !== "mac_app" && <pre className={a.kind === "command" || a.kind === "script" ? "cmd" : "cmd soft"}>{a.command}</pre>}
       {a.kind.startsWith("agent") && (
         <div className="approval-note">
           {a.kind === "agent_edit"
@@ -471,7 +525,7 @@ export function ApprovalCard({
       ) : (
         <div className="approval-actions">
           <button className="btn primary" onClick={() => onAnswer("allow")}>
-            {VERB[a.kind]}
+            {VERB[a.kind] ?? "Allow once"}
           </button>
           {(a.kind === "browse" || a.kind === "click") && (
             <button className="btn" onClick={() => onAnswer("allow_site")} title="Clicking and opening links shown on this site will not ask again in this chat. Typing, and addresses PhDeskAI makes up itself, still ask.">
@@ -488,7 +542,7 @@ export function ApprovalCard({
               <button className="btn" onClick={() => onAnswer("allow_site")} title="Pages on this site will be read without asking again in this chat.">
                 Allow in this chat
               </button>
-              <button className="btn" onClick={() => onAnswer("allow_always")} title="Pages on this site will be read without asking, in every chat. Remove it any time in Settings › Internet.">
+              <button className="btn" onClick={() => onAnswer("allow_always")} title="Pages on this site will be read without asking, in every chat. Remove it any time in Settings › General › Internet.">
                 Allow always
               </button>
             </>
@@ -505,7 +559,12 @@ export function ApprovalCard({
           )}
           {a.kind === "mcp_read" && (
             <button className="btn" onClick={() => onAnswer("allow_site")} title="This connector's reading tools (get, list, search…) will not ask again in this chat. Tools that change, send, post, pay or delete still ask.">
-              Allow its reading tools in this chat
+              Allow in this chat
+            </button>
+          )}
+          {a.kind === "mcp" && (
+            <button className="btn" onClick={() => onAnswer("allow_site")} title="This one tool will not ask again in this chat. The connector's other changing tools still ask.">
+              Allow in this chat
             </button>
           )}
           {a.kind === "agent" && (

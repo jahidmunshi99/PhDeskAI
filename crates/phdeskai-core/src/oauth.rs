@@ -35,9 +35,18 @@ pub struct Tokens {
     pub resource: String,
     #[serde(default)]
     pub scope: Option<String>,
+    /// The connector's own address. `resource` can be shorter (the server's name for itself). "" = saved by an
+    /// earlier version, which only kept `resource`.
+    #[serde(default)]
+    pub server: String,
 }
 
 impl Tokens {
+    /// Whether this sign-in was made for the connector at `url`.
+    pub fn is_for(&self, url: &str) -> bool {
+        if self.server.is_empty() { self.resource == url } else { self.server == url }
+    }
+
     /// True when the token expires within 60 seconds (unknown expiry = not expired).
     pub fn expired_soon(&self, now_secs: u64) -> bool {
         match self.expires_at {
@@ -232,6 +241,16 @@ fn canonical_resource(u: &Url) -> String {
     let path = u.path();
     let path = if path == "/" { "" } else { path };
     format!("{}{}", u.origin().ascii_serialization(), path)
+}
+
+/// The address itself asks for reading only (Supabase's way).
+fn read_only(u: &Url) -> bool {
+    u.query_pairs().any(|(k, v)| k == "read_only" && v == "true")
+}
+
+/// Without the scopes that change something or show stored secrets, whatever the server suggests.
+fn reading_scopes(scope: &str) -> String {
+    scope.split_whitespace().filter(|s| !s.ends_with(":write") && !s.starts_with("secrets:")).collect::<Vec<_>>().join(" ")
 }
 
 fn pkce_challenge(verifier: &str) -> String {
@@ -469,9 +488,11 @@ async fn token_request(
 /// Full sign-in. `open` is called once with the authorization URL (the app opens it in the user's browser).
 /// Waits up to `wait` for the browser to come back to the loopback address. `www_authenticate`: the value of the
 /// WWW-Authenticate header from the server's 401, if the caller has it (may carry resource_metadata="...").
+/// `app`: the user's own sign-in app, used instead of registering PhDeskAI at the server.
 pub async fn sign_in(
     mcp_url: &str,
     www_authenticate: Option<&str>,
+    app: Option<&crate::mcp::OauthApp>,
     open: &(dyn Fn(&str) + Send + Sync),
     wait: Duration,
     cancel: &CancellationToken,
@@ -486,7 +507,9 @@ pub async fn sign_in(
     if let Some(rm) = www_authenticate.and_then(|h| auth_param(h, "resource_metadata")) {
         prm_urls.push(rm);
     }
-    prm_urls.push(well_known(&mcp, "oauth-protected-resource"));
+    // The address's own query belongs to it (RFC 9728): Supabase suggests less access for "?read_only=true".
+    let query = mcp.query().map(|q| format!("?{q}")).unwrap_or_default();
+    prm_urls.push(format!("{}{query}", well_known(&mcp, "oauth-protected-resource")));
     let bare = format!("{}/.well-known/oauth-protected-resource", mcp.origin().ascii_serialization());
     if !prm_urls.contains(&bare) {
         prm_urls.push(bare);
@@ -548,6 +571,10 @@ pub async fn sign_in(
         None => return Err(Error::msg("Could not find the sign-in server's settings.")),
     };
 
+    if read_only(&mcp) {
+        scope = scope.map(|s| reading_scopes(&s)).filter(|s| !s.is_empty());
+    }
+
     // 4. Loopback listener (needed before registration: the redirect address names its port).
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -555,34 +582,41 @@ pub async fn sign_in(
     let port = listener.local_addr().map_err(|_| Error::msg("Could not open a local address for sign-in."))?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
-    // 3. Dynamic client registration.
-    let Some(reg) = &asm.registration_endpoint else {
-        return Err(Error::msg("This server needs a client id set up by hand; not supported yet."));
+    // 3. The user's own sign-in app, or dynamic client registration.
+    let (client_id, client_secret) = if let Some(a) = app {
+        if !a.scope.is_empty() {
+            scope = Some(a.scope.clone());
+        }
+        (a.client_id.clone(), Some(a.client_secret.clone()).filter(|s| !s.is_empty()))
+    } else {
+        let Some(reg) = &asm.registration_endpoint else {
+            return Err(Error::msg("This service does not register apps by itself: add a client ID from your own account there (Connectors, the connector, Sign-in app)."));
+        };
+        let body = serde_json::json!({
+            "client_name": "PhDeskAI",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        });
+        let resp = c
+            .post(reg.clone())
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(net_err)?;
+        let status = resp.status();
+        let rbody = read_limited(resp).await?;
+        let rv: serde_json::Value = serde_json::from_slice(&rbody).unwrap_or(serde_json::Value::Null);
+        if !status.is_success() {
+            let why = str_field(&rv, "error").map(|e| format!(": {}", safe_code(&e))).unwrap_or_default();
+            return Err(Error::msg(format!("The sign-in server would not register PhDeskAI{why}.")));
+        }
+        let id =
+            str_field(&rv, "client_id").ok_or_else(|| Error::msg("The sign-in server did not give PhDeskAI a client id."))?;
+        (id, str_field(&rv, "client_secret"))
     };
-    let body = serde_json::json!({
-        "client_name": "PhDeskAI",
-        "redirect_uris": [redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
-    });
-    let resp = c
-        .post(reg.clone())
-        .header("Accept", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(net_err)?;
-    let status = resp.status();
-    let rbody = read_limited(resp).await?;
-    let rv: serde_json::Value = serde_json::from_slice(&rbody).unwrap_or(serde_json::Value::Null);
-    if !status.is_success() {
-        let why = str_field(&rv, "error").map(|e| format!(": {}", safe_code(&e))).unwrap_or_default();
-        return Err(Error::msg(format!("The sign-in server would not register PhDeskAI{why}.")));
-    }
-    let client_id =
-        str_field(&rv, "client_id").ok_or_else(|| Error::msg("The sign-in server did not give PhDeskAI a client id."))?;
-    let client_secret = str_field(&rv, "client_secret");
 
     // 5. PKCE + state.
     let verifier = random_b64(32)?;
@@ -602,6 +636,10 @@ pub async fn sign_in(
             .append_pair("resource", &resource);
         if let Some(s) = &scope {
             q.append_pair("scope", s);
+        }
+        // Google gives a refresh token only when asked this way (else: a new sign-in every hour).
+        if asm.authorization_endpoint.host_str() == Some("accounts.google.com") {
+            q.append_pair("access_type", "offline").append_pair("prompt", "consent");
         }
     }
     if cancel.is_cancelled() {
@@ -635,6 +673,7 @@ pub async fn sign_in(
         client_secret,
         resource,
         scope: got_scope.or(scope),
+        server: mcp_url.to_string(),
     })
 }
 
@@ -663,6 +702,7 @@ pub async fn refresh(t: &Tokens) -> Result<Tokens> {
         client_secret: t.client_secret.clone(),
         resource: t.resource.clone(),
         scope: scope.or_else(|| t.scope.clone()),
+        server: t.server.clone(),
     })
 }
 
@@ -758,6 +798,7 @@ mod tests {
             client_secret: None,
             resource: "https://x".into(),
             scope: None,
+            server: String::new(),
         };
         assert!(!t.expired_soon(900));
         assert!(t.expired_soon(941));
@@ -821,7 +862,7 @@ mod tests {
                         serde_json::json!({
                             "resource": format!("{base}/mcp"),
                             "authorization_servers": [base.clone()],
-                            "scopes_supported": ["read", "write"],
+                            "scopes_supported": if target.contains('?') { vec!["database:read", "database:write", "secrets:read"] } else { vec!["read", "write"] },
                         }),
                     ),
                     ("GET", "/.well-known/oauth-authorization-server") => (
@@ -922,7 +963,8 @@ mod tests {
             });
         };
         let cancel = CancellationToken::new();
-        let t = sign_in(&format!("{base}/mcp"), None, &open, Duration::from_secs(20), &cancel).await.unwrap();
+        let t = sign_in(&format!("{base}/mcp"), None, None, &open, Duration::from_secs(20), &cancel).await.unwrap();
+        assert!(t.is_for(&format!("{base}/mcp")) && !t.is_for(&base));
         assert_eq!(t.access_token, "at-1");
         assert_eq!(t.refresh_token.as_deref(), Some("rt-1"));
         assert_eq!(t.client_id, "cid-123");
@@ -958,6 +1000,54 @@ mod tests {
         assert_eq!(r.refresh_token.as_deref(), Some("rt-1"));
         assert_eq!(r.expires_at, None);
         assert_eq!(r.scope.as_deref(), Some("read write"));
+    }
+
+    /// The user's own sign-in app: no registration, its id, secret and scope are used.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn own_sign_in_app() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        tokio::spawn(serve_fake(listener, base.clone(), fake.clone()));
+        let fake2 = fake.clone();
+        let open = move |auth: &str| {
+            let u = Url::parse(auth).unwrap();
+            let q = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+            assert_eq!(q("client_id").as_deref(), Some("cid-123"));
+            assert_eq!(q("scope").as_deref(), Some("only.read"));
+            fake2.lock().unwrap().challenge = q("code_challenge");
+            let addr = format!("127.0.0.1:{}", Url::parse(&q("redirect_uri").unwrap()).unwrap().port().unwrap());
+            let state = q("state").unwrap();
+            std::thread::spawn(move || browser_get(&addr, &format!("/callback?code=abc&state={state}")));
+        };
+        let app = crate::mcp::OauthApp { client_id: "cid-123".into(), client_secret: "sec".into(), scope: "only.read".into() };
+        let t = sign_in(&format!("{base}/mcp"), None, Some(&app), &open, Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+        assert_eq!(t.access_token, "at-1");
+        assert_eq!(t.client_secret.as_deref(), Some("sec"));
+        assert!(fake.lock().unwrap().token_forms[0].iter().any(|(k, v)| k == "client_secret" && v == "sec"));
+    }
+
+    /// "?read_only=true": only reading is asked for, also when the server suggests more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_only_address_asks_only_for_reading() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        tokio::spawn(serve_fake(listener, base.clone(), fake.clone()));
+        let fake2 = fake.clone();
+        let open = move |auth: &str| {
+            let u = Url::parse(auth).unwrap();
+            let q = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+            assert_eq!(q("scope").as_deref(), Some("database:read"));
+            fake2.lock().unwrap().challenge = q("code_challenge");
+            let addr = format!("127.0.0.1:{}", Url::parse(&q("redirect_uri").unwrap()).unwrap().port().unwrap());
+            let state = q("state").unwrap();
+            std::thread::spawn(move || browser_get(&addr, &format!("/callback?code=abc&state={state}")));
+        };
+        let url = format!("{base}/mcp?read_only=true");
+        let t = sign_in(&url, None, None, &open, Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+        assert_eq!(t.scope.as_deref(), Some("database:read"));
+        assert!(t.is_for(&url));
     }
 
     #[tokio::test]

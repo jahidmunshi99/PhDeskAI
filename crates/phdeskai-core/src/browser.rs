@@ -434,7 +434,8 @@ pub struct SiteState {
     pub servers: HashSet<String>,
     /// Mail accounts the user allowed in this chat (id|host|user): reading them does not ask again.
     pub mail: HashSet<String>,
-    /// Connectors whose reading tools the user allowed in this chat (id|transport).
+    /// Connectors whose reading tools the user allowed in this chat (id|transport),
+    /// and single changing tools allowed there (id|transport|tool).
     pub mcp: HashSet<String>,
     /// browser_resize changed the view in this answer: put back when it ends.
     pub view_set: bool,

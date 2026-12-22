@@ -75,3 +75,12 @@ async function toWav16k(blob: Blob): Promise<Uint8Array> {
   }
   return new Uint8Array(out.buffer);
 }
+
+const VOICE_OFF = "phdeskai.voiceOff";
+/** Settings › General › Voice: whether the microphone button shows (on unless switched off). */
+export const voiceOn = () => localStorage.getItem(VOICE_OFF) !== "1";
+export function setVoiceOn(on: boolean) {
+  if (on) localStorage.removeItem(VOICE_OFF);
+  else localStorage.setItem(VOICE_OFF, "1");
+  window.dispatchEvent(new Event("phdeskai-voice-changed"));
+}

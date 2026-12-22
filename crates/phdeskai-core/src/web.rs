@@ -418,7 +418,7 @@ pub async fn search(query: &str, count: usize, brave_key: &str) -> Result<Vec<Hi
     let html = String::from_utf8_lossy(&g.body);
     let hits = ddg_hits(&html, count);
     if hits.is_empty() && (html.contains("anomaly") || html.contains("challenge")) {
-        return Err(Error::msg("DuckDuckGo is limiting searches from this computer for now. Try again in a few minutes, or add a Brave Search key in Settings › Internet."));
+        return Err(Error::msg("DuckDuckGo is limiting searches from this computer for now. Try again in a few minutes, or add a Brave Search key in Settings › General › Internet."));
     }
     Ok(hits)
 }

@@ -4,7 +4,9 @@
 //!   sign-in in the user's browser, see `oauth.rs`). Never the user's password.
 //! - The list lives in `<data>/mcp.json` (0600: env values and headers may hold keys), sign-ins in
 //!   `<data>/mcp-auth.json` (0600), bound to the server's address. The window never gets env/header values back.
-//! - On/off per server and per tool. Only what is on reaches the model.
+//!   Those values and the sign-ins are encrypted with a key from the system's password store (`vault.rs`).
+//! - On/off per server, per tool (Block) and per chat. Only what is on reaches the model. Per tool the user may also
+//!   choose Allow (no card), never for a risky one.
 //! - Approvals (agent.rs `mcp_call`): `risky` tools (send, post, pay, delete…) ask EVERY time, even in Bypass, with
 //!   the exact arguments shown; reading tools ask once per server per chat (or not in Auto/Bypass); other tools ask
 //!   each call (not in Bypass). A server's readOnlyHint never makes a write-looking tool skip its card.
@@ -14,6 +16,7 @@
 //!   is the MCP shutdown signal, and the group is killed after.
 
 use crate::store::{make_private_dir, write_private};
+use crate::vault::{Closed, Vault};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -66,9 +69,26 @@ pub struct ServerConfig {
     /// Tools switched off by the user (by the server's tool name).
     #[serde(default)]
     pub tools_off: Vec<String>,
+    /// Tools the user set to Allow: they run without a card (never risky ones, see `Hub::set_policy`). Forgotten
+    /// when the connector points somewhere else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_allow: Vec<String>,
+    /// The user's own sign-in app, for services that do not register PhDeskAI by themselves (Google, Slack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OauthApp>,
     /// Where it came from: "" (added here), "claude" (Claude Code's list), "plugin:<name>".
     #[serde(default)]
     pub source: String,
+}
+
+/// A sign-in app made by the user at the service. `scope`: what to ask for ("" = what the service suggests).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct OauthApp {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub scope: String,
 }
 
 fn yes() -> bool {
@@ -96,6 +116,9 @@ pub struct ServerForm {
     pub headers: Vec<(String, String)>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// None keeps the stored sign-in app; an empty client id removes it.
+    #[serde(default)]
+    pub oauth: Option<OauthApp>,
     #[serde(default)]
     pub source: String,
 }
@@ -108,6 +131,8 @@ pub struct ToolInfo {
     pub on: bool,
     /// "read" | "write" | "risky"
     pub class: String,
+    /// "allow" | "ask" | "block"
+    pub policy: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +148,8 @@ pub struct ServerView {
     pub enabled: bool,
     pub source: String,
     pub signed_in: bool,
+    /// The user's own sign-in app ("" = none). Its secret never comes back.
+    pub client_id: String,
     /// "" (not started) | "running" | "needs_sign_in" | "error: …"
     pub status: String,
     /// Known once the server was started in this run of PhDeskAI.
@@ -175,21 +202,88 @@ fn check(c: &ServerConfig) -> Result<()> {
             }
         }
     }
+    if let Some(o) = &c.oauth {
+        let bad = |s: &str, max: usize| s.len() > max || s.chars().any(|c| c.is_control());
+        if o.client_id.is_empty() || bad(&o.client_id, 500) || bad(&o.client_secret, 2000) || bad(&o.scope, 2000) {
+            return Err(Error::msg("client ID: copy it from the service's page, in one line"));
+        }
+    }
     Ok(())
 }
+
+/// Runs `f` on every secret value of a connector, with the place it is bound to.
+fn each_secret(c: &mut ServerConfig, mut f: impl FnMut(&mut String, &str)) {
+    let id = c.id.clone();
+    let (kind, values) = match &mut c.transport {
+        Transport::Stdio { env, .. } => ("env", env),
+        Transport::Http { headers, .. } => ("header", headers),
+    };
+    for (k, v) in values.iter_mut() {
+        f(v, &format!("{id}/{kind}/{k}"));
+    }
+    if let Some(o) = &mut c.oauth {
+        f(&mut o.client_secret, &format!("{id}/client-secret"));
+    }
+}
+
+const LOCKED: &str = "Your computer's password store did not give PhDeskAI its key, so saved sign-ins cannot be read. Unlock it (or allow PhDeskAI), then start PhDeskAI again.";
+const AUTH_PLACE: &str = "sign-ins";
 
 pub struct Store {
     file: PathBuf,
     auth: PathBuf,
     lock: Mutex<()>,
+    vault: Vault,
 }
 
 impl Store {
     pub fn new(data: &Path) -> Self {
-        Store { file: data.join("mcp.json"), auth: data.join("mcp-auth.json"), lock: Default::default() }
+        Self::with_vault(data, Vault::none())
     }
 
+    /// Secrets encrypted with `vault`'s key.
+    pub fn with_vault(data: &Path, vault: Vault) -> Self {
+        Store { file: data.join("mcp.json"), auth: data.join("mcp-auth.json"), lock: Default::default(), vault }
+    }
+
+    /// Whether secrets are encrypted (else: plain in the owner-only file).
+    pub fn protected(&self) -> bool {
+        self.vault.protected()
+    }
+
+    /// Encrypts what an earlier version stored plain. Does nothing (and asks the password store nothing) without
+    /// connectors.
+    pub fn protect(&self) -> Result<()> {
+        let _g = self.lock.lock().unwrap();
+        let plain = |s: &str| !s.is_empty() && !crate::vault::is_sealed(s);
+        let mut found = false;
+        for mut c in self.raw() {
+            each_secret(&mut c, |v, _| found |= plain(v));
+        }
+        if found {
+            self.write(&self.list())?;
+        }
+        if std::fs::read_to_string(&self.auth).is_ok_and(|t| plain(t.trim()) && t.trim() != "{}") {
+            self.write_tokens(&self.tokens()?)?;
+        }
+        Ok(())
+    }
+
+    /// Every connector with its secrets readable. One that cannot be opened stays sealed (so a later save does not
+    /// lose it); `Hub::conn` refuses to use it.
     pub fn list(&self) -> Vec<ServerConfig> {
+        let mut all = self.raw();
+        for c in &mut all {
+            each_secret(c, |v, place| {
+                if let Ok(p) = self.vault.open(v, place) {
+                    *v = p;
+                }
+            });
+        }
+        all
+    }
+
+    fn raw(&self) -> Vec<ServerConfig> {
         let Ok(t) = std::fs::read_to_string(&self.file) else { return vec![] };
         serde_json::from_str::<Vec<ServerConfig>>(&t).unwrap_or_default().into_iter().filter(|c| check(c).is_ok()).collect()
     }
@@ -202,7 +296,18 @@ impl Store {
         if let Some(d) = self.file.parent() {
             make_private_dir(d)?;
         }
-        write_private(&self.file, serde_json::to_string_pretty(all)?.as_bytes())
+        let mut all = all.to_vec();
+        let mut failed = None;
+        for c in &mut all {
+            each_secret(c, |v, place| match self.vault.seal(v, place) {
+                Ok(s) => *v = s,
+                Err(e) => failed = Some(e),
+            });
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        write_private(&self.file, serde_json::to_string_pretty(&all)?.as_bytes())
     }
 
     /// Adds or changes a server (by id). Returns it as stored.
@@ -240,12 +345,31 @@ impl Store {
             }
             _ => return Err(Error::msg("kind: local command or online address")),
         };
+        let same_place = old.as_ref().is_some_and(|o| match (&o.transport, &transport) {
+            (Transport::Stdio { command: a, args: x, .. }, Transport::Stdio { command: b, args: y, .. }) => a == b && x == y,
+            (Transport::Http { url: a, .. }, Transport::Http { url: b, .. }) => a == b,
+            _ => false,
+        });
+        // The sign-in app belongs to the address it was typed for.
+        let old_app = old.as_ref().filter(|_| same_place).and_then(|o| o.oauth.clone());
+        let oauth = match f.oauth.clone() {
+            None => old_app,
+            Some(o) if o.client_id.trim().is_empty() => None,
+            Some(o) => {
+                let client_id = o.client_id.trim().to_string();
+                let kept = old_app.filter(|p| p.client_id == client_id).map(|p| p.client_secret).unwrap_or_default();
+                let client_secret = if o.client_secret.trim().is_empty() { kept } else { o.client_secret.trim().to_string() };
+                Some(OauthApp { client_id, client_secret, scope: o.scope.trim().to_string() })
+            }
+        };
         let c = ServerConfig {
             id: old.as_ref().map(|o| o.id.clone()).unwrap_or_else(crate::new_id),
             name: f.name.trim().to_string(),
             transport,
             enabled: f.enabled,
             tools_off: old.as_ref().map(|o| o.tools_off.clone()).unwrap_or_default(),
+            tools_allow: old.as_ref().filter(|_| same_place).map(|o| o.tools_allow.clone()).unwrap_or_default(),
+            oauth,
             source: old.as_ref().map(|o| o.source.clone()).unwrap_or(f.source.clone()),
         };
         check(&c)?;
@@ -261,7 +385,7 @@ impl Store {
         self.write(&all)?;
         // A sign-in belongs to the address it was made for.
         if let Some(t) = self.token(&c.id) {
-            if !matches!(&c.transport, Transport::Http { url, .. } if *url == t.resource) {
+            if !matches!(&c.transport, Transport::Http { url, .. } if t.is_for(url)) {
                 self.set_token(&c.id, None)?;
             }
         }
@@ -277,6 +401,22 @@ impl Store {
             c.tools_off.retain(|t| t != tool);
             if !on && c.tools_off.len() < 2000 {
                 c.tools_off.push(tool.to_string());
+            }
+        })
+    }
+
+    /// Allow (no card), Ask (the class decides) or Block (the model never sees it). See `Hub::set_policy`.
+    fn set_policy(&self, id: &str, tool: &str, p: Policy) -> Result<()> {
+        self.change(id, |c| {
+            c.tools_off.retain(|t| t != tool);
+            c.tools_allow.retain(|t| t != tool);
+            let list = match p {
+                Policy::Allow => &mut c.tools_allow,
+                Policy::Block => &mut c.tools_off,
+                Policy::Ask => return,
+            };
+            if list.len() < 2000 {
+                list.push(tool.to_string());
             }
         })
     }
@@ -299,17 +439,30 @@ impl Store {
         self.set_token(id, None)
     }
 
-    fn tokens(&self) -> HashMap<String, crate::oauth::Tokens> {
-        std::fs::read_to_string(&self.auth).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    /// Every sign-in. Err only when the password store is locked (then nothing may be written over them).
+    fn tokens(&self) -> Result<HashMap<String, crate::oauth::Tokens>> {
+        let Ok(t) = std::fs::read_to_string(&self.auth) else { return Ok(HashMap::new()) };
+        match self.vault.open(t.trim(), AUTH_PLACE) {
+            Ok(t) => Ok(serde_json::from_str(&t).unwrap_or_default()),
+            Err(Closed::Lost) => Ok(HashMap::new()),
+            Err(Closed::Locked) => Err(Error::msg(LOCKED)),
+        }
+    }
+
+    fn write_tokens(&self, all: &HashMap<String, crate::oauth::Tokens>) -> Result<()> {
+        if let Some(d) = self.auth.parent() {
+            make_private_dir(d)?;
+        }
+        write_private(&self.auth, self.vault.seal(&serde_json::to_string(all)?, AUTH_PLACE)?.as_bytes())
     }
 
     pub fn token(&self, id: &str) -> Option<crate::oauth::Tokens> {
-        self.tokens().remove(id)
+        self.tokens().ok()?.remove(id)
     }
 
     pub fn set_token(&self, id: &str, t: Option<crate::oauth::Tokens>) -> Result<()> {
         let _g = self.lock.lock().unwrap();
-        let mut all = self.tokens();
+        let mut all = self.tokens()?;
         match t {
             Some(t) => {
                 all.insert(id.to_string(), t);
@@ -320,10 +473,7 @@ impl Store {
                 }
             }
         }
-        if let Some(d) = self.auth.parent() {
-            make_private_dir(d)?;
-        }
-        write_private(&self.auth, serde_json::to_string_pretty(&all)?.as_bytes())
+        self.write_tokens(&all)
     }
 }
 
@@ -337,6 +487,15 @@ pub struct Tool {
     pub schema: Value,
     pub read_only_hint: Option<bool>,
     pub destructive_hint: Option<bool>,
+}
+
+/// What the user chose for one tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    Allow,
+    Ask,
+    Block,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,11 +538,12 @@ const RISKY: &[&str] = &[
     "send", "post", "publish", "tweet", "reply", "invite", "share", "notify", "broadcast", "pay", "purchase", "buy", "checkout", "transfer", "charge",
     "refund", "withdraw", "deposit", "trade", "sell", "delete", "remove", "destroy", "drop", "erase", "purge", "wipe", "truncate", "cancel", "terminate",
     "revoke", "ban", "kick", "accept", "approve", "decline", "reject", "submit", "merge", "deploy", "release", "execute", "exec", "run", "shell", "sudo",
-    "kill", "shutdown", "restart", "reboot", "archive", "unsubscribe", "close", "sign", "upload", "grant",
+    "kill", "shutdown", "restart", "reboot", "archive", "unsubscribe", "close", "sign", "upload", "grant", "forward", "respond",
 ];
 /// Things that are sent or paid: risky unless the tool's name starts with a reading verb ("get_email" reads,
 /// "email_customer" or "message" sends).
-const RISKY_OBJECTS: &[&str] = &["email", "mail", "message", "dm", "payment", "order"];
+/// A mail filter can forward every later message.
+const RISKY_OBJECTS: &[&str] = &["email", "mail", "message", "dm", "payment", "order", "filter"];
 const READ: &[&str] = &[
     "get", "list", "search", "read", "fetch", "find", "query", "lookup", "look", "view", "show", "describe", "count", "check", "status", "browse", "retrieve",
     "inspect", "explain", "info", "whoami", "summary", "summarize", "preview", "download", "export", "resolve", "validate",
@@ -415,6 +575,21 @@ pub fn class_of(t: &Tool) -> Class {
         return Class::Risky;
     }
     Class::Write
+}
+
+/// Allow counts only while the tool is not a risky one (a server can change what a tool is called or does).
+pub fn allowed(c: &ServerConfig, t: &Tool) -> bool {
+    c.tools_allow.contains(&t.name) && class_of(t) != Class::Risky
+}
+
+fn policy_name(c: &ServerConfig, t: &Tool) -> &'static str {
+    if c.tools_off.contains(&t.name) {
+        "block"
+    } else if allowed(c, t) {
+        "allow"
+    } else {
+        "ask"
+    }
 }
 
 fn class_name(c: Class) -> &'static str {
@@ -976,15 +1151,33 @@ pub struct Offered {
 
 impl Hub {
     pub fn new(data: &Path) -> Self {
-        Hub { store: Store::new(data), conns: Default::default(), status: Default::default(), names: Default::default() }
+        Self::with_vault(data, Vault::none())
+    }
+
+    pub fn with_vault(data: &Path, vault: Vault) -> Self {
+        Hub { store: Store::with_vault(data, vault), conns: Default::default(), status: Default::default(), names: Default::default() }
     }
 
     fn set_status(&self, id: &str, s: &str) {
         self.status.lock().unwrap().insert(id.to_string(), s.to_string());
     }
 
-    pub fn has_enabled(&self) -> bool {
-        self.store.list().iter().any(|c| c.enabled)
+    /// Any connector on, apart from those switched off in the chat (`chat_off`: connector ids)?
+    pub fn has_enabled(&self, chat_off: &[String]) -> bool {
+        self.store.raw().iter().any(|c| c.enabled && !chat_off.contains(&c.id))
+    }
+
+    /// Allow / Ask / Block for one tool. Allow is refused for a tool that sends, pays or deletes, and for one that is
+    /// not known (the connector has to run, so its tool can be judged).
+    pub async fn set_policy(&self, id: &str, tool: &str, p: Policy) -> Result<()> {
+        if p == Policy::Allow {
+            let cfg = self.store.get(id).ok_or_else(|| Error::msg("that connector is gone"))?;
+            let t = self.tool(&cfg, tool).await.ok_or_else(|| Error::msg("start the connector first"))?;
+            if class_of(&t) == Class::Risky {
+                return Err(Error::msg("this tool sends, pays or deletes: it can only be Ask or Block"));
+            }
+        }
+        self.store.set_policy(id, tool, p)
     }
 
     /// A live connection to an enabled server (started if needed; online servers get a fresh token).
@@ -995,6 +1188,12 @@ impl Hub {
                 return Ok(c.clone());
             }
             g.remove(&cfg.id);
+        }
+        let mut sealed = false;
+        each_secret(&mut cfg.clone(), |v, _| sealed |= crate::vault::is_sealed(v));
+        if sealed {
+            self.set_status(&cfg.id, "error: its saved keys cannot be read on this computer");
+            return Err(Error::msg(format!("{}: its saved keys cannot be read on this computer. Enter them again in Connectors", cfg.name)));
         }
         let token = match &cfg.transport {
             Transport::Http { url, .. } => self.fresh_token(&cfg.id, url).await,
@@ -1010,7 +1209,7 @@ impl Hub {
                 let t = e.to_string();
                 self.set_status(&cfg.id, if t == SIGN_IN { "needs_sign_in" } else { "error" });
                 if t == SIGN_IN {
-                    return Err(Error::msg(format!("{} needs you to sign in: Settings › Connectors › Sign in", cfg.name)));
+                    return Err(Error::msg(format!("{} needs you to sign in: open Connectors in the sidebar", cfg.name)));
                 }
                 self.set_status(&cfg.id, &format!("error: {}", crate::control::one_line(&t, 200)));
                 Err(e)
@@ -1019,7 +1218,7 @@ impl Hub {
     }
 
     async fn fresh_token(&self, id: &str, url: &str) -> Option<String> {
-        let t = self.store.token(id).filter(|t| t.resource == url)?;
+        let t = self.store.token(id).filter(|t| t.is_for(url))?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if !t.expired_soon(now) {
             return Some(t.access_token);
@@ -1035,8 +1234,9 @@ impl Hub {
 
     /// Starts every enabled server (in parallel) and returns the tools the model may use in `read_only` mode
     /// (reading tools only) or in work modes (all), at most MAX_TOOLS.
-    pub async fn offer(&self, read_only: bool) -> Offered {
-        let cfgs: Vec<ServerConfig> = self.store.list().into_iter().filter(|c| c.enabled).collect();
+    /// `chat_off`: connectors switched off in this chat.
+    pub async fn offer(&self, read_only: bool, chat_off: &[String]) -> Offered {
+        let cfgs: Vec<ServerConfig> = self.store.list().into_iter().filter(|c| c.enabled && !chat_off.contains(&c.id)).collect();
         let started = futures_util::future::join_all(cfgs.iter().map(|c| async move { (c, self.conn(c).await) })).await;
         let mut defs = vec![];
         let mut problems = vec![];
@@ -1108,7 +1308,7 @@ impl Hub {
         if let Err(e) = &r {
             if e.to_string() == SIGN_IN {
                 self.set_status(&cfg.id, "needs_sign_in");
-                return Err(Error::msg(format!("{} needs you to sign in again: Settings › Connectors", cfg.name)));
+                return Err(Error::msg(format!("{} needs you to sign in again: open Connectors in the sidebar", cfg.name)));
             }
         }
         Ok(parse_result(&r?))
@@ -1157,7 +1357,7 @@ impl Hub {
                             .lock()
                             .unwrap()
                             .iter()
-                            .map(|t| ToolInfo { name: t.name.clone(), title: t.title.clone(), description: t.description.chars().take(300).collect(), on: !c.tools_off.contains(&t.name), class: class_name(class_of(t)).into() })
+                            .map(|t| ToolInfo { name: t.name.clone(), title: t.title.clone(), description: t.description.chars().take(300).collect(), on: !c.tools_off.contains(&t.name), class: class_name(class_of(t)).into(), policy: policy_name(&c, t).into() })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -1166,7 +1366,8 @@ impl Hub {
                     Transport::Http { url, headers } => ("http", String::new(), vec![], url.clone(), vec![], headers.keys().cloned().collect()),
                 };
                 ServerView {
-                    signed_in: self.store.token(&c.id).is_some_and(|t| t.resource == url),
+                    signed_in: self.store.token(&c.id).is_some_and(|t| t.is_for(&url)),
+                    client_id: c.oauth.as_ref().map(|o| o.client_id.clone()).unwrap_or_default(),
                     status: status.get(&c.id).cloned().unwrap_or_default(),
                     log: conn.map(|k| k.log()).unwrap_or_default(),
                     id: c.id,
@@ -1190,7 +1391,7 @@ impl Hub {
         let cfg = self.store.get(id).ok_or_else(|| Error::msg("that connector is gone"))?;
         let Transport::Http { url, .. } = &cfg.transport else { return Err(Error::msg("only online connectors sign in")) };
         let www = LAST_WWW.lock().unwrap().remove(url.as_str());
-        let t = crate::oauth::sign_in(url, www.as_deref(), open, Duration::from_secs(300), cancel).await?;
+        let t = crate::oauth::sign_in(url, www.as_deref(), cfg.oauth.as_ref(), open, Duration::from_secs(300), cancel).await?;
         self.store.set_token(id, Some(t))?;
         self.stop(id).await;
         self.conn(&cfg).await.map(|_| ())
@@ -1264,7 +1465,7 @@ pub fn prompt_section(problems: &[String], dropped: usize) -> String {
         s.push_str(&format!("- not available now: {}\n", crate::browser::defang(p)));
     }
     if dropped > 0 {
-        s.push_str(&format!("- {dropped} more connector tools are switched on than fit; the user can switch some off in Settings › Connectors.\n"));
+        s.push_str(&format!("- {dropped} more connector tools are switched on than fit; the user can switch some off under Connectors.\n"));
     }
     s
 }
@@ -1294,11 +1495,11 @@ fn found_from(name: &str, v: &Value, scope: &str, source: &str) -> Option<Found>
         "stdio" => {
             let command = v.get("command")?.as_str()?.to_string();
             let args: Vec<String> = v.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            ServerForm { id: String::new(), name: name.to_string(), kind: "stdio".into(), command, args, url: String::new(), env: pairs("env"), headers: vec![], enabled: true, source: source.into() }
+            ServerForm { id: String::new(), name: name.to_string(), kind: "stdio".into(), command, args, url: String::new(), env: pairs("env"), headers: vec![], enabled: true, oauth: None, source: source.into() }
         }
         "http" | "streamable-http" | "sse" => {
             let url = v.get("url")?.as_str()?.to_string();
-            ServerForm { id: String::new(), name: name.to_string(), kind: "http".into(), command: String::new(), args: vec![], url, env: vec![], headers: pairs("headers"), enabled: true, source: source.into() }
+            ServerForm { id: String::new(), name: name.to_string(), kind: "http".into(), command: String::new(), args: vec![], url, env: vec![], headers: pairs("headers"), enabled: true, oauth: None, source: source.into() }
         }
         _ => return None,
     };
@@ -1407,7 +1608,7 @@ mod tests {
     fn values_are_write_only_and_bound_to_the_command() {
         let dir = std::env::temp_dir().join(format!("phdeskai-mcp-{}", crate::new_id()));
         let st = Store::new(&dir);
-        let f = |cmd: &str, v: &str| ServerForm { id: String::new(), name: "gh".into(), kind: "stdio".into(), command: cmd.into(), args: vec![], url: String::new(), env: vec![("TOKEN".into(), v.into())], headers: vec![], enabled: true, source: String::new() };
+        let f = |cmd: &str, v: &str| ServerForm { id: String::new(), name: "gh".into(), kind: "stdio".into(), command: cmd.into(), args: vec![], url: String::new(), env: vec![("TOKEN".into(), v.into())], headers: vec![], enabled: true, oauth: None, source: String::new() };
         let c = st.save(f("npx", "secret1")).unwrap();
         // Saved again with the value left empty: kept.
         let c2 = st.save(ServerForm { id: c.id.clone(), ..f("npx", "") }).unwrap();
@@ -1446,6 +1647,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn secrets_are_encrypted_at_rest() {
+        use crate::vault::tests::Mem;
+        let dir = std::env::temp_dir().join(format!("phdeskai-mcpv-{}", crate::new_id()));
+        let form = |v: &str| ServerForm { id: String::new(), name: "gh".into(), kind: "http".into(), command: String::new(), args: vec![], url: "https://m.example/mcp".into(), env: vec![], headers: vec![("Authorization".into(), v.into())], enabled: true, oauth: Some(OauthApp { client_id: "cid".into(), client_secret: "app-secret".into(), scope: String::new() }), source: String::new() };
+        let tokens = crate::oauth::Tokens { access_token: "at-secret".into(), refresh_token: Some("rt-secret".into()), expires_at: None, token_endpoint: "https://a.example/t".into(), client_id: "cid".into(), client_secret: None, resource: "https://m.example".into(), scope: None, server: "https://m.example/mcp".into() };
+        let disk = |d: &Path| std::fs::read_to_string(d.join("mcp.json")).unwrap() + &std::fs::read_to_string(d.join("mcp-auth.json")).unwrap();
+        // An earlier version stored them plain…
+        let old = Store::new(&dir);
+        let c = old.save(form("Bearer pat-secret")).unwrap();
+        old.set_token(&c.id, Some(tokens.clone())).unwrap();
+        assert!(disk(&dir).contains("pat-secret"));
+        // …the next start encrypts them, and they still work.
+        let keys = Arc::new(Mem::default());
+        let st = Store::with_vault(&dir, Vault::new(keys.clone()));
+        st.protect().unwrap();
+        for s in ["pat-secret", "app-secret", "at-secret", "rt-secret"] {
+            assert!(!disk(&dir).contains(s), "{s} is readable on disk");
+        }
+        let back = st.get(&c.id).unwrap();
+        assert!(matches!(&back.transport, Transport::Http { headers, .. } if headers["Authorization"] == "Bearer pat-secret"));
+        assert_eq!(back.oauth.unwrap().client_secret, "app-secret");
+        assert_eq!(st.token(&c.id), Some(tokens.clone()));
+        // A locked password store: nothing readable, and nothing overwritten.
+        let locked = Store::with_vault(&dir, Vault::new(Arc::new(Mem { refuse: true, ..Default::default() })));
+        assert!(locked.token(&c.id).is_none());
+        assert!(locked.set_token("other", Some(tokens.clone())).is_err());
+        locked.set_enabled(&c.id, false).unwrap();
+        let again = Store::with_vault(&dir, Vault::new(keys));
+        assert_eq!(again.token(&c.id), Some(tokens));
+        assert!(matches!(&again.get(&c.id).unwrap().transport, Transport::Http { headers, .. } if headers["Authorization"] == "Bearer pat-secret"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sign_in_app_belongs_to_its_address() {
+        let dir = std::env::temp_dir().join(format!("phdeskai-mcpo-{}", crate::new_id()));
+        let st = Store::new(&dir);
+        let f = |id: &str, url: &str, oauth: Option<(&str, &str)>| ServerForm { id: id.into(), name: "g".into(), kind: "http".into(), command: String::new(), args: vec![], url: url.into(), env: vec![], headers: vec![], enabled: true, oauth: oauth.map(|(i, s)| OauthApp { client_id: i.into(), client_secret: s.into(), scope: String::new() }), source: String::new() };
+        let c = st.save(f("", "https://a.example/mcp", Some(("cid", "sec")))).unwrap();
+        st.set_policy(&c.id, "get_x", Policy::Allow).unwrap();
+        // Not mentioned, or its secret left empty: kept.
+        assert_eq!(st.save(f(&c.id, "https://a.example/mcp", None)).unwrap().oauth.unwrap().client_secret, "sec");
+        let k = st.save(f(&c.id, "https://a.example/mcp", Some(("cid", "")))).unwrap();
+        assert_eq!(k.oauth.unwrap().client_secret, "sec");
+        assert_eq!(k.tools_allow, ["get_x"]);
+        // Another app does not get the old secret; another address gets neither app nor Allow.
+        assert_eq!(st.save(f(&c.id, "https://a.example/mcp", Some(("cid2", "")))).unwrap().oauth.unwrap().client_secret, "");
+        let m = st.save(f(&c.id, "https://b.example/mcp", None)).unwrap();
+        assert!(m.oauth.is_none() && m.tools_allow.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Google's own servers (their tool lists, read 2026-12-22): what sends, shares or deletes always asks.
+    #[test]
+    fn google_tools_fall_in_the_right_group() {
+        let class = |name: &str, ro: bool, destructive: bool| class_of(&Tool { name: name.into(), title: String::new(), description: String::new(), schema: Value::Null, read_only_hint: Some(ro), destructive_hint: Some(destructive) });
+        for n in ["send_message", "reply", "forward", "create_filter", "share_file", "respond_to_event", "add_comment_reply"] {
+            assert_eq!(class(n, false, false), Class::Risky, "{n}");
+        }
+        for n in ["trash_thread", "trash_file", "update_file", "delete_event", "mark_message_spam"] {
+            assert_eq!(class(n, false, true), Class::Risky, "{n}");
+        }
+        for n in ["search_threads", "get_message", "list_labels", "list_filters", "search_files", "read_file_content", "download_file_content", "list_events"] {
+            assert_eq!(class(n, true, false), Class::Read, "{n}");
+        }
+        for n in ["create_draft", "update_draft", "create_label", "create_file", "create_event", "update_event"] {
+            assert_eq!(class(n, false, false), Class::Write, "{n}");
+        }
+    }
+
     /// A tiny local MCP server (a shell script answering by line) to test the stdio client end to end.
     #[cfg(unix)]
     #[tokio::test]
@@ -1470,16 +1742,27 @@ done
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let hub = Hub::new(&dir);
-        let c = hub.store.save(ServerForm { id: String::new(), name: "clock".into(), kind: "stdio".into(), command: script.to_string_lossy().into(), args: vec![], url: String::new(), env: vec![], headers: vec![], enabled: true, source: String::new() }).unwrap();
-        let o = hub.offer(false).await;
+        let c = hub.store.save(ServerForm { id: String::new(), name: "clock".into(), kind: "stdio".into(), command: script.to_string_lossy().into(), args: vec![], url: String::new(), env: vec![], headers: vec![], enabled: true, oauth: None, source: String::new() }).unwrap();
+        let o = hub.offer(false, &[]).await;
         assert!(o.problems.is_empty(), "{:?}", o.problems);
         assert_eq!(o.defs.len(), 2);
-        let ro = hub.offer(true).await;
+        let ro = hub.offer(true, &[]).await;
         assert_eq!(ro.defs.len(), 1, "read-only offers only readers");
         let (cfg, t) = hub.resolve("mcp__clock__get_time").unwrap();
         let r = hub.call(&cfg, &t.name, json!({}), &CancellationToken::new()).await.unwrap();
         assert_eq!(r.text, "12:00");
-        hub.store.set_tool(&c.id, "get_time", false).unwrap();
+        // Switched off in one chat only: gone there, still on elsewhere.
+        let off = [c.id.clone()];
+        assert!(!hub.has_enabled(&off) && hub.has_enabled(&[]));
+        assert!(hub.offer(false, &off).await.defs.is_empty());
+        // Allow: only for a tool that does not send, pay or delete.
+        hub.set_policy(&c.id, "get_time", Policy::Allow).await.unwrap();
+        assert!(hub.set_policy(&c.id, "send_mail", Policy::Allow).await.is_err());
+        let v = hub.views().await;
+        assert_eq!(v[0].tools.iter().map(|t| t.policy.as_str()).collect::<Vec<_>>(), ["allow", "ask"]);
+        hub.offer(false, &[]).await;
+        hub.set_policy(&c.id, "get_time", Policy::Block).await.unwrap();
+        assert_eq!(hub.views().await[0].tools[0].policy, "block");
         assert!(hub.resolve("mcp__clock__get_time").is_none(), "a tool switched off is gone at once");
         hub.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
