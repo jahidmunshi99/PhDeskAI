@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Blocks, ChevronDown, ChevronRight, Cpu, Download, FilePlus2, Gauge, Globe, Mail, Puzzle, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Blocks, ChevronDown, ChevronRight, Cpu, Download, FilePlus2, Gauge, Globe, Mail, Puzzle, Settings2, ShieldCheck, X, type LucideIcon } from "lucide-react";
 import { api, errText } from "../lib/api";
 import { setVoiceOn, voiceOn } from "../lib/voice";
 import type { EngineStatus, LocalModel, SettingsUpdate, SettingsView, Tune } from "../lib/types";
@@ -19,9 +19,9 @@ import { UpdatesSection } from "./Updates";
 import { VoiceLearned } from "./VoiceLearned";
 import { WebAlways } from "./WebAlways";
 
-export type SettingsTab = "general" | "models" | "plugins" | "mail" | "browser" | "privacy" | "updates";
+export type SettingsTab = "general" | "models" | "connectors" | "plugins" | "mail" | "browser" | "privacy" | "updates";
 
-const TABS: { key: SettingsTab | "connectors"; name: string; icon: LucideIcon }[] = [
+const TABS: { key: SettingsTab; name: string; icon: LucideIcon }[] = [
   { key: "general", name: "General", icon: Settings2 },
   { key: "models", name: "Models", icon: Cpu },
   { key: "connectors", name: "Connectors", icon: Blocks },
@@ -32,7 +32,7 @@ const TABS: { key: SettingsTab | "connectors"; name: string; icon: LucideIcon }[
   { key: "updates", name: "Updates", icon: Download },
 ];
 
-/** What the user typed and has not saved yet. App keeps it, so a look at another page does not lose it. */
+/** What the user typed and has not saved yet. App keeps it, so closing Settings does not lose it. */
 export interface SettingsEdits {
   changed: Partial<SettingsView>;
   brave: string;
@@ -46,10 +46,12 @@ interface Props {
   onEdits: (e: SettingsEdits) => void;
   tab: SettingsTab;
   onTab: (t: SettingsTab) => void;
+  onClose: () => void;
   dataDir: string;
   version: string;
   onSaved: (s: SettingsView) => void;
-  onConnectors: () => void;
+  /** What the Connectors section shows. */
+  connectors: ReactNode;
   onShortcuts: () => void;
   onModels: () => void;
   onAgentSignIn: (id: string) => void;
@@ -72,8 +74,9 @@ function Row({ title, hint, control, children }: { title: string; hint: string; 
   );
 }
 
-/** The Settings page. Switches count at once; what is typed waits for Save. */
-export function SettingsPage({ settings, edits, onEdits, tab, onTab, dataDir, version, onSaved, onConnectors, onShortcuts, onModels, onAgentSignIn, onAgentInstall }: Props) {
+/** Settings, over the window: sections on the left, the picked one on the right. Switches count at once; what is
+ *  typed waits for Save. */
+export function SettingsDialog({ settings, edits, onEdits, tab, onTab, onClose, dataDir, version, onSaved, connectors, onShortcuts, onModels, onAgentSignIn, onAgentInstall }: Props) {
   const s: SettingsView = { ...settings, ...edits.changed };
   const { brave, clearBrave } = edits;
   const setS = (next: SettingsView) => {
@@ -194,6 +197,43 @@ export function SettingsPage({ settings, edits, onEdits, tab, onTab, dataDir, ve
     }
   }
 
+  const box = useRef<HTMLDivElement>(null);
+  // Focus comes in, and goes back to where it was.
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    box.current?.focus();
+    return () => before?.focus?.();
+  }, []);
+  // Esc closes it, unless something opened over it (a dialog, a menu) takes that Esc.
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const top = [...document.querySelectorAll('[aria-modal="true"]')].pop();
+      if (top !== box.current || document.querySelector(".pop-menu")) return;
+      e.preventDefault();
+      e.stopPropagation(); // must not also stop the answer
+      onClose();
+    };
+    window.addEventListener("keydown", k, true);
+    return () => window.removeEventListener("keydown", k, true);
+  }, [onClose]);
+  /** Tab stays inside. */
+  const keepFocus = (e: React.KeyboardEvent) => {
+    if (e.key !== "Tab" || !box.current) return;
+    const all = [...box.current.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex='0']")].filter((x) => !x.matches(":disabled") && x.offsetParent !== null);
+    const first = all[0];
+    const last = all[all.length - 1];
+    const at = document.activeElement;
+    if (e.shiftKey && (at === first || at === box.current)) {
+      e.preventDefault();
+      last?.focus();
+    } else if (!e.shiftKey && at === last) {
+      e.preventDefault();
+      first?.focus();
+    }
+  };
+  const title = TABS.find((t) => t.key === tab)?.name;
+
   const num = (v: string) => (v.trim() === "" ? 0 : Math.max(0, Math.floor(Number(v)) || 0));
   const edit = (key: string, name: string) => (
     <button className="btn" aria-expanded={more === key} aria-label={`${more === key ? "Close" : "Edit"} ${name}`} onClick={() => setMore(more === key ? null : key)}>
@@ -202,20 +242,27 @@ export function SettingsPage({ settings, edits, onEdits, tab, onTab, dataDir, ve
   );
 
   return (
-    <div className="page settings-page">
-      <h1>Settings</h1>
-      <div className="settings-cols">
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div ref={box} tabIndex={-1} className="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onKeyDown={keepFocus}>
         <nav className="settings-nav" aria-label="Settings sections">
+          <strong className="settings-name">Settings</strong>
           {TABS.map((t) => (
-            <button key={t.key} className={t.key === tab ? "active" : ""} aria-current={t.key === tab ? "page" : undefined} onClick={() => (t.key === "connectors" ? onConnectors() : onTab(t.key))}>
+            <button key={t.key} className={t.key === tab ? "active" : ""} aria-current={t.key === tab ? "page" : undefined} onClick={() => onTab(t.key)}>
               <t.icon size={16} /> {t.name}
             </button>
           ))}
         </nav>
-        <section className="settings-body form" aria-label={TABS.find((t) => t.key === tab)?.name}>
+        <section className="settings-main" aria-label={title}>
+          <div className="settings-head">
+            <h1>{title}</h1>
+            <button className="icon-btn" aria-label="Close settings" onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
+          <div className="settings-body form" key={tab}>
+          {tab === "connectors" && connectors}
           {tab === "general" && (
             <>
-              <h2>General</h2>
               <Row
                 title="Theme"
                 hint="How PhDeskAI looks"
@@ -451,13 +498,11 @@ export function SettingsPage({ settings, edits, onEdits, tab, onTab, dataDir, ve
           )}
           {tab === "plugins" && (
             <>
-              <h2>Plugins</h2>
               <PluginsSection onError={setError} />
             </>
           )}
           {tab === "mail" && (
             <>
-              <h2>Mail</h2>
               <MailSection onError={setError} />
             </>
           )}
@@ -481,7 +526,6 @@ export function SettingsPage({ settings, edits, onEdits, tab, onTab, dataDir, ve
           )}
           {tab === "updates" && (
             <>
-              <h2>Updates</h2>
               <UpdatesSection />
               <p className="muted small">PhDeskAI {version}</p>
             </>
@@ -502,6 +546,7 @@ export function SettingsPage({ settings, edits, onEdits, tab, onTab, dataDir, ve
               </button>
             </div>
           )}
+          </div>
         </section>
       </div>
     </div>

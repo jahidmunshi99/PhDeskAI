@@ -36,8 +36,13 @@ const toPairs = (text: string): [string, string][] =>
 
 type Ask = { entry: CatalogEntry; id: string } | null;
 
+/** The Connectors section of Settings: the user's own and a few to add. The rest is on the Connectors page. */
+export function ConnectorsShort(p: Omit<Props, "open">) {
+  return <ConnectorsPage {...p} open={null} short />;
+}
+
 /** The Connectors page: ready-made services and the user's own MCP servers, each with its own permissions page. */
-export function ConnectorsPage({ list, reload, open, onOpen, onMail, onError }: Props) {
+export function ConnectorsPage({ list, reload, open, onOpen, onMail, onError, short }: Props & { short?: boolean }) {
   const [query, setQuery] = useState("");
   const [cat, setCat] = useState<Category | "All">("All");
   /** What a connector is doing now ("Waiting for the browser sign-in…"), by id or catalog key. */
@@ -104,7 +109,10 @@ export function ConnectorsPage({ list, reload, open, onOpen, onMail, onError }: 
           clientId={servers.find((s) => s.id === ask.id)?.client_id ?? ""}
           enabled={servers.find((s) => s.id === ask.id)?.enabled ?? true}
           onClose={() => setAsk(null)}
-          onMail={onMail}
+          onMail={() => {
+            setAsk(null);
+            onMail();
+          }}
           onSaved={(id) => {
             setAsk(null);
             void start(id, id === ask.id ? id : ask.entry.key);
@@ -206,6 +214,32 @@ export function ConnectorsPage({ list, reload, open, onOpen, onMail, onError }: 
       {right(key, s, e)}
     </div>
   );
+
+  if (short) {
+    const mine = ready.filter((e) => first.has(e.key));
+    const more = ready.filter((e) => !first.has(e.key) && e.by !== "none").slice(0, Math.max(2, 5 - mine.length - own.length));
+    return (
+      <>
+        <div className="conn-rows" role="list" aria-label="Connectors">
+          {own.map((s) => card(s.id, s.name, s.kind === "stdio" ? "Runs on this computer" : hostOf(s.url), s.url, s))}
+          {[...mine, ...more].map((e) => {
+            const s = first.get(e.key);
+            return card(e.key, s?.name ?? e.name, e.desc, e.url, s, e);
+          })}
+        </div>
+        <div className="set-row">
+          <div className="grow">
+            <div className="set-row-title">All connectors</div>
+            <div className="muted small">Browse the full list or add your own</div>
+          </div>
+          <button className="btn" onClick={() => onOpen(null)}>
+            Browse
+          </button>
+        </div>
+        {dialogs}
+      </>
+    );
+  }
 
   return (
     <div className="page conn-page">

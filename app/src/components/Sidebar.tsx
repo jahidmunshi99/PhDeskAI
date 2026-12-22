@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Archive, ArchiveRestore, BarChart3, Brain, ChevronDown, ChevronRight, Blocks, CodeXml, Download, Folder, FolderInput, GitFork, MoreHorizontal, PanelLeftClose, PanelRight, Pencil, Pin, PinOff, Plus, Search, Server, Settings, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, BarChart3, Brain, ChevronDown, ChevronRight, Blocks, CodeXml, Download, Folder, FolderInput, GitFork, MessageCircle, MoreHorizontal, PanelLeftClose, PanelRight, Pencil, Pin, PinOff, Plus, Search, Server, Settings, Trash2 } from "lucide-react";
 import type { ChatMeta, Project } from "../lib/types";
 import { keys } from "../lib/platform";
 
 /** What the main area shows. */
-export type View = "chat" | "projects" | "connectors" | "settings";
+export type View = "chat" | "projects" | "connectors";
+/** Plain chats, or chats that work in a project folder. */
+export type Area = "chat" | "code";
 
 interface Props {
   projects: Project[];
@@ -13,13 +15,14 @@ interface Props {
   running: Set<string>;
   serverOk: boolean | null;
   view: View;
+  area: Area;
+  onArea: (a: Area) => void;
   onOpen: (id: string) => void;
   /** "New chat": the start screen, with the message box. */
   onNew: () => void;
   onSearch: () => void;
   onProjects: () => void;
   onConnectors: () => void;
-  onAddProject: () => void;
   /** The ⋯ menu of each chat. */
   chatActions: ChatActions;
   onSettings: () => void;
@@ -175,7 +178,7 @@ export function Sidebar(p: Props) {
       return {};
     }
   });
-  const isOpen = (k: string) => fold[k] ?? OPEN_BY_DEFAULT.has(k);
+  const isOpen = (k: string) => fold[k] ?? (k.startsWith("p:") || OPEN_BY_DEFAULT.has(k));
   const toggle = (k: string) => {
     const next = { ...fold, [k]: !isOpen(k) };
     setFold(next);
@@ -184,13 +187,15 @@ export function Sidebar(p: Props) {
   const projName = new Map(p.projects.map((x) => [x.id, x.name]));
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
-  const sorted = [...p.chats].sort((a, b) => b.updated - a.updated);
+  const code = p.area === "code";
+  const sorted = p.chats.filter((c) => !!c.project_id === code).sort((a, b) => b.updated - a.updated);
   const groups: { key: string; label: string; chats: ChatMeta[] }[] = [];
   const pinned = sorted.filter((c) => c.pinned && !c.archived);
   if (pinned.length) groups.push({ key: "pinned", label: "Pinned", chats: pinned });
   for (const c of sorted.filter((c) => !c.pinned && !c.archived)) {
-    const g = dateGroup(c.updated);
-    const last = groups[groups.length - 1];
+    // Code: by project, the one used last first. Chat: by date.
+    const g = code ? projName.has(c.project_id!) ? { key: `p:${c.project_id}`, label: projName.get(c.project_id!)! } : { key: "p:", label: "Removed projects" } : dateGroup(c.updated);
+    const last = code ? groups.find((x) => x.key === g.key) : groups[groups.length - 1];
     if (last && last.key === g.key) last.chats.push(c);
     else groups.push({ ...g, chats: [c] });
   }
@@ -207,9 +212,17 @@ export function Sidebar(p: Props) {
           </button>
         )}
       </div>
+      <div className="area-tabs" role="group" aria-label="Chat or Code">
+        <button aria-pressed={!code} onClick={() => p.onArea("chat")}>
+          <MessageCircle size={16} /> Chat
+        </button>
+        <button aria-pressed={code} onClick={() => p.onArea("code")}>
+          <CodeXml size={16} /> Code
+        </button>
+      </div>
       <div className="side-nav">
-        <button className={`side-nav-row ${p.view === "chat" && !p.currentId ? "active" : ""}`} onClick={p.onNew} title={`New chat (${keys("⌘N")})`}>
-          <Plus size={16} /> New chat
+        <button className={`side-nav-row ${p.view === "chat" && !p.currentId ? "active" : ""}`} onClick={p.onNew} title={`${code ? "New code chat" : "New chat"} (${keys("⌘N")})`}>
+          <Plus size={16} /> {code ? "New code chat" : "New chat"}
         </button>
         <button className="side-nav-row" onClick={p.onSearch} title={`Search chats (${keys("⌘K")})`}>
           <Search size={16} /> Search
@@ -220,16 +233,14 @@ export function Sidebar(p: Props) {
         <button className={`side-nav-row ${p.view === "connectors" ? "active" : ""}`} onClick={p.onConnectors}>
           <Blocks size={16} /> Connectors
         </button>
-        <button className="side-nav-row" onClick={p.onAddProject} title="Pick a project folder and start coding in it">
-          <CodeXml size={16} /> Code
-        </button>
       </div>
       <div className="side-scroll">
-        {groups.length === 0 && <p className="muted small pad">Your chats appear here.</p>}
+        {groups.length === 0 && <p className="muted small pad">{code ? "Chats in your projects appear here." : "Your chats appear here."}</p>}
         {groups.map((g) => (
           <div key={g.key} className="side-section">
             <button className="side-group" aria-expanded={isOpen(g.key)} onClick={() => toggle(g.key)}>
-              {g.label}
+              {g.key.startsWith("p:") && <Folder size={14} />}
+              <span className="side-group-name">{g.label}</span>
               {isOpen(g.key) ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               {!isOpen(g.key) && <span className="side-group-n">{g.chats.length}</span>}
             </button>
@@ -251,7 +262,7 @@ export function Sidebar(p: Props) {
       </div>
       {menu && menuChat && <ChatMenu c={menuChat} x={menu.x} y={menu.y} actions={p.chatActions} onClose={closeMenu} />}
       <div className="side-foot">
-        <button className={`side-nav-row grow ${p.view === "settings" ? "active" : ""}`} onClick={p.onSettings}>
+        <button className="side-nav-row grow" onClick={p.onSettings}>
           <Settings size={16} /> Settings
         </button>
         <button className="icon-btn sm" aria-label="Servers" title="Servers (SSH)" onClick={p.onServers}>
