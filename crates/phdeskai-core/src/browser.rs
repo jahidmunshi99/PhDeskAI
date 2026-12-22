@@ -589,6 +589,39 @@ pub fn check_url(raw: &str) -> Result<(String, String)> {
     Ok((u.to_string(), origin))
 }
 
+/// What the user typed in the panel's address bar: an address, or words to search for (DuckDuckGo, like
+/// `web_search`). The origin comes back only for an address: a search is not the user opening that site, so it
+/// gives the AI no permission there. Only for the user's own typing; the AI's addresses go through `check_url`.
+pub fn address_or_search(raw: &str) -> Result<(String, Option<String>)> {
+    let raw = raw.trim();
+    if raw.is_empty() || looks_like_address(raw) {
+        return check_url(raw).map(|(url, origin)| (url, Some(origin)));
+    }
+    let q: String = raw.chars().take(1000).collect();
+    let u = reqwest::Url::parse_with_params("https://duckduckgo.com/", [("q", q)]).map_err(|e| Error::msg(e.to_string()))?;
+    Ok((u.to_string(), None))
+}
+
+/// `example.com/x`, `localhost:3000`, `nas:8080`, `[::1]` or anything with a scheme; not `hello`, `what is rust?`.
+/// `user:pw@host` counts too, so that `check_url` refuses it and it is never sent to a search engine.
+fn looks_like_address(s: &str) -> bool {
+    if s.contains("://") {
+        return true;
+    }
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let host = s.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.starts_with('[') || host.contains('@') {
+        return true;
+    }
+    let (name, port) = host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p)));
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    !name.is_empty() && (port.is_some() || name.eq_ignore_ascii_case("localhost") || name.trim_end_matches('.').trim_start_matches('.').contains('.'))
+}
+
 /// The origin (scheme://host[:port]) of an http(s) address, for site permissions ("" if none).
 pub fn origin_of(url: &str) -> String {
     reqwest::Url::parse(url)
@@ -2540,6 +2573,36 @@ mod tests {
         assert!(View::from_args(&json!({"preset": "watch"})).is_err());
         assert!(View::from_args(&json!({"color_scheme": "sepia"})).is_err());
         assert_eq!(View::from_args(&json!({"color_scheme": "light"})).unwrap().describe(), "normal size, light");
+    }
+
+    #[test]
+    fn address_bar_takes_addresses_and_searches() {
+        for (typed, url) in [
+            ("example.com/docs", "https://example.com/docs"),
+            ("localhost", "http://localhost/"),
+            ("localhost:3000/a", "http://localhost:3000/a"),
+            ("nas:8080", "https://nas:8080/"),
+            ("http://intranet", "http://intranet/"),
+            ("[::1]:3000", "https://[::1]:3000/"),
+        ] {
+            let (u, origin) = address_or_search(typed).unwrap();
+            assert_eq!(u, url);
+            assert_eq!(origin, Some(check_url(typed).unwrap().1));
+        }
+        for (typed, q) in [
+            ("youtube", "youtube"),
+            ("what is rust?", "what+is+rust%3F"),
+            ("a&b=c #1", "a%26b%3Dc+%231"),
+            ("and/or", "and%2For"),
+            ("javascript:alert(1)", "javascript%3Aalert%281%29"),
+            ("\u{986}\u{9ae}\u{9bf}", "%E0%A6%86%E0%A6%AE%E0%A6%BF"),
+        ] {
+            assert_eq!(address_or_search(typed).unwrap(), (format!("https://duckduckgo.com/?q={q}"), None), "a search gives no site permission");
+        }
+        // Refused, and never sent to the search engine.
+        for bad in ["", "  ", "file:///etc/passwd", "user:pw@example.com", "https://user:pw@example.com"] {
+            assert!(address_or_search(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

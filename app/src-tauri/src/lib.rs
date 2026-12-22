@@ -3113,9 +3113,10 @@ fn usage_summary(state: State<'_, AppState>) -> phdeskai_core::usage::Summary {
     state.usage.summary(now_ms())
 }
 
+// async: making a web view in a synchronous command (on the main thread) deadlocks on Windows.
 #[tauri::command]
-fn browser_new_tab(app: tauri::AppHandle) -> CmdResult<()> {
-    let b = app.state::<Arc<browser_host::BrowserHost>>();
+async fn browser_new_tab(app: tauri::AppHandle) -> CmdResult<()> {
+    let b = app.state::<Arc<browser_host::BrowserHost>>().inner().clone();
     b.new_tab(None).map(|_| ()).map_err(e2s)
 }
 
@@ -3145,8 +3146,9 @@ fn browser_close_others(app: tauri::AppHandle) {
     app.state::<Arc<browser_host::BrowserHost>>().close_others();
 }
 
+// async: with no tab open it makes one for a moment (see browser_new_tab).
 #[tauri::command]
-fn browser_clear_data(app: tauri::AppHandle) -> CmdResult<()> {
+async fn browser_clear_data(app: tauri::AppHandle) -> CmdResult<()> {
     app.state::<Arc<browser_host::BrowserHost>>().clear_data().map_err(e2s)
 }
 
