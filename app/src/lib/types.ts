@@ -53,6 +53,8 @@ export interface Chat {
   suggest?: string | null;
   image_mode?: boolean;
   image_size?: string;
+  /** Connectors (ids) switched off in this chat. */
+  connectors_off?: string[];
   id: string;
   project_id: string | null;
   title: string;
@@ -82,6 +84,7 @@ export interface SettingsView {
   api_compact_at: number;
   suggest_next: boolean;
   handoff_ask: boolean;
+  web_access: boolean;
   engine: "builtin" | "external";
   local_model: string;
   engine_ctx: number;
@@ -132,7 +135,7 @@ export interface ModelInfo {
   default_effort: string | null;
 }
 
-export interface AppInfo { version: string; os: string; data_dir: string; can_capture: boolean }
+export interface AppInfo { version: string; os: string; data_dir: string; can_capture: boolean; user?: string }
 
 export type AgentEvent =
   | { type: "started"; message_id: string }
@@ -219,10 +222,14 @@ export interface MailAccountView { id: string; name: string; email: string; host
 /** What the window sends to save one: an empty password keeps the stored one (same server and user only). */
 export interface MailAccountForm { id: string; name: string; email: string; host: string; port: number; user: string; password: string }
 /** Settings › Connectors (MCP): a connector as the window sees it (env / header VALUES never come back). */
-export interface McpTool { name: string; title: string; description: string; on: boolean; class: "read" | "write" | "risky" }
-export interface McpServer { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env_keys: string[]; header_keys: string[]; enabled: boolean; source: string; signed_in: boolean; status: string; tools: McpTool[]; log: string[] }
+/** A "risky" tool (sends, pays, deletes) can only be Ask or Block. */
+export type ToolPolicy = "allow" | "ask" | "block";
+export interface McpTool { name: string; title: string; description: string; on: boolean; class: "read" | "write" | "risky"; policy: ToolPolicy }
+export interface McpServer { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env_keys: string[]; header_keys: string[]; enabled: boolean; source: string; signed_in: boolean; client_id: string; status: string; tools: McpTool[]; log: string[] }
 /** Saving one: a value left empty keeps the stored one for that name (same command / address only). */
-export interface McpForm { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env: [string, string][]; headers: [string, string][]; enabled: boolean; source: string }
+export interface McpForm { id: string; name: string; kind: "stdio" | "http"; command: string; args: string[]; url: string; env: [string, string][]; headers: [string, string][]; enabled: boolean; source: string; oauth?: OauthApp }
+/** The user's own sign-in app. Left out = keep what is stored; an empty secret keeps the stored one for the same id. */
+export interface OauthApp { client_id: string; client_secret: string; scope: string }
 export interface McpFound { name: string; kind: string; detail: string; scope: string }
 /** Plugins: a found plugin (parts unticked until picked) and an installed one. */
 export interface PluginPart { id: number; kind: "skill" | "command" | "connector"; name: string; description: string; claude_only: boolean }

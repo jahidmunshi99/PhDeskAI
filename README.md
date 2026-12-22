@@ -8,6 +8,22 @@
   with every step shown and approved. No account, no cloud, no telemetry.
 </p>
 
+<p align="center">
+  <a href="https://github.com/jahidmunshi99/PhDeskAI/releases/latest"><img src="https://img.shields.io/github/v/release/jahidmunshi99/PhDeskAI?label=latest&color=5E1F80" alt="Latest release"></a>
+  <a href="https://github.com/jahidmunshi99/PhDeskAI/releases"><img src="https://img.shields.io/github/downloads/jahidmunshi99/PhDeskAI/total?color=5E1F80" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5E1F80" alt="License: MIT"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/jahidmunshi99/PhDeskAI/releases/latest/download/PhDeskAI-Windows-x64.exe"><img src="docs/brand/download-windows.svg" alt="Download for Windows" height="56"></a>
+  &nbsp;
+  <a href="https://github.com/jahidmunshi99/PhDeskAI/releases/latest/download/PhDeskAI-macOS-Apple-Silicon.dmg"><img src="docs/brand/download-macos.svg" alt="Download for macOS, Apple silicon" height="56"></a>
+  &nbsp;
+  <a href="https://github.com/jahidmunshi99/PhDeskAI/releases/latest/download/PhDeskAI-Linux-x86_64.AppImage"><img src="docs/brand/download-linux.svg" alt="Download for Linux" height="56"></a>
+</p>
+
+<p align="center"><sub>Free · No account · No telemetry &nbsp;|&nbsp; <a href="#-first-launch">Install help</a> · <a href="https://github.com/jahidmunshi99/PhDeskAI/releases">All versions</a> · <a href="docs/INSTALL.md">বাংলায় ইনস্টল গাইড</a></sub></p>
+
 <p align="center"><i>Maintained by <a href="https://github.com/jahidmunshi99">jahidmunshi99</a></i></p>
 
 <p align="center">
@@ -18,37 +34,38 @@
 
 ## 📦 Downloads
 
-Everything is on the [**latest release**](https://github.com/jahidmunshi99/PhDeskAI/releases/latest).
+| Your computer | Download | Size |
+|---|---|---|
+| 🪟 **Windows** 10/11, x64 (runs on Arm too) | [**PhDeskAI-Windows-x64.exe**](https://github.com/jahidmunshi99/PhDeskAI/releases/latest/download/PhDeskAI-Windows-x64.exe) | about 57 MB |
+| 🍎 **macOS** 13.3+, Apple silicon (M1/M2/M3/M4) | [**PhDeskAI-macOS-Apple-Silicon.dmg**](https://github.com/jahidmunshi99/PhDeskAI/releases/latest/download/PhDeskAI-macOS-Apple-Silicon.dmg) | about 60 MB |
+| 🐧 **Linux** x86_64 (Ubuntu 22.04+, Debian 12+ or similar) | [**PhDeskAI-Linux-x86_64.AppImage**](https://github.com/jahidmunshi99/PhDeskAI/releases/latest/download/PhDeskAI-Linux-x86_64.AppImage) | about 186 MB |
 
-| OS | File | Notes |
-|----|------|-------|
-| 🍎 **macOS** 13.3+, Apple silicon (M1/M2/M3/M4) | `PhDeskAI-x.x.x.pkg` (or `.dmg`) | Not notarised — see [first launch](#-first-launch). Intel Macs are not supported |
-| 🪟 **Windows** 10/11, x64 (runs on Arm too) | `PhDeskAI-x.x.x-setup.exe` | Installs for your user only, no admin needed |
-| 🐧 **Linux** x86_64 | `phdeskai_x.x.x_amd64.deb` or `.AppImage` | Ubuntu 22.04+, Debian 12+ or similar |
+These links always download the newest version. The macOS `.pkg`, the Linux `.deb`, checksums and release notes are on the
+[**latest release**](https://github.com/jahidmunshi99/PhDeskAI/releases/latest) page. Intel Macs are not supported.
 
 The GPU is used where there is one: Metal on a Mac, Vulkan on Windows and Linux (no Vulkan driver = the CPU,
 slower but it works). A local model needs memory: pick one clearly smaller than your RAM (a 35B "A3B" model
 at 3-bit runs well on 24 GB; a 1–4B model runs on almost anything).
 
-Every release file has a `.sig` next to it: PhDeskAI's updater installs only files signed with the PhDeskAI release key.
+Every installer with a version in its name has a `.sig` next to it: PhDeskAI's updater installs only files signed with the PhDeskAI release key.
 
 ## 🚀 First launch
 
 The apps are not signed with Apple or Microsoft certificates, so each system warns once.
 
 **macOS**
-1. Double-click **`PhDeskAI-x.x.x.pkg`**. macOS says it can't check it — click **Done**.
+1. Open the **`.dmg`** and drag PhDeskAI to **Applications**, then open it (or double-click the **`.pkg`**). macOS says it can't check it — click **Done**.
 2. Open **System Settings › Privacy & Security**, scroll down and click **Open Anyway**.
-3. The installer opens; follow it. PhDeskAI starts when it finishes.
+3. PhDeskAI opens. With the `.pkg`, the installer opens instead; follow it and PhDeskAI starts when it finishes.
 
 **Windows**
 1. Your browser may say the file "isn't commonly downloaded" — choose **Keep** (Edge: **⋯ › Keep › Keep anyway**).
-2. Run **`PhDeskAI-x.x.x-setup.exe`**. SmartScreen shows "Windows protected your PC" — click **More info › Run anyway**.
+2. Run **`PhDeskAI-Windows-x64.exe`**. SmartScreen shows "Windows protected your PC" — click **More info › Run anyway**.
 3. PhDeskAI installs for your user (no admin prompt) and appears in the Start menu.
 
 **Linux**
 - `.deb`: `sudo apt install ./phdeskai_x.x.x_amd64.deb`. PhDeskAI appears in your app menu.
-- `.AppImage`: `chmod +x PhDeskAI-x.x.x-x86_64.AppImage` and run it. Ubuntu 24.04+ needs `sudo apt install libfuse2t64` first.
+- `.AppImage`: `chmod +x PhDeskAI-Linux-x86_64.AppImage` and run it. Ubuntu 24.04+ needs `sudo apt install libfuse2t64` first.
 
 You only do this once; updates install from inside PhDeskAI. Voice input asks for the microphone the first time.
 

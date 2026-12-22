@@ -32,6 +32,9 @@ portable-pty = "0.9"
 # Windows: canonical paths without the \\?\ prefix (cmd, terminals and other tools refuse those). Same as std elsewhere.
 dunce = "1"
 
+# The system's password store: keeps the key that encrypts connector sign-ins (secret_store.rs). MIT OR Apache-2.0.
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"] }
+
 # cfg(desktop) is not a Cargo predicate; list the platforms.
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 tauri-plugin-single-instance = "2"

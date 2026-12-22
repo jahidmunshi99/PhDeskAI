@@ -149,7 +149,7 @@ impl BrowserHost {
         let v = self.effective_view();
         let rect = *self.rect.lock().unwrap();
         let active = *self.active.lock().unwrap();
-        for t in self.tabs.lock().unwrap().iter() {
+        for t in self.all_tabs() {
             set_scheme(&t.view, v.scheme.as_deref());
             if Some(t.id) == active {
                 self.place(&t.view, rect);
@@ -158,13 +158,20 @@ impl BrowserHost {
         BrowserHost::emit_state(&self.app);
     }
 
+    /// The tabs as they are now. Anything that talks to a web view works on this copy, never under the lock:
+    /// off the main thread such calls wait for the main thread, which may itself be waiting for the lock
+    /// (a layout report, a page-load event), and PhDeskAI would freeze.
+    fn all_tabs(&self) -> Vec<Tab> {
+        self.tabs.lock().unwrap().clone()
+    }
+
     fn active_tab(&self) -> Option<Tab> {
         let id = (*self.active.lock().unwrap())?;
         self.tabs.lock().unwrap().iter().find(|t| t.id == id).cloned()
     }
 
     pub fn state(&self) -> BrowserState {
-        let tabs = self.tabs.lock().unwrap().clone();
+        let tabs = self.all_tabs();
         let active = *self.active.lock().unwrap();
         let cur = tabs.iter().find(|t| Some(t.id) == active);
         BrowserState {
@@ -194,6 +201,7 @@ impl BrowserHost {
     }
 
     /// Opens a new tab (blank, or at `url`, which the caller has checked) and makes it the active one.
+    /// Never call it on the main thread (a synchronous command): on Windows making a web view there deadlocks.
     pub fn new_tab(&self, url: Option<Url>) -> Result<Tab> {
         {
             // Checked and reserved under the tabs lock: many "new window" calls at once cannot pass together.
@@ -288,9 +296,10 @@ impl BrowserHost {
     /// Shows tab `id` and hides the others.
     fn activate(&self, id: u32) {
         *self.active.lock().unwrap() = Some(id);
-        let rect = *self.rect.lock().unwrap();
-        for t in self.tabs.lock().unwrap().iter() {
-            if t.id == id {
+        for t in self.all_tabs() {
+            // Read for each tab: another tab may be picked, or the panel moved, meanwhile.
+            if Some(t.id) == *self.active.lock().unwrap() {
+                let rect = *self.rect.lock().unwrap();
                 self.place(&t.view, rect);
             } else {
                 let _ = t.view.hide();
@@ -399,12 +408,14 @@ impl BrowserHost {
         tokio::time::sleep(Duration::from_millis(300)).await; // let scripts draw the page
     }
 
-    /// The user's own navigation from the pane (no approval: they typed it).
-    pub async fn go(&self, url: &str) -> Result<()> {
-        let (url, origin) = phdeskai_core::browser::check_url(url)?;
+    /// The user's own navigation from the pane (no approval: they typed it): an address, or words to search for.
+    pub async fn go(&self, typed: &str) -> Result<()> {
+        let (url, origin) = phdeskai_core::browser::address_or_search(typed)?;
         let v = self.view()?.view;
         self.reveal();
-        self.user_origins.lock().unwrap().insert(origin);
+        if let Some(origin) = origin {
+            self.user_origins.lock().unwrap().insert(origin);
+        }
         v.navigate(Url::parse(&url).map_err(|e| Error::msg(e.to_string()))?).map_err(|e| Error::msg(e.to_string()))?;
         Ok(())
     }
@@ -450,7 +461,7 @@ impl BrowserHost {
         if temporary {
             self.close_tab(tab.id);
         } else {
-            for t in self.tabs.lock().unwrap().clone() {
+            for t in self.all_tabs() {
                 let _ = t.view.reload();
             }
         }

@@ -166,7 +166,7 @@ export function ConnectionsSection({ onChanged }: { onChanged?: () => void }) {
         )}
       </label>
       <label className="field">
-        <span>Context length (0 = Settings › Answers, or what the server reports)</span>
+        <span>Context length (0 = Settings › General › Answers, or what the server reports)</span>
         <input className="input" inputMode="numeric" value={d.context || ""} placeholder="0" onChange={(e) => setDraft({ ...d, context: Math.max(0, Math.floor(Number(e.target.value.trim() || 0)) || 0) })} />
         <small className="muted">Set by PhDeskAI itself when the server refuses a request as too large (e.g. Groq's free plan: 8,000 tokens for gpt-oss-120b).</small>
       </label>

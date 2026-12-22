@@ -42,6 +42,7 @@ pub mod mac;
 pub mod mail;
 pub mod oauth;
 pub mod mcp;
+pub mod vault;
 pub mod plugins;
 pub mod devservers;
 

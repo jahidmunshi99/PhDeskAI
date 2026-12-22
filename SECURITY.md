@@ -50,7 +50,9 @@ details and steps to reproduce. You'll get a response as soon as possible.
   (allowed for this extension's fixed ID) and a private socket in PhDeskAI's owner-only data folder — no
   network port.
 - **Private files.** Settings, chats, usage and caches live in `~/Library/Application Support/PhDeskAI`
-  (folders `0700`, files `0600`). No Keychain. A damaged or unreadable settings file is reported, never overwritten with defaults.
+  (folders `0700`, files `0600`). Connector sign-in keys are encrypted with a key kept in the system's
+  password store (Keychain on macOS). On Linux without one, they stay in owner-only files. A damaged or
+  unreadable settings file is reported, never overwritten with defaults.
 - **macOS:** signed with one persistent signing certificate, so the Microphone permission survives
   updates. Not notarised.
 

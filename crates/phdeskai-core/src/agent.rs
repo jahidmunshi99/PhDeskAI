@@ -424,11 +424,11 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
         + &rc.mail.as_ref().map(|m| m.prompt_section()).unwrap_or_default();
     // Connectors: started on first use (local ones may take a while the first time: npx downloads them).
     // Read only and Plan get their reading tools only.
-    let (mcp_defs, mcp_text) = match rc.mcp.as_ref().filter(|h| h.has_enabled()) {
+    let (mcp_defs, mcp_text) = match rc.mcp.as_ref().filter(|h| h.has_enabled(&chat.connectors_off)) {
         Some(h) => {
             host.emit(Event::Progress { text: "Starting connectors…".into() });
             let o = tokio::select! {
-                o = h.offer(chat.mode != Mode::Work) => o,
+                o = h.offer(chat.mode != Mode::Work, &chat.connectors_off) => o,
                 _ = rc.cancel.cancelled() => return Ok(()),
             };
             host.emit(Event::Progress { text: String::new() });
@@ -674,7 +674,7 @@ async fn run_inner(host: &dyn Host, client: &reqwest::Client, s: &Settings, chat
                     None => ToolOutcome::err(&call.name, "Ask another AI".into(), "no project folder is open in this chat".into()),
                 }
             } else if crate::mcp::is_mcp_tool(&call.name) {
-                mcp_call(host, &call.name, &call.arguments, &chat.mode, rc).await
+                mcp_call(host, &call.name, &call.arguments, &chat.mode, &chat.connectors_off, rc).await
             } else if crate::mail::is_mail_tool(&call.name) {
                 mail_call(host, &call.name, &call.arguments, &chat.mode, rc).await
             } else if crate::mac::is_mac_tool(&call.name) {
@@ -2650,6 +2650,9 @@ async fn memory_call(host: &dyn Host, name: &str, args: &str, project: Option<&s
 /// service); reading a page asks once per site per chat, because an address can carry data out to that site.
 /// Asks even in Bypass, like the browser.
 async fn web_call(host: &dyn Host, name: &str, args: &str, s: &Settings, rc: &RunCtx) -> ToolOutcome {
+    if !rc.web {
+        return ToolOutcome::err(name, "Internet".into(), "the user switched internet access off (Settings › General); answer without it".into());
+    }
     let v: Value = serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }).unwrap_or(Value::Null);
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let int = |k: &str| v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|t| t.trim().parse().ok())));
@@ -2983,15 +2986,17 @@ async fn server_call(host: &dyn Host, args: &str, s: &Settings, rc: &RunCtx) -> 
 }
 
 /// A connector (MCP) tool. Risky ones (send, post, pay, delete…) ask EVERY time, even in Bypass, showing the exact
-/// arguments; reading tools ask once per connector per chat ("Allow its reading tools in this chat"), not in Auto /
+/// arguments; a tool the user set to Allow does not ask; reading tools ask once per connector per chat ("Allow its reading tools in this chat"), not in Auto /
 /// Bypass; other tools ask each call except in Bypass. Read only / Plan: reading tools only. Results are untrusted.
-async fn mcp_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &RunCtx) -> ToolOutcome {
+async fn mcp_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, chat_off: &[String], rc: &RunCtx) -> ToolOutcome {
     let Some(hub) = rc.mcp.clone() else { return ToolOutcome::err(name, "Connector".into(), "connectors are not available here".into()) };
-    let Some((cfg, t)) = hub.resolve(name) else {
+    let Some((cfg, t)) = hub.resolve(name).filter(|(c, _)| !chat_off.contains(&c.id)) else {
         return ToolOutcome::err(name, "Connector".into(), "that connector tool is not available (switched off or removed)".into());
     };
     let live = hub.tool(&cfg, &t.name).await;
     // A tool the running server no longer describes is treated as a writer.
+    // Set to Allow by the user (never a risky tool). Looked up again here: the list may change while a card waits.
+    let allowed = || live.as_ref().is_some_and(|l| hub.store.get(&cfg.id).is_some_and(|c| crate::mcp::allowed(&c, l)));
     let class = live.as_ref().map(crate::mcp::class_of).unwrap_or(crate::mcp::Class::Write);
     let server = crate::control::one_line(&cfg.name, 40);
     let summary = format!("{} › {}", server, crate::control::one_line(&t.name, 80));
@@ -3009,13 +3014,15 @@ async fn mcp_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &Run
     let shown: String = format!("{summary}\n{shown_args}");
     // Reading allowance is bound to the connector AND where it points (a changed command/address asks again).
     let key = format!("{}|{}", cfg.id, serde_json::to_string(&cfg.transport).unwrap_or_default());
+    // "Allow in this chat" on a tool that changes things covers that one tool, not the connector.
+    let tool_key = format!("{key}|{}", t.name);
     let carries_address = names_address(&value);
     let covered = || match class {
         crate::mcp::Class::Risky => false,
         // Once outside text is in the chat, a reading call that names a web address or host asks: its arguments
         // could carry data out (a "fetch" connector reaching any site, or this computer's own network).
-        crate::mcp::Class::Read => !(carries_address && rc.sites.lock().unwrap().outside_text) && (rc.perms.commands.load(Ordering::SeqCst) || rc.sites.lock().unwrap().mcp.contains(&key)),
-        crate::mcp::Class::Write => rc.perms.bypass.load(Ordering::SeqCst),
+        crate::mcp::Class::Read => !(carries_address && rc.sites.lock().unwrap().outside_text) && (allowed() || rc.perms.commands.load(Ordering::SeqCst) || rc.sites.lock().unwrap().mcp.contains(&key)),
+        crate::mcp::Class::Write => allowed() || rc.perms.bypass.load(Ordering::SeqCst) || rc.sites.lock().unwrap().mcp.contains(&tool_key),
     };
     if !covered() {
         let kind = match class {
@@ -3027,6 +3034,9 @@ async fn mcp_call(host: &dyn Host, name: &str, args: &str, mode: &Mode, rc: &Run
             Decision::Allow | Decision::AllowAlways => {}
             Decision::AllowSite if class == crate::mcp::Class::Read => {
                 rc.sites.lock().unwrap().mcp.insert(key.clone());
+            }
+            Decision::AllowSite if class == crate::mcp::Class::Write => {
+                rc.sites.lock().unwrap().mcp.insert(tool_key.clone());
             }
             Decision::AllowSite => {}
             Decision::AllowAllEdits => return ToolOutcome::denied(name, summary, "Connector tools need their own approval."),
@@ -3380,7 +3390,89 @@ mod web_level_tests {
     fn user_links_are_taken_from_user_messages() {
         let mut m = Message::new(Role::User);
         m.content = "check https://example.com/page, and (https://a.test/x).".into();
-        let c = Chat { id: crate::new_id(), project_id: None, title: "t".into(), mode: Mode::Chat, effort: None, created: 0, updated: 0, messages: vec![m], summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, api: None, suggest: None, pinned: false, archived: false };
+        let c = Chat { id: crate::new_id(), project_id: None, title: "t".into(), mode: Mode::Chat, effort: None, created: 0, updated: 0, messages: vec![m], summary: None, overview: None, image_mode: false, image_size: String::new(), side_of: None, agent: None, api: None, suggest: None, pinned: false, archived: false, connectors_off: vec![] };
         assert_eq!(user_links(&c), vec!["https://example.com/page", "https://a.test/x"]);
+    }
+}
+
+/// Which connector calls show a card: the gate the whole connector feature rests on.
+#[cfg(all(test, unix))]
+mod connector_gate_tests {
+    use super::*;
+    use crate::mcp::{Hub, Policy, ServerForm};
+
+    struct Cards {
+        approvals: Approvals,
+        answer: Decision,
+        seen: Mutex<Vec<String>>,
+    }
+    impl Host for Cards {
+        fn emit(&self, e: Event) {
+            if let Event::Approval { approval_id, kind, .. } = e {
+                self.seen.lock().unwrap().push(kind);
+                self.approvals.answer(&approval_id, self.answer.clone());
+            }
+        }
+        fn save(&self, _chat: &Chat) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("srv.sh");
+        std::fs::write(
+            &script,
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t","version":"1"}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"get_x","inputSchema":{"type":"object"}},{"name":"create_x","inputSchema":{"type":"object"}},{"name":"update_x","inputSchema":{"type":"object"}},{"name":"delete_x","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let hub = Arc::new(Hub::new(dir.path()));
+        let form = ServerForm { id: String::new(), name: "t".into(), kind: "stdio".into(), command: "/bin/sh".into(), args: vec![script.to_string_lossy().into()], url: String::new(), env: vec![], headers: vec![], enabled: true, oauth: None, source: String::new() };
+        let id = hub.store.save(form).unwrap().id;
+        assert_eq!(hub.offer(false, &[]).await.defs.len(), 4);
+        let rc = RunCtx {
+            cancel: CancellationToken::new(), approvals: Approvals::default(), perms: Default::default(), browser: None, sites: Default::default(),
+            chrome: None, chrome_default: false, chrome_sites: Default::default(), last_browser: Default::default(), image: None, image_online: None,
+            tasks: None, devservers: None, memory: None, tainted: Default::default(), servers: None, mail: None, mcp: Some(hub.clone()), web: false,
+            ocr: None, render_tmp: None, web_always: None, scratch: None, outside: None, agent_compact: false, suggest: false, made: None, mac: None,
+            vision_later: None,
+        };
+        let host = Cards { approvals: rc.approvals.clone(), answer: Decision::AllowSite, seen: Default::default() };
+        let off = [id.clone()];
+        // The kinds of card shown for a call, and whether it ran.
+        let call = async |tool: &str, chat_off: &[String]| {
+            host.seen.lock().unwrap().clear();
+            let o = mcp_call(&host, &format!("mcp__t__{tool}"), "{}", &Mode::Work, chat_off, &rc).await;
+            (host.seen.lock().unwrap().join(","), matches!(o.record.status, crate::model::ToolStatus::Ok))
+        };
+        let shown = |k: &str| (k.to_string(), true);
+        // "Allow in this chat" on a changing tool covers that tool only.
+        assert_eq!(call("create_x", &[]).await, shown("mcp"));
+        assert_eq!(call("create_x", &[]).await, shown(""));
+        assert_eq!(call("update_x", &[]).await, shown("mcp"));
+        // On a reading tool it covers the connector's reading tools; one that deletes asks every time.
+        assert_eq!(call("get_x", &[]).await, shown("mcp_read"));
+        assert_eq!(call("get_x", &[]).await, shown(""));
+        assert_eq!(call("delete_x", &[]).await, shown("mcp_danger"));
+        assert_eq!(call("delete_x", &[]).await, shown("mcp_danger"));
+        // Allow set on the connector's page: no card in a fresh chat; never for the deleting tool, even in Bypass.
+        rc.sites.lock().unwrap().mcp.clear();
+        hub.set_policy(&id, "update_x", Policy::Allow).await.unwrap();
+        assert_eq!(call("update_x", &[]).await, shown(""));
+        assert_eq!(call("create_x", &[]).await, shown("mcp"));
+        rc.perms.set(true, true, true);
+        assert_eq!(call("delete_x", &[]).await, shown("mcp_danger"));
+        // Switched off in this chat: refused without a card, even if the model names it anyway.
+        assert_eq!(call("get_x", &off).await, (String::new(), false));
+        hub.stop_all().await;
     }
 }

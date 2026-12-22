@@ -1,17 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Archive, ArchiveRestore, BarChart3, Brain, ChevronDown, ChevronRight, Code2, Download, Folder, FolderInput, GitFork, MoreHorizontal, PanelLeftClose, PanelRight, Pencil, Pin, PinOff, Plus, Search, Server, Settings, SquarePen, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, BarChart3, Brain, ChevronDown, ChevronRight, Blocks, CodeXml, Download, Folder, FolderInput, GitFork, MoreHorizontal, PanelLeftClose, PanelRight, Pencil, Pin, PinOff, Plus, Search, Server, Settings, Trash2 } from "lucide-react";
 import type { ChatMeta, Project } from "../lib/types";
 import { keys } from "../lib/platform";
 
-export function Wordmark() {
-  // Two-tone "BH" + "AI" so it reads as B-H-A-I, not one word.
-  return (
-    <span className="wordmark" aria-label="BH AI">
-      <span className="wm-bh">BH</span>
-      <span className="wm-ai">AI</span>
-    </span>
-  );
-}
+/** What the main area shows. */
+export type View = "chat" | "projects" | "connectors" | "settings";
 
 interface Props {
   projects: Project[];
@@ -19,14 +12,13 @@ interface Props {
   currentId: string | null;
   running: Set<string>;
   serverOk: boolean | null;
-  /** The Projects page is showing. */
-  projectsOpen: boolean;
+  view: View;
   onOpen: (id: string) => void;
-  onNewChat: (projectId: string | null) => void;
-  /** "+ New": the start screen, which asks what to start (a chat, or a project). */
+  /** "New chat": the start screen, with the message box. */
   onNew: () => void;
   onSearch: () => void;
   onProjects: () => void;
+  onConnectors: () => void;
   onAddProject: () => void;
   /** The ⋯ menu of each chat. */
   chatActions: ChatActions;
@@ -83,11 +75,10 @@ function ChatRow({ c, project, active, running, menuOpen, onOpen, onMenu }: { c:
         onMenu(e.clientX, e.clientY);
       }}
     >
-      <button className="chat-open" onClick={onOpen} title={project ? `${c.title} · ${project}` : c.title}>
+      <button className="chat-open" onClick={onOpen} title={[c.title, project, ago(c.updated)].filter(Boolean).join(" · ")}>
         {running && <span className="dot live" aria-label="answering" />}
         {c.pinned && <Pin size={12} className="chat-pin" aria-label="pinned" />}
         <span className="chat-title">{c.title}</span>
-        <span className="muted small chat-ago">{ago(c.updated)}</span>
       </button>
       <div className={`row-actions ${menuOpen ? "always" : ""}`}>
         <button
@@ -209,30 +200,29 @@ export function Sidebar(p: Props) {
   return (
     <nav className="sidebar" aria-label="Projects and chats">
       <div className="side-head">
-        <div className="side-head-actions">
-          <button className="btn sm" onClick={() => p.onNewChat(null)} title="New chat without a project">
-            <SquarePen size={15} /> Chat
+        <strong className="side-name">PhDeskAI</strong>
+        {p.onCollapse && (
+          <button className="icon-btn" aria-label="Hide sidebar" title="Hide sidebar" aria-expanded={true} onClick={p.onCollapse}>
+            <PanelLeftClose size={18} />
           </button>
-          <button className="btn sm" onClick={p.onAddProject} title="Pick a project folder and start coding in it">
-            <Code2 size={15} /> Code
-          </button>
-          {p.onCollapse && (
-            <button className="icon-btn" aria-label="Hide sidebar" title="Hide sidebar" aria-expanded={true} onClick={p.onCollapse}>
-              <PanelLeftClose size={18} />
-            </button>
-          )}
-        </div>
-        <div className="side-nav">
-          <button className="side-nav-row" onClick={p.onNew} title={`New: choose a chat or a project (${keys("⌘N")})`}>
-            <Plus size={16} /> New
-          </button>
-          <button className="side-nav-row" onClick={p.onSearch} title={`Search chats (${keys("⌘K")})`}>
-            <Search size={16} /> Search
-          </button>
-          <button className={`side-nav-row ${p.projectsOpen ? "active" : ""}`} onClick={p.onProjects} aria-pressed={p.projectsOpen}>
-            <Folder size={16} /> Projects
-          </button>
-        </div>
+        )}
+      </div>
+      <div className="side-nav">
+        <button className={`side-nav-row ${p.view === "chat" && !p.currentId ? "active" : ""}`} onClick={p.onNew} title={`New chat (${keys("⌘N")})`}>
+          <Plus size={16} /> New chat
+        </button>
+        <button className="side-nav-row" onClick={p.onSearch} title={`Search chats (${keys("⌘K")})`}>
+          <Search size={16} /> Search
+        </button>
+        <button className={`side-nav-row ${p.view === "projects" ? "active" : ""}`} onClick={p.onProjects}>
+          <Folder size={16} /> Projects
+        </button>
+        <button className={`side-nav-row ${p.view === "connectors" ? "active" : ""}`} onClick={p.onConnectors}>
+          <Blocks size={16} /> Connectors
+        </button>
+        <button className="side-nav-row" onClick={p.onAddProject} title="Pick a project folder and start coding in it">
+          <CodeXml size={16} /> Code
+        </button>
       </div>
       <div className="side-scroll">
         {groups.length === 0 && <p className="muted small pad">Your chats appear here.</p>}
@@ -249,7 +239,7 @@ export function Sidebar(p: Props) {
                   key={c.id}
                   c={c}
                   project={c.project_id ? projName.get(c.project_id) ?? "removed project" : undefined}
-                  active={c.id === p.currentId}
+                  active={p.view === "chat" && c.id === p.currentId}
                   running={p.running.has(c.id)}
                   menuOpen={menu?.id === c.id}
                   onOpen={() => p.onOpen(c.id)}
@@ -261,8 +251,8 @@ export function Sidebar(p: Props) {
       </div>
       {menu && menuChat && <ChatMenu c={menuChat} x={menu.x} y={menu.y} actions={p.chatActions} onClose={closeMenu} />}
       <div className="side-foot">
-        <button className="btn ghost grow" onClick={p.onSettings}>
-          <Settings size={15} /> Settings
+        <button className={`side-nav-row grow ${p.view === "settings" ? "active" : ""}`} onClick={p.onSettings}>
+          <Settings size={16} /> Settings
         </button>
         <button className="icon-btn sm" aria-label="Servers" title="Servers (SSH)" onClick={p.onServers}>
           <Server size={16} />
