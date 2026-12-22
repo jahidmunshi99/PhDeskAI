@@ -440,6 +440,10 @@ jobs:
           # Checked with the public key built into the app: a key that does not match update_key.in stops here.
           cargo run -q --release -p phdeskai-core --example release_sign -- verify-sums dist/SHA256SUMS dist
 
+      # After signing: these copies are for the README's download buttons, not for the updater.
+      - name: Fixed download names
+        run: bash scripts/download-names.sh "$(node -p "require('./app/src-tauri/tauri.conf.json').version")" dist
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

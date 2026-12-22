@@ -1,0 +1,50 @@
+# Gives the latest release the fixed download names that the README's buttons use (scripts/download-names.sh).
+# release.yml does this for every new release; this one fills in a release published before that, once when it reaches
+# main, or by hand with "Run workflow". It only adds missing files and never replaces a published one.
+name: Download names
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/download-names.yml', 'scripts/download-names.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: download-names
+  cancel-in-progress: false
+
+jobs:
+  fill:
+    name: Fill in the latest release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add the missing names
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=$(gh release view --json tagName -q .tagName)
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected tag '$TAG'"; exit 1; }
+          HAVE=$(gh release view "$TAG" --json assets -q '.assets[].name')
+          mkdir dist
+          gh release download "$TAG" --dir dist --pattern SHA256SUMS --pattern '*-setup.exe' --pattern "PhDeskAI-${TAG#v}.dmg" \
+            --pattern "PhDeskAI-${TAG#v}-x86_64.AppImage"
+          (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
+          bash scripts/download-names.sh "${TAG#v}" dist > names.txt
+          while IFS= read -r name; do
+            if grep -qxF "$name" <<<"$HAVE"; then echo "$name: already there"; continue; fi
+            gh release upload "$TAG" "dist/$name"
+          done < names.txt
