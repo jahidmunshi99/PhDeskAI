@@ -15,6 +15,7 @@ mod browser_host;
 mod capture;
 mod chrome_link;
 mod engine_host;
+mod secret_store;
 mod terminal;
 mod updater;
 
@@ -219,6 +220,33 @@ struct AppInfo {
     os: String,
     data_dir: String,
     can_capture: bool,
+    /// For the greeting on the home screen; "" = not known. Stays on this computer.
+    user: String,
+}
+
+/// The first name of the account PhDeskAI runs in, from the account's full name (never the login name: "jdoe42").
+fn first_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let full = std::process::Command::new("/usr/bin/id").arg("-F").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        #[cfg(target_os = "linux")]
+        let full = std::env::var("USER").ok().and_then(|me| {
+            let all = std::fs::read_to_string("/etc/passwd").ok()?;
+            let line = all.lines().find(|l| l.split(':').next() == Some(me.as_str()))?;
+            Some(line.split(':').nth(4)?.split(',').next()?.to_string())
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let full: Option<String> = None;
+        name_from(&full.unwrap_or_default())
+    })
+    .clone()
+}
+
+fn name_from(full: &str) -> String {
+    let word = full.split_whitespace().next().unwrap_or("");
+    let fine = word.chars().next().is_some_and(char::is_uppercase) || word.chars().any(|c| !c.is_ascii());
+    if fine && !word.eq_ignore_ascii_case("root") && word.chars().count() <= 30 && !word.chars().any(char::is_control) { word.to_string() } else { String::new() }
 }
 
 #[tauri::command]
@@ -229,6 +257,7 @@ fn app_info(state: State<'_, AppState>) -> AppInfo {
         data_dir: state.store.dir().display().to_string(),
         // macOS screencapture, Windows xcap + PhDeskAI's overlay, Linux portal / region tool (capture.rs).
         can_capture: cfg!(any(target_os = "macos", windows, target_os = "linux")),
+        user: first_name(),
     }
 }
 
@@ -1577,9 +1606,29 @@ async fn mcp_set_enabled(state: State<'_, AppState>, id: String, on: bool) -> Cm
     Ok(())
 }
 
+/// Allow / Ask / Block for one tool (Allow is refused for tools that send, pay or delete).
 #[tauri::command]
-fn mcp_set_tool(state: State<'_, AppState>, id: String, tool: String, on: bool) -> CmdResult<()> {
-    state.mcp.store.set_tool(&id, &tool, on).map_err(e2s)
+async fn mcp_set_policy(state: State<'_, AppState>, id: String, tool: String, policy: phdeskai_core::mcp::Policy) -> CmdResult<()> {
+    state.mcp.set_policy(&id, &tool, policy).await.map_err(e2s)
+}
+
+/// Whether connector sign-ins are encrypted with the system's password store. The window asks once a connector exists, so
+/// opening the page alone never brings up a system prompt.
+#[tauri::command]
+async fn mcp_protected(state: State<'_, AppState>) -> CmdResult<bool> {
+    let hub = state.mcp.clone();
+    tokio::task::spawn_blocking(move || hub.store.protected()).await.map_err(|e| e.to_string())
+}
+
+/// + menu › Connectors in this chat: the ones switched off here (every other connector that is on is offered).
+#[tauri::command]
+fn set_chat_connectors(state: State<'_, AppState>, id: String, off: Vec<String>) -> CmdResult<Chat> {
+    let _slot = reserve(&state, &id, "Wait for the answer to finish (or press Stop) first.")?;
+    let mut c = state.store.load_chat(&id).map_err(e2s)?;
+    let known: Vec<String> = state.mcp.store.list().into_iter().map(|s| s.id).collect();
+    c.connectors_off = known.into_iter().filter(|k| off.contains(k)).collect();
+    state.store.save_chat(&c).map_err(e2s)?;
+    Ok(c)
 }
 
 /// Starts a connector to show its tools ("Start" / "Test"): "N tools".
@@ -1887,8 +1936,9 @@ fn get_chat(state: State<'_, AppState>, id: String) -> CmdResult<Chat> {
     state.store.load_chat(&id).map_err(e2s)
 }
 
+/// `draft`: only shows what a new chat would start with (the home screen); nothing is stored.
 #[tauri::command]
-fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option<Mode>, side_of: Option<String>) -> CmdResult<Chat> {
+fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option<Mode>, side_of: Option<String>, draft: Option<bool>) -> CmdResult<Chat> {
     let project = project_by_id(&state, &project_id)?;
     let side_of = side_of.filter(|s| phdeskai_core::store::valid_id(s));
     // A side chat is made only for a main chat that exists (or the start page), never during its deletion.
@@ -1923,8 +1973,11 @@ fn new_chat(state: State<'_, AppState>, project_id: Option<String>, mode: Option
         suggest: None,
         pinned: false,
         archived: false,
+        connectors_off: vec![],
     };
-    state.store.save_chat(&c).map_err(e2s)?;
+    if draft != Some(true) {
+        state.store.save_chat(&c).map_err(e2s)?;
+    }
     Ok(c)
 }
 
@@ -2448,9 +2501,9 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
     let run_perms = state.perms.lock().unwrap().entry(chat.id.clone()).or_default().clone();
     // Read once, before the struct: a lock guard made inside a field expression lives until the whole
     // `RunCtx { … }` statement ends, so a second lock there would wait on the first forever.
-    let (chrome_default, agent_compact, suggest) = {
+    let (chrome_default, agent_compact, suggest, web) = {
         let s = state.settings.lock().unwrap();
-        (s.ai_browser == "chrome", s.auto_compact, s.suggest_next)
+        (s.ai_browser == "chrome", s.auto_compact, s.suggest_next, s.web_access)
     };
     let rc = RunCtx {
         image: image_slot.clone(),
@@ -2472,7 +2525,7 @@ fn start_run(state: &AppState, mut slot: Slot, chat: Chat, project: Option<Proje
         servers: Some(state.servers.clone()),
         mail: Some(state.mail.clone()),
         mcp: Some(state.mcp.clone()),
-        web: true,
+        web,
         ocr: Some(picture_reader()),
         agent_compact,
         suggest,
@@ -3604,7 +3657,7 @@ pub fn run() {
         mac: Default::default(),
         servers: Arc::new(phdeskai_core::servers::Servers::new(&data_root())),
         mail: Arc::new(phdeskai_core::mail::Mail::new(&data_root())),
-        mcp: Arc::new(phdeskai_core::mcp::Hub::new(&data_root())),
+        mcp: Arc::new(phdeskai_core::mcp::Hub::with_vault(&data_root(), phdeskai_core::vault::Vault::new(Arc::new(secret_store::SystemStore)))),
         heavy: Arc::new(tokio::sync::RwLock::new(())),
         usage,
         store,
@@ -3667,6 +3720,13 @@ pub fn run() {
             });
             // Connectors nobody used for 10 minutes are stopped (local ones end their program).
             let mcp = app.state::<AppState>().mcp.clone();
+            // Sign-ins and keys an earlier version saved unencrypted. On its own thread: the system may ask the user.
+            let keep = mcp.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = keep.store.protect() {
+                    eprintln!("connector secrets: {e}");
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -3700,7 +3760,9 @@ pub fn run() {
             mcp_save,
             mcp_delete,
             mcp_set_enabled,
-            mcp_set_tool,
+            mcp_set_policy,
+            mcp_protected,
+            set_chat_connectors,
             mcp_start,
             mcp_sign_in,
             mcp_sign_out,
@@ -3991,6 +4053,15 @@ mod tests {
         // The thinking level picked during the run stays; the copy is newer than any the window holds.
         assert_eq!(back.effort.as_deref(), Some("high"));
         assert!(back.updated > done.updated);
+    }
+
+    #[test]
+    fn the_greeting_uses_a_real_first_name_only() {
+        assert_eq!(super::name_from("Asha Rahman\n"), "Asha");
+        assert_eq!(super::name_from("আশা রহমান"), "আশা");
+        for none in ["", "asha99", "root", "   "] {
+            assert_eq!(super::name_from(none), "");
+        }
     }
 
     #[test]

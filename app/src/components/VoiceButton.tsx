@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Download, Loader2, Mic, Square, X } from "lucide-react";
 import { api, errText } from "../lib/api";
 import { onThisComputer } from "../lib/platform";
-import { startRecording, type Recorder } from "../lib/voice";
+import { startRecording, voiceOn, type Recorder } from "../lib/voice";
 
 type Phase = "idle" | "recording" | "transcribing";
 type Stage = "download" | "convert" | "shrink" | "check";
@@ -15,8 +15,19 @@ const STAGE: Record<Stage, string> = {
 };
 const NOT_NOW = "phdeskai.bnOfferNotNow";
 
+/** The microphone, unless switched off (Settings › General › Voice). */
+export function VoiceButton(p: { onText: (t: string) => void; onError: (msg: string) => void }) {
+  const [on, setOn] = useState(voiceOn);
+  useEffect(() => {
+    const read = () => setOn(voiceOn());
+    window.addEventListener("phdeskai-voice-changed", read);
+    return () => window.removeEventListener("phdeskai-voice-changed", read);
+  }, []);
+  return on ? <Mike {...p} /> : null;
+}
+
 /** Microphone button: click to talk, click again to turn the speech into text in the message box. */
-export function VoiceButton({ onText, onError }: { onText: (t: string) => void; onError: (msg: string) => void }) {
+function Mike({ onText, onError }: { onText: (t: string) => void; onError: (msg: string) => void }) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [secs, setSecs] = useState(0);
   const [offer, setOffer] = useState<{ size: number } | null>(null);

@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, PluginFound, PluginInstalled, PageView, DevServer, DevServerForm, PictureChoices, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
+import type { AgentEvent, AppInfo, Chat, ChatMeta, Mode, EngineStatus, LocalModel, ModelInfo, Tune, Project, SettingsUpdate, SettingsView, Message, BrowserState, UsageSummary, ImageModelInfo, HubModel, HubRepo, UpdateView, DirEntry, SearchHit, TaskView, MemScope, MemoryItem, SkillItem, ServerItem, SshKey, MailAccountView, MailAccountForm, McpServer, McpForm, McpFound, ToolPolicy, PluginFound, PluginInstalled, PageView, DevServer, DevServerForm, PictureChoices, AgentsView, ChatAgent, ChatApi, ConnectionView, ConnectionUpdate, AgentUsage, TextOverlay, FoundSkill, FoundMemory } from "./types";
 
 // A dead bridge must be loud: in Tauri 2 a missing capability makes calls silently do nothing.
 if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -76,7 +76,10 @@ export const api = {
   mcpSave: (form: McpForm) => invoke<string>("mcp_save", { form }),
   mcpDelete: (id: string) => invoke<void>("mcp_delete", { id }),
   mcpSetEnabled: (id: string, on: boolean) => invoke<void>("mcp_set_enabled", { id, on }),
-  mcpSetTool: (id: string, tool: string, on: boolean) => invoke<void>("mcp_set_tool", { id, tool, on }),
+  mcpSetPolicy: (id: string, tool: string, policy: ToolPolicy) => invoke<void>("mcp_set_policy", { id, tool, policy }),
+  /** Whether sign-in keys are encrypted with a key from the system's password store. */
+  mcpProtected: () => invoke<boolean>("mcp_protected"),
+  setChatConnectors: (id: string, off: string[]) => invoke<Chat>("set_chat_connectors", { id, off }),
   mcpStart: (id: string) => invoke<string>("mcp_start", { id }),
   mcpSignIn: (id: string) => invoke<void>("mcp_sign_in", { id }),
   mcpSignOut: (id: string) => invoke<void>("mcp_sign_out", { id }),
@@ -120,6 +123,8 @@ export const api = {
   listChats: () => invoke<ChatMeta[]>("list_chats"),
   getChat: (id: string) => invoke<Chat>("get_chat", { id }),
   newChat: (projectId: string | null, mode?: Mode, sideOf?: string) => invoke<Chat>("new_chat", { projectId, mode: mode ?? null, sideOf: sideOf ?? null }),
+  /** What a new chat would start with; nothing is stored. */
+  draftChat: () => invoke<Chat>("new_chat", { projectId: null, mode: null, sideOf: null, draft: true }),
   chromeState: () => invoke<import("./types").ChromeState>("chrome_state"),
   chromeSetup: () => invoke<{ browsers: string[]; extension_dir: string; extension_id: string; sandboxed: string[]; sandboxed_note: string }>("chrome_setup"),
   setChatEffort: (id: string, effort: string | null) => invoke<string | null>("set_chat_effort", { id, effort }),

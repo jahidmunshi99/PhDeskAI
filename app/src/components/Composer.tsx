@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { AtSign, CornerDownLeft, FileText, FolderOpen, Paperclip, Plus, ScanLine, ListPlus, Square, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowUp, AtSign, Blocks, FileText, FolderOpen, ListPlus, Paperclip, Plus, ScanLine, SlidersHorizontal, Square, X } from "lucide-react";
 import { VoiceButton } from "./VoiceButton";
 import { ScreenPick } from "./ScreenPick";
-import { PopMenu } from "./PopMenu";
+import { PopMenu, type MenuBreak, type MenuItem } from "./PopMenu";
+import { ConnectorTile } from "./ConnectorTile";
 import { api, errText } from "../lib/api";
 import { keys } from "../lib/platform";
 import { dataUrlToScaled, fileToText, imageToDataUrl, isImage, uid } from "../lib/files";
-import type { DraftFile, DraftImage } from "../lib/types";
+import type { DraftFile, DraftImage, McpServer } from "../lib/types";
 import { matchSlash, parseSlash, type SlashCmd } from "../lib/slash";
 
 export interface Outgoing {
@@ -44,6 +45,14 @@ interface Props {
   commands?: SlashCmd[];
   /** Runs a window command (`kind: "local"`); returns whether it was done (the box is then cleared). */
   onCommand?: (name: string, arg: string) => boolean;
+  /** The model, thinking and permission menus, in the bottom row. */
+  bar?: ReactNode;
+  /** What the empty box says. */
+  placeholder?: string;
+  /** The connectors that are on, each with its switch for this chat. */
+  connectors?: { list: McpServer[]; off: string[]; onToggle: (id: string, on: boolean) => void; onManage: () => void };
+  /** Text to put in the box (a start-screen button); each new object counts once. */
+  fill?: { text: string } | null;
 }
 
 /** The @word being typed at the caret, if any. */
@@ -54,11 +63,23 @@ function mentionAt(text: string, caret: number): { start: number; query: string 
   return { start: caret - m[2].length - 1, query: m[2] };
 }
 
-export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess, commands, onCommand }: Props) {
+/** What was typed but not sent when a message box went away (Settings or Connectors was opened), by chat. */
+const kept = new Map<string, { text: string; images: DraftImage[]; files: DraftFile[] }>();
+
+export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess, commands, onCommand, bar, placeholder, connectors, fill }: Props) {
   const [slash, setSlash] = useState<{ items: SlashCmd[]; index: number } | null>(null);
-  const [text, setText] = useState("");
-  const [images, setImages] = useState<DraftImage[]>([]);
-  const [files, setFiles] = useState<DraftFile[]>([]);
+  const [text, setText] = useState(() => kept.get(focusKey)?.text ?? "");
+  const [images, setImages] = useState<DraftImage[]>(() => kept.get(focusKey)?.images ?? []);
+  const [files, setFiles] = useState<DraftFile[]>(() => kept.get(focusKey)?.files ?? []);
+  const unsent = useRef({ key: focusKey, text, images, files });
+  unsent.current = { key: focusKey, text, images, files };
+  useEffect(() => {
+    kept.delete(focusKey);
+    return () => {
+      const { key, ...d } = unsent.current;
+      if (d.text || d.images.length || d.files.length) kept.set(key, d);
+    };
+  }, []);
   const [mentioned, setMentioned] = useState<Set<string>>(new Set());
   const [suggest, setSuggest] = useState<{ start: number; items: string[]; index: number } | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -101,6 +122,34 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
     el.style.height = Math.min(el.scrollHeight, 260) + "px";
     el.style.overflowY = el.scrollHeight > 260 ? "auto" : "hidden"; // no scrollbar until it is needed
   }, [text]);
+
+  useEffect(() => {
+    if (!fill) return;
+    if (fill.text) setText((t) => t || fill.text);
+    requestAnimationFrame(() => {
+      const el = ta.current;
+      el?.focus();
+      el?.setSelectionRange(el.value.length, el.value.length);
+    });
+  }, [fill]);
+
+  const connectorItems = (): (MenuItem | MenuBreak)[] =>
+    connectors
+      ? [
+          ...connectors.list.map((c) => ({
+            key: `c-${c.id}`,
+            label: c.name,
+            icon: <ConnectorTile name={c.name} url={c.url} />,
+            toggle: true,
+            checked: !connectors.off.includes(c.id),
+            // What the model may use is fixed while it answers.
+            disabled: running,
+            desc: running ? "After this answer" : undefined,
+            onPick: () => connectors.onToggle(c.id, connectors.off.includes(c.id)),
+          })),
+          { key: "c-manage", label: connectors.list.length ? "Manage connectors" : "Add connectors", icon: <Blocks size={16} />, onPick: connectors.onManage },
+        ]
+      : [];
 
   async function addBlobs(list: File[]) {
     for (const f of list) {
@@ -278,6 +327,8 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
     const ok = await onSend({ text: t, images: images.map((i) => i.url), files: files.map((f) => ({ name: f.name, text: f.text })), mentions });
     setBusy(false);
     if (ok) {
+      unsent.current = { key: focusKey, text: "", images: [], files: [] };
+      kept.delete(focusKey);
       setText("");
       setImages([]);
       setFiles([]);
@@ -380,19 +431,6 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
         </div>
       )}
       {visionOff && images.length > 0 && <div className="warn small">This model is text-only and cannot see images.</div>}
-      <div className="composer-row">
-        <PopMenu
-          label="Add"
-          title="Add files, a screenshot or a folder"
-          triggerClass="icon-btn plus-btn"
-          trigger={<Plus size={18} />}
-          items={() => [
-            { key: "files", label: "Add files or photos", icon: <Paperclip size={16} />, kbd: keys("⌘U"), onPick: () => fileInput.current?.click() },
-            ...(canCapture ? [{ key: "shot", label: "Take a screenshot", icon: <ScanLine size={16} />, onPick: () => void capture() }] : []),
-            ...(projectId ? [{ key: "mention", label: "Mention a project file", icon: <AtSign size={16} />, kbd: "@", onPick: startMention }] : []),
-            { key: "folder", label: projectId ? "Open another folder" : "Add folder", desc: "Work on a project folder in a new chat", icon: <FolderOpen size={16} />, onPick: onAddFolder },
-          ]}
-        />
         <textarea
           ref={ta}
           className="composer-input"
@@ -400,7 +438,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
           rows={1}
           value={text}
           data-ghost={ghost ? "" : undefined}
-          placeholder={ghost ? (ghostSends ? `${ghost}   — Tab to edit, ↵ to send` : `${ghost}   — Tab to use`) : imageMode ? "Describe the picture (“words in quotes” go on it), or ask a question…" : projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Write a message…"}
+          placeholder={ghost ? (ghostSends ? `${ghost}   — Tab to edit, ↵ to send` : `${ghost}   — Tab to use`) : imageMode ? "Describe the picture (“words in quotes” go on it), or ask a question…" : placeholder ?? (projectId ? "Ask, or describe a change…  (@ to mention a file)" : "Reply to PhDeskAI")}
           onChange={(e) => {
             setText(e.target.value);
             // A cleared draft is a new message, not a correction of what was spoken.
@@ -482,6 +520,42 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             }
           }}
         />
+      <div className="composer-row">
+        <PopMenu
+          label="Add"
+          title={connectors ? "Add files, a folder or connectors" : "Add files, a screenshot or a folder"}
+          triggerClass="icon-btn plus-btn"
+          trigger={<Plus size={18} />}
+          items={() => [
+            { key: "files", label: "Add files or photos", icon: <Paperclip size={16} />, kbd: keys("⌘U"), onPick: () => fileInput.current?.click() },
+            ...(canCapture ? [{ key: "shot", label: "Take a screenshot", icon: <ScanLine size={16} />, onPick: () => void capture() }] : []),
+            ...(projectId ? [{ key: "mention", label: "Mention a project file", icon: <AtSign size={16} />, kbd: "@", onPick: startMention }] : []),
+            { key: "folder", label: projectId ? "Open another folder" : "Add folder", desc: "Work on a project folder in a new chat", icon: <FolderOpen size={16} />, onPick: onAddFolder },
+            ...(connectors ? [{ key: "c-sep", sep: true as const, heading: connectors.list.length ? "Connectors in this chat" : undefined }, ...connectorItems()] : []),
+          ]}
+        />
+        {connectors && (
+          <PopMenu label="Connectors in this chat" title="Connectors in this chat" heading="Connectors in this chat" triggerClass="icon-btn plus-btn" trigger={<SlidersHorizontal size={17} />} items={connectorItems} />
+        )}
+        <span className="grow" />
+        {bar}
+        <VoiceButton
+          onError={onError}
+          onText={(t) => {
+            voiceHeard.current.push(t);
+            const el = ta.current;
+            const pos = el ? el.selectionStart : text.length;
+            const pre = text.slice(0, pos);
+            const glue = pre && !/\s$/.test(pre) ? " " : "";
+            const next = pre + glue + t + text.slice(pos);
+            setText(next);
+            requestAnimationFrame(() => {
+              el?.focus();
+              const caret = (pre + glue + t).length;
+              el?.setSelectionRange(caret, caret);
+            });
+          }}
+        />
         {running && (text.trim() || images.length > 0 || files.length > 0) && (
           <div className="send-wrap">
             <button className="send-key" aria-label="Queue message" onClick={() => void send("queue")}>
@@ -504,10 +578,14 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             <Square size={12} fill="currentColor" />
           </button>
         ) : (
-          (text.trim() || images.length > 0 || files.length > 0) && (
+          !(text.trim() || images.length > 0 || files.length > 0) ? (
+            <button className="send-key" aria-label="Send" disabled>
+              <ArrowUp size={17} />
+            </button>
+          ) : (
             <div className="send-wrap">
               <button className="send-key" aria-label="Send" onClick={() => void send()} disabled={busy}>
-                <CornerDownLeft size={16} />
+                <ArrowUp size={17} />
               </button>
               <div className="send-menu" role="menu" aria-label="Send options">
                 <button role="menuitem" onClick={() => void send()}>
@@ -525,23 +603,6 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
             </div>
           )
         )}
-        <VoiceButton
-          onError={onError}
-          onText={(t) => {
-            voiceHeard.current.push(t);
-            const el = ta.current;
-            const pos = el ? el.selectionStart : text.length;
-            const pre = text.slice(0, pos);
-            const glue = pre && !/\s$/.test(pre) ? " " : "";
-            const next = pre + glue + t + text.slice(pos);
-            setText(next);
-            requestAnimationFrame(() => {
-              el?.focus();
-              const caret = (pre + glue + t).length;
-              el?.setSelectionRange(caret, caret);
-            });
-          }}
-        />
         <input
           ref={fileInput}
           type="file"

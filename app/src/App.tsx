@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { Download, Folder, FolderOpen, MessageSquare, PanelLeft, PanelLeftOpen, PanelRight } from "lucide-react";
+import { Download, Folder, PanelLeft, PanelLeftOpen, PanelRight } from "lucide-react";
 import { ModelsDialog } from "./components/Models";
 import { UpdateBanner } from "./components/Updates";
 import { UsageDialog, UsageStrip } from "./components/Usage";
 import { BrowserPane, type PanelPos } from "./components/BrowserPane";
-import { ChangesPanel, FilesPanel, PanelHead, PanelLauncher, TasksPanel, chatChanges, panelForKey } from "./components/Panels";
+import { ChangesPanel, FilesPanel, PANELS, PanelHead, PanelLauncher, TasksPanel, chatChanges, panelForKey } from "./components/Panels";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { SideChat } from "./components/SideChat";
 import { ProjectsPage, SearchDialog } from "./components/Library";
@@ -15,8 +15,12 @@ import { ServersDialog } from "./components/ServersDialog";
 import { api, errText } from "./lib/api";
 import { BUILTIN, PERM_WORDS, memoryName, type SlashCmd } from "./lib/slash";
 import { isMac, keys } from "./lib/platform";
-import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, MemScope, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
-import { Sidebar } from "./components/Sidebar";
+import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, McpServer, MemScope, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
+import { Sidebar, type View } from "./components/Sidebar";
+import { Home } from "./components/Home";
+import { ConnectorsPage } from "./components/Connectors";
+import { ConnectorsContext } from "./components/ConnectorTile";
+import { NO_EDITS, SettingsPage, type SettingsTab } from "./components/SettingsPage";
 import { Splitter } from "./components/Splitter";
 import type { LimitInfo } from "./components/LimitBar";
 import { ActivityGroup, ApprovalCard, AssistantMessage, FileCard, MemoryNote, StepContext, ToolCard, UserMessage } from "./components/Messages";
@@ -29,7 +33,7 @@ import { QuestionCard } from "./components/QuestionCard";
 import { askUserAtEnd, parseQuestions, replyFor } from "./lib/questions";
 import { handoffAsk, handoffRewind } from "./lib/handoff";
 import { ComposerBar, modeOf, type Permission } from "./components/ComposerBar";
-import { Confirm, Modal, MoveChat, Rename, SettingsDialog } from "./components/Dialogs";
+import { Confirm, Modal, MoveChat, Rename } from "./components/Dialogs";
 
 /** Must match phdeskai_core::mac::CONTROL_PROGRESS. */
 const CONTROL_PROGRESS = "PhDeskAI is controlling ";
@@ -41,8 +45,10 @@ const dropWaiting = (notices: string[]) => (notices.some((n) => n.startsWith(WAI
 
 const emptyLive = (): LiveRun => ({ streaming: null, toolName: null, approvals: [], usage: null, notices: [], error: null, running: true });
 
+/** What a permission level lets run without a card. */
+const permsOf = (p: Permission) => ({ edits: p === "accept" || p === "auto" || p === "bypass", commands: p === "auto" || p === "bypass", bypass: p === "bypass" });
+
 type Dialog =
-  | { kind: "settings" }
   | { kind: "usage" }
   | { kind: "models" }
   | { kind: "confirm"; title: string; text: string; action: string; danger?: boolean; onYes: () => void }
@@ -142,8 +148,35 @@ export default function App() {
   const browserOpen = panel !== null;
   // The side chat shown in the panel (a chat of its own, kept beside the current one).
   const [side, setSide] = useState<Chat | null>(null);
-  /** The Projects page is shown in the main area. */
-  const [projectsOpen, setProjectsOpen] = useState(false);
+  /** What the main area shows: the chat (or the start screen), or one of the pages. */
+  const [view, setView] = useState<View>("chat");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [settingsEdits, setSettingsEdits] = useState(NO_EDITS);
+  /** The connector whose page is open. */
+  const [connector, setConnector] = useState<string | null>(null);
+  const openSettings = useCallback((tab: SettingsTab = "general") => {
+    setSettingsTab(tab);
+    setView("settings");
+    setDialog(null);
+    setDrawer(false);
+  }, []);
+  const openConnectors = useCallback(() => {
+    setConnector(null);
+    setView("connectors");
+    setDrawer(false);
+  }, []);
+  // The user's connectors (their tiles, the switches in the + menu, the Connectors page).
+  const [connectors, setConnectors] = useState<McpServer[] | null>(null);
+  const refreshConnectors = useCallback(async () => {
+    const l = await api.mcpList();
+    setConnectors(l);
+    return l;
+  }, []);
+  // The start screen's message box: what a new chat would start with, and what the user changed there. Stored
+  // only once a message is sent.
+  const [draft, setDraft] = useState<Chat | null>(null);
+  const [draftPerm, setDraftPerm] = useState<Permission | null>(null);
+  const [fill, setFill] = useState<{ text: string } | null>(null);
   const sideId = useRef<string | null>(null);
   const [narrow, setNarrow] = useState(window.innerWidth < 760);
   const [perm, setPerm] = useState({ edits: false, commands: false, bypass: false });
@@ -184,6 +217,7 @@ export default function App() {
     refreshChats();
     refreshModels();
     refreshConnections();
+    refreshConnectors().catch(() => {});
     const t = window.setInterval(refreshModels, 30_000);
     const onResize = () => setNarrow(window.innerWidth < 760);
     window.addEventListener("resize", onResize);
@@ -308,7 +342,7 @@ export default function App() {
         const c = await api.getChat(id);
         currentId.current = id;
         setChat(c);
-        setProjectsOpen(false);
+        setView("chat");
         stick.current = true;
         setDrawer(false);
         api.permissionState(id).then((p) => currentId.current === id && setPerm(p)).catch(() => {});
@@ -326,7 +360,7 @@ export default function App() {
         const c = await api.newChat(projectId, undefined);
         currentId.current = c.id;
         setChat(c);
-        setProjectsOpen(false);
+        setView("chat");
         setDrawer(false);
         setPerm({ edits: false, commands: false, bypass: false });
         refreshChats();
@@ -390,7 +424,7 @@ export default function App() {
     // "New Chat" in the menu-bar menu.
     const unB = listen("browser-reveal", () => setPanel("browser"));
     const un = listen("tray-new-chat", () => void newChat(null));
-    const unU = listen("open-updates", () => setDialog({ kind: "settings" }));
+    const unU = listen("open-updates", () => openSettings("updates"));
     return () => {
       void unU.then((f) => f());
       window.removeEventListener("keydown", k);
@@ -399,11 +433,36 @@ export default function App() {
     };
   }, [chat?.project_id, newChat]);
 
-  /** "+ New": no chat selected, so the start screen shows its chooser. Nothing is created until a pick. */
+  // Leaving Settings: connections, sign-ins and "Show in model list" may have changed there.
+  const lastView = useRef(view);
+  useEffect(() => {
+    if (lastView.current === "settings" && view !== "settings") {
+      refreshConnections();
+      refreshAgents();
+    }
+    setFill(null);
+    if (lastView.current !== view) void refreshConnectors().catch(() => {});
+    lastView.current = view;
+  }, [view, refreshConnections, refreshAgents, refreshConnectors]);
+
+  // The start screen shows what a new chat would start with.
+  const atHome = !chat;
+  useEffect(() => {
+    setFill(null);
+    if (!atHome) return;
+    let off = false;
+    setDraftPerm(null);
+    api.draftChat().then((c) => !off && setDraft(c)).catch(() => {});
+    return () => {
+      off = true;
+    };
+  }, [atHome, settings?.default_mode]);
+
+  /** "New chat": no chat selected, so the start screen shows. Nothing is stored until a message is sent. */
   function goHome() {
     currentId.current = null;
     setChat(null);
-    setProjectsOpen(false);
+    setView("chat");
     setDrawer(false);
   }
 
@@ -581,8 +640,60 @@ export default function App() {
     }
   }
 
+  /** The start screen's message: makes the chat with what was picked there, then sends. */
+  async function sendHome(o: Outgoing): Promise<boolean> {
+    if (!draft) return false;
+    let made: string | null = null;
+    try {
+      let c = await api.newChat(null, undefined);
+      const id = (made = c.id);
+      if (draft.mode !== c.mode || draft.effort !== c.effort) c = await api.setChatOptions(id, draft.mode, draft.effort);
+      if (JSON.stringify(draft.api ?? null) !== JSON.stringify(c.api ?? null)) c = await api.setChatApi(id, draft.api ?? null);
+      if (draft.image_mode) c = await api.setChatImage(id, true, draft.image_size ?? "");
+      if (draft.connectors_off?.length) c = await api.setChatConnectors(id, draft.connectors_off);
+      const p = permsOf(draftPerm ?? "ask");
+      await api.setPermission(id, p.edits, p.commands, p.bypass);
+      setLive((all) => ({ ...all, [id]: emptyLive() }));
+      const msg = await api.sendMessage(id, o.text, o.images, o.files, o.mentions, handlerFor(id));
+      // Opened only now: a message that could not be sent stays in the box with its files.
+      const now = await api.getChat(id).catch(() => ({ ...c, messages: [msg] }));
+      refreshChats();
+      // The user may have opened another chat meanwhile: this one answers in the background.
+      if (currentId.current !== null) return true;
+      currentId.current = id;
+      setPerm(p);
+      stick.current = true;
+      setChat(now);
+      return true;
+    } catch (e) {
+      if (made) {
+        const id = made;
+        setLive((all) => ({ ...all, [id]: { ...emptyLive(), running: false } }));
+        // Nothing was said in it: no empty chat stays behind.
+        await api.deleteChat(id).catch(() => {});
+      }
+      showError(errText(e));
+      return false;
+    }
+  }
+
+  /** + menu › Connectors in this chat. */
+  async function toggleConnector(id: string, on: boolean) {
+    const next = (off: string[]) => (on ? off.filter((x) => x !== id) : [...off, id]);
+    if (!chat) {
+      setDraft((d) => d && { ...d, connectors_off: next(d.connectors_off ?? []) });
+      return;
+    }
+    try {
+      const c = await api.setChatConnectors(chat.id, next(chat.connectors_off ?? []));
+      setChat((old) => (old && old.id === c.id ? { ...old, connectors_off: c.connectors_off } : old));
+    } catch (e) {
+      showError(errText(e));
+    }
+  }
+
   async function send(o: Outgoing): Promise<boolean> {
-    if (!chat) return false;
+    if (!chat) return sendHome(o);
     const id = chat.id;
     const sw = /^\s*\/handoff\s+(auto|manual)\s*$/i.exec(o.text);
     if (sw) {
@@ -711,7 +822,10 @@ export default function App() {
   }
 
   async function setApi(a: ChatApi | null) {
-    if (!chat) return;
+    if (!chat) {
+      setDraft((d) => d && { ...d, api: a, image_mode: false });
+      return;
+    }
     try {
       const c = await api.setChatApi(chat.id, a);
       setChat((old) => (old && old.id === c.id ? { ...old, api: c.api ?? null, agent: c.agent ?? null, image_mode: c.image_mode } : old));
@@ -721,7 +835,10 @@ export default function App() {
   }
 
   async function setImage(on: boolean, size: string) {
-    if (!chat) return;
+    if (!chat) {
+      setDraft((d) => d && { ...d, image_mode: on, image_size: size });
+      return;
+    }
     try {
       const c = await api.setChatImage(chat.id, on, size);
       setChat((old) => (old && old.id === c.id ? { ...old, image_mode: c.image_mode, image_size: c.image_size } : old));
@@ -765,6 +882,8 @@ export default function App() {
       off = true;
     };
   }, [projForSkills, dialog]);
+  /** On the start screen: only what goes out as a message (the window's own commands act on an open chat). */
+  const homeCmds = useMemo(() => [...BUILTIN.filter((c) => c.kind === "send" && !c.project), ...skillCmds], [skillCmds]);
   const slashCmds = useMemo(() => [...BUILTIN.filter((c) => !c.project || !!chat?.project_id), ...skillCmds], [chat?.project_id, skillCmds]);
 
   /** Opens one of the composer bar's menus (model, thinking, permissions) as if clicked. */
@@ -898,7 +1017,15 @@ export default function App() {
   }
 
   async function setPermission(p: Permission) {
-    if (!chat) return;
+    if (!chat) {
+      const pick = () => {
+        setDraftPerm(p);
+        setDraft((d) => d && { ...d, mode: modeOf(p) });
+      };
+      if (p !== "bypass") return pick();
+      setDialog({ kind: "confirm", title: "Bypass permissions?", text: "In this chat PhDeskAI will read websites without asking. Browser sites, app clicks and typing still ask.", action: "Bypass", danger: true, onYes: pick });
+      return;
+    }
     try {
       const id = chat.id;
       const apply = async () => {
@@ -908,7 +1035,7 @@ export default function App() {
           if (running) return;
           await setOptions(mode, chat.effort);
         }
-        const next = { edits: p === "accept" || p === "auto" || p === "bypass", commands: p === "auto" || p === "bypass", bypass: p === "bypass" };
+        const next = permsOf(p);
         // Counts at once, also for a card that is waiting now.
         await api.setPermission(id, next.edits, next.commands, next.bypass);
         if (currentId.current === id) setPerm(next);
@@ -938,7 +1065,7 @@ export default function App() {
     try {
       const { has_api_key: _k, has_brave_key: _b, ...rest } = settings;
       setSettings(await api.saveSettings({ ...rest, api_key: null, brave_key: null, handoff_ask: false }));
-      showError("Handoff note: PhDeskAI won't ask any more. Type /handoff or “update handoff” when you want it (Settings › Answers turns asking back on).");
+      showError("Handoff note: PhDeskAI won't ask any more. Type /handoff or “update handoff” when you want it (Settings › General turns asking back on).");
     } catch (e) {
       showError(errText(e));
     }
@@ -1060,6 +1187,102 @@ export default function App() {
           .catch((e) => showError(errText(e))),
     });
 
+  const enabledConnectors = (connectors ?? []).filter((s) => s.enabled);
+  const homeConnectors = enabledConnectors.filter((s) => !draft?.connectors_off?.includes(s.id));
+  const recentProjects = [...projects]
+    .map((p) => ({ p, last: Math.max(0, ...chats.filter((c) => c.project_id === p.id).map((c) => c.updated)) }))
+    .sort((a, b) => b.last - a.last)
+    .map((x) => x.p);
+
+  /** An AI's own install or sign-in, in the Terminal panel. */
+  function agentTerminal(started: Promise<unknown>) {
+    started
+      .then(() => {
+        setTermKey((k) => k + 1);
+        setPanel("terminal");
+      })
+      .catch((e) => showError(errText(e)));
+  }
+
+  /** The message box: of the open chat, or (start screen) of the chat a first message will make. */
+  function composerOf(c: Chat) {
+    const live = c.id === chat?.id;
+    const bar = (
+      <ComposerBar
+        running={running}
+        builtin={settings?.engine !== "external"}
+        modelId={activeModel?.id ?? settings?.model ?? ""}
+        localModel={settings?.local_model ?? ""}
+        serverModels={models ?? []}
+        onModel={(v) => void switchModel(v)}
+        efforts={c.api ? apiEfforts(c.api) : activeModel?.efforts ?? []}
+        defaultEffort={c.api ? (apiEfforts(c.api).includes("medium") ? "medium" : null) : activeModel?.default_effort ?? null}
+        effort={c.api && c.effort && !apiEfforts(c.api).includes(c.effort) ? null : c.effort}
+        onEffort={(e) => {
+          if (!live) return setDraft((d) => d && { ...d, effort: e });
+          const id = c.id;
+          // Counts from the next model call, also while answering.
+          api
+            .setChatEffort(id, e)
+            .then((eff) => setChat((old) => (old && old.id === id ? { ...old, effort: eff } : old)))
+            .catch((err) => showError(errText(err)));
+        }}
+        permission={c.mode === "chat" ? "read" : c.mode === "plan" ? "plan" : !live ? (draftPerm ?? "ask") : perm.bypass ? "bypass" : perm.commands ? "auto" : perm.edits ? "accept" : "ask"}
+        onPermission={(p) => void setPermission(p)}
+        used={live ? (usage?.estimated ?? null) : null}
+        limit={ctxLimit}
+        canCompact={c.messages.length > 1}
+        compacting={compacting}
+        onCompact={() => void compact()}
+        onModelSettings={() => openSettings("models")}
+        onManageModels={() => setDialog({ kind: "models" })}
+        imageModel={imageModel}
+        imageMode={!!c.image_mode && !!imageModel}
+        imageSize={c.image_size ?? ""}
+        onImage={(on, size) => void setImage(on, size)}
+        agents={agentList}
+        limits={limits}
+        chatAgent={c.agent ?? null}
+        inProject={live && !!project}
+        onAgent={(a) => void setAgent(a)}
+        connections={connections}
+        chatApi={c.api ?? null}
+        onApi={(a) => void setApi(a)}
+        pickerOnly={settings?.picker_only ?? {}}
+        onPickerOpen={refreshConnections}
+      />
+    );
+    return (
+      <div className="composer-wrap">
+        <Composer
+          projectId={live ? (project?.id ?? null) : null}
+          running={running}
+          canCapture={!!info?.can_capture}
+          visionOff={!c.agent && activeModel?.vision === false}
+          onSend={send}
+          bar={bar}
+          placeholder={live ? undefined : c.image_mode ? undefined : "How can I help you today?"}
+          fill={live ? null : fill}
+          connectors={c.agent ? undefined : { list: enabledConnectors, off: c.connectors_off ?? [], onToggle: (id, on) => void toggleConnector(id, on), onManage: openConnectors }}
+          onQueue={(o) => setQueued((q) => ({ ...q, [c.id]: [...(q[c.id] ?? []), o] }))}
+          queued={queued[c.id] ?? []}
+          onUnqueue={(i) => setQueued((q) => ({ ...q, [c.id]: (q[c.id] ?? []).filter((_, j) => j !== i) }))}
+          onStop={() => void api.stop(c.id)}
+          onError={showError}
+          onAddFolder={() => void addProject()}
+          focusKey={live ? c.id : "home"}
+          takesMentions
+          onFork={c.messages.length ? sendFork : undefined}
+          imageMode={!!c.image_mode && !!imageModel}
+          suggestion={live ? suggestion : null}
+          guess={c.suggest ?? null}
+          commands={live ? slashCmds : homeCmds}
+          onCommand={live ? runCommand : undefined}
+        />
+      </div>
+    );
+  }
+
   const sidebar = (
     <Sidebar
       projects={projects}
@@ -1068,8 +1291,7 @@ export default function App() {
       running={runningSet}
       serverOk={models === null && !serverErr ? null : !serverErr}
       onOpen={(id) => void openChat(id)}
-      onNewChat={(pid) => void newChat(pid)}
-      projectsOpen={projectsOpen}
+      view={view}
       onNew={goHome}
       onSearch={() => {
         setDrawer(false);
@@ -1077,8 +1299,9 @@ export default function App() {
       }}
       onProjects={() => {
         setDrawer(false);
-        setProjectsOpen(true);
+        setView("projects");
       }}
+      onConnectors={openConnectors}
       onAddProject={() => void addProject()}
       chatActions={{
         onPin: (c) => flagChat(c, { pinned: !c.pinned }),
@@ -1119,7 +1342,7 @@ export default function App() {
                 .catch((e) => showError(errText(e))),
           }),
       }}
-      onSettings={() => setDialog({ kind: "settings" })}
+      onSettings={() => openSettings(settingsTab)}
       onUsage={() => setDialog({ kind: "usage" })}
       onServers={() => {
         setDrawer(false);
@@ -1137,6 +1360,7 @@ export default function App() {
   const head = (k: PanelKind) => <PanelHead kind={k} onMenu={() => setPanel("menu")} onHide={() => setPanel(null)} />;
 
   return (
+    <ConnectorsContext.Provider value={connectors ?? []}>
     <div
       className={`app ${narrow ? "narrow" : ""}${!narrow && browserOpen ? ` panel-${panelPos}` : ""}${browserOpen && expanded ? " panel-expanded" : ""}`}
       style={
@@ -1160,7 +1384,7 @@ export default function App() {
         </div>
       )}
       <main className="main">
-        <UpdateBanner onOpen={() => setDialog({ kind: "settings" })} />
+        <UpdateBanner onOpen={() => openSettings("updates")} />
         {Object.entries(live)
           .filter(([, r]) => r.running && r.control)
           .slice(0, 1)
@@ -1179,23 +1403,23 @@ export default function App() {
               </button>
             )
           )}
-          {chat ? (
+          {chat && view === "chat" ? (
             <>
               <div className="title-block">
                 <button className="chat-title-btn" title="Rename" onClick={() => setDialog({ kind: "rename", chat: { id: chat.id, project_id: chat.project_id, title: chat.title, mode: chat.mode, updated: chat.updated } })}>
                   {chat.title}
                 </button>
-                <span className="muted small with-ico">
-                  {project ? (
-                    <>
-                      <Folder size={13} /> {project.name}
-                    </>
-                  ) : chat.project_id ? (
-                    "project removed"
-                  ) : (
-                    "no project · plain chat"
-                  )}
-                </span>
+                {(project || chat.project_id) && (
+                  <span className="muted small with-ico">
+                    {project ? (
+                      <>
+                        <Folder size={13} /> {project.name}
+                      </>
+                    ) : (
+                      "project removed"
+                    )}
+                  </span>
+                )}
               </div>
             </>
           ) : (
@@ -1220,13 +1444,36 @@ export default function App() {
             <button className="btn sm" onClick={refreshModels}>
               Retry
             </button>
-            <button className="btn sm" onClick={() => setDialog({ kind: "settings" })}>
+            <button className="btn sm" onClick={() => openSettings("models")}>
               Settings
             </button>
           </div>
         )}
 
-        {projectsOpen ? (
+        {view === "connectors" ? (
+          <ConnectorsPage list={connectors} reload={refreshConnectors} open={connector} onOpen={setConnector} onMail={() => openSettings("mail")} onError={showError} />
+        ) : view === "settings" ? (
+          settings && (
+            <SettingsPage
+              settings={settings}
+              edits={settingsEdits}
+              onEdits={setSettingsEdits}
+              tab={settingsTab}
+              onTab={setSettingsTab}
+              dataDir={info?.data_dir ?? ""}
+              version={info?.version ?? ""}
+              onSaved={(s) => {
+                setSettings(s);
+                refreshModels();
+              }}
+              onConnectors={openConnectors}
+              onShortcuts={() => setDialog({ kind: "help" })}
+              onModels={() => setDialog({ kind: "models" })}
+              onAgentInstall={(id) => agentTerminal(api.agentInstall(id))}
+              onAgentSignIn={(id) => agentTerminal(api.agentSignIn(id))}
+            />
+          )
+        ) : view === "projects" ? (
           <ProjectsPage
             projects={projects}
             chats={chats.filter((c) => !c.side_of)}
@@ -1238,40 +1485,35 @@ export default function App() {
             onError={showError}
           />
         ) : !chat ? (
-          <div className="welcome">
-            <p className="muted">Chat and code with your local model{activeModel ? ` · ${activeModel.id}` : ""}.</p>
-            <UsageStrip onOpen={() => setDialog({ kind: "usage" })} />
-            {/* "+ New": choose what to start, like Claude's new-session picker. */}
-            <div className="start-pick" role="list" aria-label="Start something new">
-              <div className="start-pick-label">Start</div>
-              <button className="start-row" role="listitem" onClick={() => void newChat(null)}>
-                <MessageSquare size={16} />
-                <span className="start-name">Chat</span>
-                <span className="start-hint">a plain conversation, no folder</span>
-              </button>
-              {projects.length > 0 && <div className="start-pick-label">Code in a project</div>}
-              {[...projects]
-                .map((p) => ({ p, last: Math.max(0, ...chats.filter((c) => c.project_id === p.id).map((c) => c.updated)) }))
-                .sort((a, b) => b.last - a.last)
-                .slice(0, 8)
-                .map(({ p }) => (
-                  <button key={p.id} className="start-row" role="listitem" onClick={() => void newChat(p.id)} title={p.path}>
-                    <Folder size={16} />
-                    <span className="start-name">{p.name}</span>
-                    <span className="start-hint">{p.path}</span>
-                  </button>
-                ))}
-              <button className="start-row" role="listitem" onClick={() => void addProject()}>
-                <FolderOpen size={16} />
-                <span className="start-name">Open another folder…</span>
-              </button>
-            </div>
-            {activeModel && (activeModel.context_length ?? 0) > 0 && (activeModel.context_length ?? 0) < 16384 && (
-              <p className="warn small welcome-tip">
-                Your model runs with a {Math.round((activeModel.context_length ?? 0) / 1024)}K context. Project work needs more room: use 32K or more.
-              </p>
-            )}
-          </div>
+          <Home
+            name={info?.user ?? ""}
+            on={homeConnectors}
+            projects={recentProjects}
+            onConnectors={openConnectors}
+            onProject={(id) => void newChat(id)}
+            onWrite={() => setFill({ text: "Help me write " })}
+            onPicture={() => {
+              if (!imageModel) {
+                showError("Nothing can make pictures yet: add the image model or an API connection here.");
+                openSettings("models");
+                return;
+              }
+              setDraft((d) => d && { ...d, image_mode: true });
+              setFill({ text: "" });
+            }}
+            onFolder={() => void addProject()}
+            composer={draft && composerOf(draft)}
+            footer={
+              <>
+                <UsageStrip onOpen={() => setDialog({ kind: "usage" })} />
+                {activeModel && (activeModel.context_length ?? 0) > 0 && (activeModel.context_length ?? 0) < 16384 && (
+                  <p className="warn small welcome-tip">
+                    Your model runs with a {Math.round((activeModel.context_length ?? 0) / 1024)}K context. Project work needs more room: use 32K or more.
+                  </p>
+                )}
+              </>
+            }
+          />
         ) : (
           <>
             <RunCodeContext.Provider value={runCode}>
@@ -1378,7 +1620,7 @@ export default function App() {
                     <button className="btn" onClick={() => void send({ text: "/handoff", images: [], files: [], mentions: [] })}>Update</button>
                     <button className="btn ghost" title="Update it automatically for this project from now on (/handoff manual turns it off)" onClick={() => void send({ text: "/handoff auto", images: [], files: [], mentions: [] }).then(() => send({ text: "/handoff", images: [], files: [], mentions: [] }))}>Always</button>
                     <button className="btn ghost" onClick={() => setHandoffSkip({ ...handoffSkip, [chat.id]: chat.messages.length })}>Not now</button>
-                    <button className="btn ghost" title="Never ask again (Settings › Answers). Type /handoff or “update handoff” when you want it." onClick={() => void neverAskHandoff()}>Never ask</button>
+                    <button className="btn ghost" title="Never ask again (Settings › General). Type /handoff or “update handoff” when you want it." onClick={() => void neverAskHandoff()}>Never ask</button>
                   </div>
                 )}
                 {questions && lastMsg && (
@@ -1453,71 +1695,7 @@ export default function App() {
               </div>
             </div>
             </RunCodeContext.Provider>
-            <div className="composer-wrap">
-              <Composer
-                projectId={project?.id ?? null}
-                running={running}
-                canCapture={!!info?.can_capture}
-                visionOff={!chat.agent && activeModel?.vision === false}
-                onSend={send}
-                onQueue={(o) => setQueued((q) => ({ ...q, [chat.id]: [...(q[chat.id] ?? []), o] }))}
-                queued={queued[chat.id] ?? []}
-                onUnqueue={(i) => setQueued((q) => ({ ...q, [chat.id]: (q[chat.id] ?? []).filter((_, j) => j !== i) }))}
-                onStop={() => void api.stop(chat.id)}
-                onError={showError}
-                onAddFolder={() => void addProject()}
-                focusKey={chat.id}
-                takesMentions
-                onFork={chat.messages.length ? sendFork : undefined}
-                imageMode={!!chat.image_mode && !!imageModel}
-                suggestion={suggestion}
-                guess={chat.suggest ?? null}
-                commands={slashCmds}
-                onCommand={runCommand}
-              />
-              <ComposerBar
-                running={running}
-                builtin={settings?.engine !== "external"}
-                modelId={activeModel?.id ?? settings?.model ?? ""}
-                localModel={settings?.local_model ?? ""}
-                serverModels={models ?? []}
-                onModel={(v) => void switchModel(v)}
-                efforts={chat.api ? apiEfforts(chat.api) : activeModel?.efforts ?? []}
-                defaultEffort={chat.api ? (apiEfforts(chat.api).includes("medium") ? "medium" : null) : activeModel?.default_effort ?? null}
-                effort={chat.api && chat.effort && !apiEfforts(chat.api).includes(chat.effort) ? null : chat.effort}
-                onEffort={(e) => {
-                  const id = chat.id;
-                  // Counts from the next model call, also while answering.
-                  api
-                    .setChatEffort(id, e)
-                    .then((eff) => setChat((old) => (old && old.id === id ? { ...old, effort: eff } : old)))
-                    .catch((err) => showError(errText(err)));
-                }}
-                permission={chat.mode === "chat" ? "read" : chat.mode === "plan" ? "plan" : perm.bypass ? "bypass" : perm.commands ? "auto" : perm.edits ? "accept" : "ask"}
-                onPermission={(p) => void setPermission(p)}
-                used={usage?.estimated ?? null}
-                limit={ctxLimit}
-                canCompact={chat.messages.length > 1}
-                compacting={compacting}
-                onCompact={() => void compact()}
-                onModelSettings={() => setDialog({ kind: "settings" })}
-                onManageModels={() => setDialog({ kind: "models" })}
-                imageModel={imageModel}
-                imageMode={!!chat.image_mode && !!imageModel}
-                imageSize={chat.image_size ?? ""}
-                onImage={(on, size) => void setImage(on, size)}
-                agents={agentList}
-                limits={limits}
-                chatAgent={chat.agent ?? null}
-                inProject={!!project}
-                onAgent={(a) => void setAgent(a)}
-                connections={connections}
-                chatApi={chat.api ?? null}
-                onApi={(a) => void setApi(a)}
-                pickerOnly={settings?.picker_only ?? {}}
-                onPickerOpen={refreshConnections}
-              />
-            </div>
+            {composerOf(chat)}
           </>
         )}
       </main>
@@ -1590,47 +1768,34 @@ export default function App() {
         </div>
       )}
 
-      {dialog?.kind === "settings" && settings && (
-        <SettingsDialog
-          initial={settings}
-          dataDir={info?.data_dir ?? ""}
-          version={info?.version ?? ""}
-          onSaved={(s) => {
-            setSettings(s);
-            refreshModels();
-          }}
-          onClose={() => {
-            setDialog(null);
-            refreshConnections();
-            // Sign-in or "Show in model list" may have changed there.
-            refreshAgents();
-          }}
-          onModels={() => setDialog({ kind: "models" })}
-          onAgentInstall={(id) => {
-            api
-              .agentInstall(id)
-              .then(() => {
-                setDialog(null);
-                setTermKey((k) => k + 1);
-                setPanel("terminal");
-              })
-              .catch((e) => showError(errText(e)));
-          }}
-          onAgentSignIn={(id) => {
-            api
-              .agentSignIn(id)
-              .then(() => {
-                setDialog(null);
-                setTermKey((k) => k + 1);
-                setPanel("terminal");
-              })
-              .catch((e) => showError(errText(e)));
-          }}
-        />
-      )}
       {dialog?.kind === "usage" && <UsageDialog onClose={() => setDialog(null)} />}
       {dialog?.kind === "help" && (
-        <Modal title="Commands" onClose={() => setDialog(null)}>
+        <Modal title="Shortcuts and commands" onClose={() => setDialog(null)}>
+          <dl className="keys-list">
+            {[
+              ["New chat", "⌘N"],
+              ["Search chats", "⌘K"],
+              ["Add files or photos", "⌘U"],
+              ["Queue a message while an answer runs", "⌘↵"],
+              ["Send in a forked chat", "⌥⌘↵"],
+              ["Show or hide the side panel", "⌘."],
+              ["Side panel fills the window", "⇧⌘\\"],
+              ...PANELS.filter((p) => p.keys).map((p) => [p.name, p.keys!]),
+            ].map(([what, k]) => (
+              <div key={what}>
+                <dt>{what}</dt>
+                <dd>
+                  <kbd>{keys(k!)}</kbd>
+                </dd>
+              </div>
+            ))}
+            <div>
+              <dt>Stop the answer</dt>
+              <dd>
+                <kbd>Esc</kbd>
+              </dd>
+            </div>
+          </dl>
           <p className="muted small">Type / in the message box. Commands marked “here” act in the window and send nothing to the AI.</p>
           <div className="slash-help">
             {slashCmds.map((c) => (
@@ -1746,5 +1911,6 @@ export default function App() {
         </Modal>
       )}
     </div>
+    </ConnectorsContext.Provider>
   );
 }

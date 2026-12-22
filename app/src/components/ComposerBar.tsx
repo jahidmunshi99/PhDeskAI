@@ -257,7 +257,10 @@ export function ComposerBar(p: Props) {
           p.onPickerOpen?.();
         }}
         trigger={
-<span className="status-strong">{current}</span>
+          <>
+            <span className="status-strong">{current}</span>
+            <ChevronDown size={13} />
+          </>
         }
         items={modelItems}
       />
@@ -360,7 +363,12 @@ export function ComposerBar(p: Props) {
           heading="Permissions"
           align="right"
           triggerClass={`pill-btn ${p.permission === "accept" ? "pill-on" : ""}`}
-          trigger={<span>{PERMS.find((x) => x.key === p.permission)!.label}</span>}
+          trigger={
+            <>
+              <span>{PERMS.find((x) => x.key === p.permission)!.label}</span>
+              <ChevronDown size={13} />
+            </>
+          }
           items={() =>
             PERMS.map((x, i) => ({
               key: x.key,
