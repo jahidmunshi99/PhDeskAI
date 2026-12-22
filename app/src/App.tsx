@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { Download, Folder, PanelLeft, PanelLeftOpen, PanelRight } from "lucide-react";
@@ -179,6 +179,8 @@ export default function App() {
   const [fill, setFill] = useState<{ text: string } | null>(null);
   const sideId = useRef<string | null>(null);
   const [narrow, setNarrow] = useState(window.innerWidth < 760);
+  const mainRef = useRef<HTMLElement>(null);
+  const [mainW, setMainW] = useState(() => window.innerWidth);
   const [perm, setPerm] = useState({ edits: false, commands: false, bypass: false });
   /** Messages typed while a chat was answering, sent one by one when it finishes (per chat). */
   const [queued, setQueued] = useState<Record<string, Outgoing[]>>({});
@@ -207,6 +209,17 @@ export default function App() {
         setModels(null);
         setServerErr(errText(e));
       });
+  }, []);
+
+  // How wide the main column really is: the sidebar and the side panel take their share of the window.
+  useLayoutEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    const measure = () => setMainW(el.clientWidth);
+    measure();
+    const seen = new ResizeObserver(measure);
+    seen.observe(el);
+    return () => seen.disconnect();
   }, []);
 
   // ---- boot
@@ -1383,7 +1396,7 @@ export default function App() {
           <div className="drawer">{sidebar}</div>
         </div>
       )}
-      <main className="main">
+      <main ref={mainRef} className={`main ${mainW <= 700 ? "slim" : ""} ${mainW <= 520 ? "tiny" : ""}`}>
         <UpdateBanner onOpen={() => openSettings("updates")} />
         {Object.entries(live)
           .filter(([, r]) => r.running && r.control)

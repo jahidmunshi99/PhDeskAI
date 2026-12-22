@@ -1069,14 +1069,12 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .keys-list > div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid var(--line); }
 .keys-list dd { margin: 0; }
 .keys-list kbd { font: inherit; font-size: 12.5px; color: var(--fg-2); }
-@media (max-width: 900px) {
-  .page { padding: 4px 16px 24px; }
-  .settings-cols { flex-direction: column; gap: 16px; }
-  .settings-nav { width: auto; flex-direction: row; flex-wrap: wrap; }
-}
-@media (max-width: 520px) {
-  /* The menus get a row of their own; + and Send stay together. */
-  .composer-row > .composer-status { order: 1; width: 100%; justify-content: flex-start; }
-  .tool-line { flex-direction: column; align-items: flex-start; }
-  .tool-line > .seg { align-self: flex-start; }
-}
+/* By the width of the main column, not the window: an open side panel takes its share (set in App). Not a container
+   query, because older WebKit would then place the dialogs inside the column instead of over the window. */
+.main.slim .page { padding: 4px 16px 24px; }
+.main.slim .settings-cols { flex-direction: column; gap: 16px; }
+.main.slim .settings-nav { width: auto; flex-direction: row; flex-wrap: wrap; }
+/* The menus get a row of their own; + and Send stay together. */
+.main.tiny .composer-row > .composer-status { order: 1; width: 100%; justify-content: flex-start; }
+.main.tiny .tool-line { flex-direction: column; align-items: flex-start; }
+.main.tiny .tool-line > .seg { align-self: flex-start; }
