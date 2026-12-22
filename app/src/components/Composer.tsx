@@ -46,6 +46,8 @@ interface Props {
   /** Runs a window command (`kind: "local"`); returns whether it was done (the box is then cleared). */
   onCommand?: (name: string, arg: string) => boolean;
   /** The model, thinking and permission menus, in the bottom row. */
+  /** Right after the + buttons (Code's start screen: the project folder). */
+  lead?: ReactNode;
   bar?: ReactNode;
   /** What the empty box says. */
   placeholder?: string;
@@ -66,7 +68,7 @@ function mentionAt(text: string, caret: number): { start: number; query: string 
 /** What was typed but not sent when a message box went away (Settings or Connectors was opened), by chat. */
 const kept = new Map<string, { text: string; images: DraftImage[]; files: DraftFile[] }>();
 
-export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess, commands, onCommand, bar, placeholder, connectors, fill }: Props) {
+export function Composer({ projectId, running, canCapture, visionOff, onSend, onStop, onError, onAddFolder, focusKey, imageMode, onQueue, queued, onUnqueue, takesMentions, onFork, suggestion, guess, commands, onCommand, lead, bar, placeholder, connectors, fill }: Props) {
   const [slash, setSlash] = useState<{ items: SlashCmd[]; index: number } | null>(null);
   const [text, setText] = useState(() => kept.get(focusKey)?.text ?? "");
   const [images, setImages] = useState<DraftImage[]>(() => kept.get(focusKey)?.images ?? []);
@@ -537,6 +539,7 @@ export function Composer({ projectId, running, canCapture, visionOff, onSend, on
         {connectors && (
           <PopMenu label="Connectors in this chat" title="Connectors in this chat" heading="Connectors in this chat" triggerClass="icon-btn plus-btn" trigger={<SlidersHorizontal size={17} />} items={connectorItems} />
         )}
+        {lead}
         <span className="grow" />
         {bar}
         <VoiceButton

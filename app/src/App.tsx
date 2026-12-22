@@ -16,11 +16,11 @@ import { api, errText } from "./lib/api";
 import { BUILTIN, PERM_WORDS, memoryName, type SlashCmd } from "./lib/slash";
 import { isMac, keys } from "./lib/platform";
 import type { AgentEvent, AgentStatus, AppInfo, Chat, ChatAgent, ChatApi, ConnectionView, ImageModelInfo, ChatMeta, LiveRun, McpServer, MemScope, Message, Mode, ModelInfo, PanelKind, Project, SettingsView } from "./lib/types";
-import { Sidebar, type View } from "./components/Sidebar";
-import { Home } from "./components/Home";
-import { ConnectorsPage } from "./components/Connectors";
+import { Sidebar, type Area, type View } from "./components/Sidebar";
+import { CodeHome, Home, ProjectChip } from "./components/Home";
+import { ConnectorsPage, ConnectorsShort } from "./components/Connectors";
 import { ConnectorsContext } from "./components/ConnectorTile";
-import { NO_EDITS, SettingsPage, type SettingsTab } from "./components/SettingsPage";
+import { NO_EDITS, SettingsDialog, type SettingsTab } from "./components/SettingsDialog";
 import { Splitter } from "./components/Splitter";
 import type { LimitInfo } from "./components/LimitBar";
 import { ActivityGroup, ApprovalCard, AssistantMessage, FileCard, MemoryNote, StepContext, ToolCard, UserMessage } from "./components/Messages";
@@ -61,6 +61,9 @@ type Dialog =
   | { kind: "servers" }
   | { kind: "help" }
   | null;
+
+const BYPASS_PROJECT = "In this chat PhDeskAI will run every edit and every command without asking, even risky ones (deleting files, sudo, git push, database drops), and read websites without asking. Browser sites, clicks and typing still ask. Use it only in a project you can restore.";
+const BYPASS_PLAIN = "In this chat PhDeskAI will read websites without asking. Browser sites, app clicks and typing still ask.";
 
 export default function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -150,18 +153,29 @@ export default function App() {
   const [side, setSide] = useState<Chat | null>(null);
   /** What the main area shows: the chat (or the start screen), or one of the pages. */
   const [view, setView] = useState<View>("chat");
+  /** The two halves of the app: plain chats, or chats that work in a project folder. */
+  const [area, setAreaRaw] = useState<Area>(() => (localStorage.getItem("phdeskai.area") === "code" ? "code" : "chat"));
+  const setArea = useCallback((a: Area) => {
+    setAreaRaw(a);
+    localStorage.setItem("phdeskai.area", a);
+  }, []);
+  /** Code's start screen: the project a new chat works in (null = the one used last). */
+  const [codeProject, setCodeProject] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [settingsEdits, setSettingsEdits] = useState(NO_EDITS);
   /** The connector whose page is open. */
   const [connector, setConnector] = useState<string | null>(null);
   const openSettings = useCallback((tab: SettingsTab = "general") => {
     setSettingsTab(tab);
-    setView("settings");
+    setSettingsOpen(true);
     setDialog(null);
     setDrawer(false);
   }, []);
-  const openConnectors = useCallback(() => {
-    setConnector(null);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const openConnectors = useCallback((id: string | null = null) => {
+    setSettingsOpen(false);
+    setConnector(id);
     setView("connectors");
     setDrawer(false);
   }, []);
@@ -446,17 +460,30 @@ export default function App() {
     };
   }, [chat?.project_id, newChat]);
 
-  // Leaving Settings: connections, sign-ins and "Show in model list" may have changed there.
-  const lastView = useRef(view);
+  // Settings closed: connections, sign-ins and "Show in model list" may have changed there.
+  const wasOpen = useRef(false);
   useEffect(() => {
-    if (lastView.current === "settings" && view !== "settings") {
+    if (wasOpen.current && !settingsOpen) {
       refreshConnections();
       refreshAgents();
+      void refreshConnectors().catch(() => {});
     }
+    wasOpen.current = settingsOpen;
+  }, [settingsOpen, refreshConnections, refreshAgents, refreshConnectors]);
+
+  // The sidebar shows the half that the open chat belongs to; a new code chat starts in the same project.
+  useEffect(() => {
+    if (!chat) return;
+    setArea(chat.project_id ? "code" : "chat");
+    if (chat.project_id) setCodeProject(chat.project_id);
+  }, [chat?.id, chat?.project_id, setArea]);
+
+  const lastView = useRef(view);
+  useEffect(() => {
     setFill(null);
     if (lastView.current !== view) void refreshConnectors().catch(() => {});
     lastView.current = view;
-  }, [view, refreshConnections, refreshAgents, refreshConnectors]);
+  }, [view, refreshConnectors]);
 
   // The start screen shows what a new chat would start with.
   const atHome = !chat;
@@ -479,12 +506,28 @@ export default function App() {
     setDrawer(false);
   }
 
+  /** Where a first message on the start screen will work. Another AI works only in a project. */
+  function startIn(a: Area, project: string | null = codeProject) {
+    if (a === "chat") setDraft((d) => d && { ...d, agent: null });
+    setArea(a);
+    setCodeProject(project);
+  }
+
+  /** Chat | Code at the top of the sidebar. */
+  function pickArea(a: Area) {
+    startIn(a);
+    if (chat && !!chat.project_id !== (a === "code")) goHome();
+    else setView("chat");
+  }
+
+  /** Pick a folder: Code's start screen shows with it chosen. */
   async function addProject() {
     try {
       const p = await api.addProject();
       if (p) {
         setProjects(await api.listProjects());
-        await newChat(p.id);
+        startIn("code", p.id);
+        goHome();
       }
     } catch (e) {
       showError(errText(e));
@@ -658,10 +701,11 @@ export default function App() {
     if (!draft) return false;
     let made: string | null = null;
     try {
-      let c = await api.newChat(null, undefined);
+      let c = await api.newChat(homeProject?.id ?? null, undefined);
       const id = (made = c.id);
       if (draft.mode !== c.mode || draft.effort !== c.effort) c = await api.setChatOptions(id, draft.mode, draft.effort);
       if (JSON.stringify(draft.api ?? null) !== JSON.stringify(c.api ?? null)) c = await api.setChatApi(id, draft.api ?? null);
+      if (homeProject && draft.agent) c = await api.setChatAgent(id, draft.agent);
       if (draft.image_mode) c = await api.setChatImage(id, true, draft.image_size ?? "");
       if (draft.connectors_off?.length) c = await api.setChatConnectors(id, draft.connectors_off);
       const p = permsOf(draftPerm ?? "ask");
@@ -819,7 +863,10 @@ export default function App() {
   }
 
   async function setAgent(a: ChatAgent | null) {
-    if (!chat) return;
+    if (!chat) {
+      setDraft((d) => d && (a ? { ...d, agent: a, api: null, image_mode: false } : { ...d, agent: null }));
+      return;
+    }
     try {
       const c = await api.setChatAgent(chat.id, a);
       setChat((old) => (old && old.id === c.id ? { ...old, agent: c.agent ?? null, api: c.api ?? null, image_mode: c.image_mode } : old));
@@ -836,7 +883,7 @@ export default function App() {
 
   async function setApi(a: ChatApi | null) {
     if (!chat) {
-      setDraft((d) => d && { ...d, api: a, image_mode: false });
+      setDraft((d) => d && { ...d, api: a, agent: null, image_mode: false });
       return;
     }
     try {
@@ -849,7 +896,7 @@ export default function App() {
 
   async function setImage(on: boolean, size: string) {
     if (!chat) {
-      setDraft((d) => d && { ...d, image_mode: on, image_size: size });
+      setDraft((d) => d && { ...d, image_mode: on, image_size: size, agent: on ? null : d.agent });
       return;
     }
     try {
@@ -1036,7 +1083,7 @@ export default function App() {
         setDraft((d) => d && { ...d, mode: modeOf(p) });
       };
       if (p !== "bypass") return pick();
-      setDialog({ kind: "confirm", title: "Bypass permissions?", text: "In this chat PhDeskAI will read websites without asking. Browser sites, app clicks and typing still ask.", action: "Bypass", danger: true, onYes: pick });
+      setDialog({ kind: "confirm", title: "Bypass permissions?", text: homeProject ? BYPASS_PROJECT : BYPASS_PLAIN, action: "Bypass", danger: true, onYes: pick });
       return;
     }
     try {
@@ -1058,8 +1105,8 @@ export default function App() {
           kind: "confirm",
           title: "Bypass permissions?",
           text: chat.project_id
-            ? "In this chat PhDeskAI will run every edit and every command without asking, even risky ones (deleting files, sudo, git push, database drops), and read websites without asking. Browser sites, clicks and typing still ask. Use it only in a project you can restore."
-            : "In this chat PhDeskAI will read websites without asking. Browser sites, app clicks and typing still ask.",
+            ? BYPASS_PROJECT
+            : BYPASS_PLAIN,
           action: "Bypass",
           danger: true,
           onYes: () => void apply().catch((e) => showError(errText(e))),
@@ -1206,9 +1253,18 @@ export default function App() {
     .map((p) => ({ p, last: Math.max(0, ...chats.filter((c) => c.project_id === p.id).map((c) => c.updated)) }))
     .sort((a, b) => b.last - a.last)
     .map((x) => x.p);
+  const homeProject = area === "code" ? (recentProjects.find((p) => p.id === codeProject) ?? recentProjects[0] ?? null) : null;
+  const homeId = homeProject?.id ?? null;
+  // Once shown, the project stays: an answer that ends in another project must not move this one.
+  useEffect(() => {
+    if (homeId && chats.length) setCodeProject(homeId);
+  }, [homeId, chats.length]);
+  // "Bypass" was agreed to for the place shown then: it does not move along.
+  useEffect(() => setDraftPerm((p) => (p === "bypass" ? null : p)), [area, homeId]);
 
   /** An AI's own install or sign-in, in the Terminal panel. */
   function agentTerminal(started: Promise<unknown>) {
+    setSettingsOpen(false);
     started
       .then(() => {
         setTermKey((k) => k + 1);
@@ -1256,7 +1312,7 @@ export default function App() {
         agents={agentList}
         limits={limits}
         chatAgent={c.agent ?? null}
-        inProject={live && !!project}
+        inProject={live ? !!project : !!homeProject}
         onAgent={(a) => void setAgent(a)}
         connections={connections}
         chatApi={c.api ?? null}
@@ -1268,15 +1324,16 @@ export default function App() {
     return (
       <div className="composer-wrap">
         <Composer
-          projectId={live ? (project?.id ?? null) : null}
+          projectId={live ? (project?.id ?? null) : (homeProject?.id ?? null)}
           running={running}
           canCapture={!!info?.can_capture}
           visionOff={!c.agent && activeModel?.vision === false}
           onSend={send}
           bar={bar}
-          placeholder={live ? undefined : c.image_mode ? undefined : "How can I help you today?"}
+          placeholder={live || c.image_mode ? undefined : homeProject ? "Describe a change, a bug or an idea" : "How can I help you today?"}
+          lead={!live && homeProject && <ProjectChip projects={recentProjects} current={homeProject} onPick={(id) => startIn("code", id)} onFolder={() => void addProject()} />}
           fill={live ? null : fill}
-          connectors={c.agent ? undefined : { list: enabledConnectors, off: c.connectors_off ?? [], onToggle: (id, on) => void toggleConnector(id, on), onManage: openConnectors }}
+          connectors={c.agent ? undefined : { list: enabledConnectors, off: c.connectors_off ?? [], onToggle: (id, on) => void toggleConnector(id, on), onManage: () => openConnectors() }}
           onQueue={(o) => setQueued((q) => ({ ...q, [c.id]: [...(q[c.id] ?? []), o] }))}
           queued={queued[c.id] ?? []}
           onUnqueue={(i) => setQueued((q) => ({ ...q, [c.id]: (q[c.id] ?? []).filter((_, j) => j !== i) }))}
@@ -1305,6 +1362,8 @@ export default function App() {
       serverOk={models === null && !serverErr ? null : !serverErr}
       onOpen={(id) => void openChat(id)}
       view={view}
+      area={area}
+      onArea={pickArea}
       onNew={goHome}
       onSearch={() => {
         setDrawer(false);
@@ -1314,8 +1373,7 @@ export default function App() {
         setDrawer(false);
         setView("projects");
       }}
-      onConnectors={openConnectors}
-      onAddProject={() => void addProject()}
+      onConnectors={() => openConnectors()}
       chatActions={{
         onPin: (c) => flagChat(c, { pinned: !c.pinned }),
         onArchive: (c) => flagChat(c, { archived: !c.archived }),
@@ -1465,27 +1523,6 @@ export default function App() {
 
         {view === "connectors" ? (
           <ConnectorsPage list={connectors} reload={refreshConnectors} open={connector} onOpen={setConnector} onMail={() => openSettings("mail")} onError={showError} />
-        ) : view === "settings" ? (
-          settings && (
-            <SettingsPage
-              settings={settings}
-              edits={settingsEdits}
-              onEdits={setSettingsEdits}
-              tab={settingsTab}
-              onTab={setSettingsTab}
-              dataDir={info?.data_dir ?? ""}
-              version={info?.version ?? ""}
-              onSaved={(s) => {
-                setSettings(s);
-                refreshModels();
-              }}
-              onConnectors={openConnectors}
-              onShortcuts={() => setDialog({ kind: "help" })}
-              onModels={() => setDialog({ kind: "models" })}
-              onAgentInstall={(id) => agentTerminal(api.agentInstall(id))}
-              onAgentSignIn={(id) => agentTerminal(api.agentSignIn(id))}
-            />
-          )
         ) : view === "projects" ? (
           <ProjectsPage
             projects={projects}
@@ -1497,13 +1534,21 @@ export default function App() {
             onRenamed={() => void api.listProjects().then(setProjects)}
             onError={showError}
           />
+        ) : !chat && area === "code" ? (
+          <CodeHome
+            projects={recentProjects}
+            current={homeProject}
+            chatCount={(id) => chats.filter((c) => c.project_id === id && !c.side_of && !c.archived).length}
+            onProject={(id) => startIn("code", id)}
+            onFolder={() => void addProject()}
+            composer={draft && composerOf(draft)}
+            footer={<UsageStrip onOpen={() => setDialog({ kind: "usage" })} />}
+          />
         ) : !chat ? (
           <Home
             name={info?.user ?? ""}
             on={homeConnectors}
-            projects={recentProjects}
-            onConnectors={openConnectors}
-            onProject={(id) => void newChat(id)}
+            onConnectors={() => openConnectors()}
             onWrite={() => setFill({ text: "Help me write " })}
             onPicture={() => {
               if (!imageModel) {
@@ -1514,7 +1559,6 @@ export default function App() {
               setDraft((d) => d && { ...d, image_mode: true });
               setFill({ text: "" });
             }}
-            onFolder={() => void addProject()}
             composer={draft && composerOf(draft)}
             footer={
               <>
@@ -1720,7 +1764,7 @@ export default function App() {
       )}
       {panel === "browser" && (
         <BrowserPane
-          suspended={!!dialog || drawer || resizing}
+          suspended={!!dialog || settingsOpen || drawer || resizing}
           pos={panelPos}
           onPos={(p) => {
             setPanelPos(p);
@@ -1781,6 +1825,27 @@ export default function App() {
         </div>
       )}
 
+      {settingsOpen && settings && (
+        <SettingsDialog
+          settings={settings}
+          edits={settingsEdits}
+          onEdits={setSettingsEdits}
+          tab={settingsTab}
+          onTab={setSettingsTab}
+          onClose={closeSettings}
+          dataDir={info?.data_dir ?? ""}
+          version={info?.version ?? ""}
+          onSaved={(s) => {
+            setSettings(s);
+            refreshModels();
+          }}
+          connectors={<ConnectorsShort list={connectors} reload={refreshConnectors} onOpen={openConnectors} onMail={() => openSettings("mail")} onError={showError} />}
+          onShortcuts={() => setDialog({ kind: "help" })}
+          onModels={() => setDialog({ kind: "models" })}
+          onAgentInstall={(id) => agentTerminal(api.agentInstall(id))}
+          onAgentSignIn={(id) => agentTerminal(api.agentSignIn(id))}
+        />
+      )}
       {dialog?.kind === "usage" && <UsageDialog onClose={() => setDialog(null)} />}
       {dialog?.kind === "help" && (
         <Modal title="Shortcuts and commands" onClose={() => setDialog(null)}>
