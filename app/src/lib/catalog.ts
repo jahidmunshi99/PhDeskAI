@@ -42,7 +42,7 @@ export const CATALOG: CatalogEntry[] = [
   { key: "notion", name: "Notion", desc: "Search and edit pages", category: "Documents", url: "https://mcp.notion.com/mcp", mark: "N", color: "#3a3a38", by: "browser" },
   { key: "slack", name: "Slack", desc: "Read channels, draft posts", category: "Mail and calendar", url: "https://mcp.slack.com/mcp", mark: "S", color: "#611f69", by: "none", why: "Slack only lets in apps it has registered. PhDeskAI is not one yet." },
   { key: "figma", name: "Figma", desc: "Read designs for code", category: "Design", url: "https://mcp.figma.com/mcp", mark: "F", color: "#a8371a", by: "none", why: "Figma only lets in apps on its own list. PhDeskAI is not on it yet." },
-  { key: "supabase", name: "Supabase", desc: "Tables, SQL, project logs", category: "Development", url: "https://mcp.supabase.com/mcp", mark: "SB", color: "#1c6e4a", by: "browser" },
+  { key: "supabase", name: "Supabase", desc: "Read tables and project logs", category: "Development", url: "https://mcp.supabase.com/mcp?read_only=true", mark: "SB", color: "#1c6e4a", by: "browser" },
   { key: "linear", name: "Linear", desc: "Issues and projects", category: "Development", url: "https://mcp.linear.app/mcp", mark: "L", color: "#4650b8", by: "browser" },
 ];
 

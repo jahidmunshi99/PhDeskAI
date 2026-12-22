@@ -243,6 +243,16 @@ fn canonical_resource(u: &Url) -> String {
     format!("{}{}", u.origin().ascii_serialization(), path)
 }
 
+/// The address itself asks for reading only (Supabase's way).
+fn read_only(u: &Url) -> bool {
+    u.query_pairs().any(|(k, v)| k == "read_only" && v == "true")
+}
+
+/// Without the scopes that change something or show stored secrets, whatever the server suggests.
+fn reading_scopes(scope: &str) -> String {
+    scope.split_whitespace().filter(|s| !s.ends_with(":write") && !s.starts_with("secrets:")).collect::<Vec<_>>().join(" ")
+}
+
 fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
@@ -497,7 +507,9 @@ pub async fn sign_in(
     if let Some(rm) = www_authenticate.and_then(|h| auth_param(h, "resource_metadata")) {
         prm_urls.push(rm);
     }
-    prm_urls.push(well_known(&mcp, "oauth-protected-resource"));
+    // The address's own query belongs to it (RFC 9728): Supabase suggests less access for "?read_only=true".
+    let query = mcp.query().map(|q| format!("?{q}")).unwrap_or_default();
+    prm_urls.push(format!("{}{query}", well_known(&mcp, "oauth-protected-resource")));
     let bare = format!("{}/.well-known/oauth-protected-resource", mcp.origin().ascii_serialization());
     if !prm_urls.contains(&bare) {
         prm_urls.push(bare);
@@ -558,6 +570,10 @@ pub async fn sign_in(
         }
         None => return Err(Error::msg("Could not find the sign-in server's settings.")),
     };
+
+    if read_only(&mcp) {
+        scope = scope.map(|s| reading_scopes(&s)).filter(|s| !s.is_empty());
+    }
 
     // 4. Loopback listener (needed before registration: the redirect address names its port).
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -846,7 +862,7 @@ mod tests {
                         serde_json::json!({
                             "resource": format!("{base}/mcp"),
                             "authorization_servers": [base.clone()],
-                            "scopes_supported": ["read", "write"],
+                            "scopes_supported": if target.contains('?') { vec!["database:read", "database:write", "secrets:read"] } else { vec!["read", "write"] },
                         }),
                     ),
                     ("GET", "/.well-known/oauth-authorization-server") => (
@@ -1009,6 +1025,29 @@ mod tests {
         assert_eq!(t.access_token, "at-1");
         assert_eq!(t.client_secret.as_deref(), Some("sec"));
         assert!(fake.lock().unwrap().token_forms[0].iter().any(|(k, v)| k == "client_secret" && v == "sec"));
+    }
+
+    /// "?read_only=true": only reading is asked for, also when the server suggests more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_only_address_asks_only_for_reading() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        tokio::spawn(serve_fake(listener, base.clone(), fake.clone()));
+        let fake2 = fake.clone();
+        let open = move |auth: &str| {
+            let u = Url::parse(auth).unwrap();
+            let q = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+            assert_eq!(q("scope").as_deref(), Some("database:read"));
+            fake2.lock().unwrap().challenge = q("code_challenge");
+            let addr = format!("127.0.0.1:{}", Url::parse(&q("redirect_uri").unwrap()).unwrap().port().unwrap());
+            let state = q("state").unwrap();
+            std::thread::spawn(move || browser_get(&addr, &format!("/callback?code=abc&state={state}")));
+        };
+        let url = format!("{base}/mcp?read_only=true");
+        let t = sign_in(&url, None, None, &open, Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+        assert_eq!(t.scope.as_deref(), Some("database:read"));
+        assert!(t.is_for(&url));
     }
 
     #[tokio::test]

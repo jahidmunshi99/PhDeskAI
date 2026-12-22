@@ -26,6 +26,10 @@ test("Gmail is asked only for reading and composing, never for changing or full 
   assert.ok(!/gmail\.modify|mail\.google\.com/.test(CATALOG.find((e) => e.key === "gmail")!.scope!));
 });
 
+test("Supabase is connected for reading only", () => {
+  assert.equal(new URL(CATALOG.find((e) => e.key === "supabase")!.url).searchParams.get("read_only"), "true");
+});
+
 test("only the address decides which service it is", () => {
   assert.equal(entryFor("https://api.githubcopilot.com/mcp")?.key, "github");
   for (const u of ["https://api.githubcopilot.com.evil.example/mcp/", "http://api.githubcopilot.com/mcp/", "https://api.githubcopilot.com/other", "", "github"]) assert.equal(entryFor(u), undefined, u);
